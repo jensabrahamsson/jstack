@@ -372,12 +372,43 @@ class Restart(TempDir):
         warns = jc.restart_warnings(g, repo)
         self.assertEqual([w for w in warns if w.startswith("T1")], [], warns)
 
-    def test_ready_task_with_existing_branch_flagged_as_duplicate_start(self):
+    def commit_on(self, repo, branch, base=None):
+        git(repo, "checkout", "-q", *(["-b", branch] + ([base] if base else [])))
+        with open(os.path.join(repo, "f.txt"), "a") as handle:
+            handle.write("work %s\n" % branch)
+        git(repo, "commit", "-q", "-am", "work")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        return head
+
+    def test_ready_task_with_real_commits_flagged_as_duplicate_start(self):
         repo = self.make_repo()
-        git(repo, "branch", "feat/t1")
+        self.commit_on(repo, "feat/t1")
         g = graph(task("T1", status="ready", branch="feat/t1"))
         warns = jc.restart_warnings(g, repo)
         self.assertTrue(any("do not start a duplicate" in w for w in warns), warns)
+
+    def test_precreated_branch_without_base_not_flagged(self):
+        repo = self.make_repo()
+        git(repo, "branch", "feat/t1")
+        g = graph(task("T1", status="ready", branch="feat/t1"))
+        self.assertEqual(jc.restart_warnings(g, repo), [])
+
+    def test_precreated_branch_at_recorded_base_not_flagged(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        self.commit_on(repo, "other")
+        git(repo, "branch", "feat/t1", base)
+        g = graph(task("T1", status="ready", branch="feat/t1", base_sha=base))
+        self.assertEqual(jc.restart_warnings(g, repo), [])
+
+    def test_branch_beyond_recorded_base_flagged(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        self.commit_on(repo, "feat/t1")
+        g = graph(task("T1", status="ready", branch="feat/t1", base_sha=base))
+        warns = jc.restart_warnings(g, repo)
+        self.assertTrue(any("1 commits beyond" in w for w in warns), warns)
 
     def test_moved_branch_tip_flagged(self):
         repo = self.make_repo()
@@ -578,7 +609,7 @@ class ExactIdAndDelivery(TempDir):
         git(repo, "commit", "-q", "-am", "work")
         git(repo, "checkout", "-q", "main")
         warns = jc.restart_warnings(graph(task("T1", status="ready", branch="feat/t1")), repo)
-        self.assertTrue(any("1 commits ahead" in w for w in warns), warns)
+        self.assertTrue(any("1 commits beyond" in w for w in warns), warns)
 
     def test_done_uses_delivery_branch(self):
         repo = self.make_repo()
@@ -692,3 +723,102 @@ def test_save_plan_keeps_file_mode(tmp_path):
     text, graph = jstack_cli.load_plan(str(plan))
     jstack_cli.save_plan(str(plan), text, graph)
     assert stat.S_IMODE(plan.stat().st_mode) == 0o644
+
+
+class StartCommand(TempDir):
+    def plan_repo(self, **kw):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        plan = write_plan(self.dir, graph(task("T1"), **kw))
+        return repo, base, plan
+
+    def start(self, plan, repo, base, branch="feat/t1", wt="/tmp/wt-t1"):
+        return run_cli("--plan", plan, "--repo", repo, "start", "T1",
+                       "--branch", branch, "--base", base, "--worktree", wt)
+
+    def test_start_records_fields_and_moves_to_in_progress(self):
+        repo, base, plan = self.plan_repo()
+        code, _ = self.start(plan, repo, base)
+        self.assertEqual(code, 0)
+        _, g = jc.load_plan(plan)
+        t = g["tasks"][0]
+        self.assertEqual((t["status"], t["branch"], t["base_sha"], t["worktree"]),
+                         ("in_progress", "feat/t1", base, "/tmp/wt-t1"))
+
+    def test_start_refuses_short_sha_and_writes_nothing(self):
+        repo, base, plan = self.plan_repo()
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base[:7])
+        self.assertEqual(code, 1)
+        self.assertIn("40-hex", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_start_refuses_unknown_sha(self):
+        repo, base, plan = self.plan_repo()
+        before = open(plan).read()
+        code, out = self.start(plan, repo, "a" * 40)
+        self.assertEqual(code, 1)
+        self.assertIn("does not exist", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_start_refuses_when_guard_fails(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        plan = write_plan(self.dir, graph(task("T0", status="in_progress", scope=["src/t1/"]),
+                                          task("T1")))
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base)
+        self.assertEqual(code, 1)
+        self.assertIn("overlaps", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_start_refuses_empty_branch(self):
+        repo, base, plan = self.plan_repo()
+        code, _ = self.start(plan, repo, base, branch=" ")
+        self.assertEqual(code, 1)
+
+    def test_start_requires_base_to_contain_landed_blocker(self):
+        repo = self.make_repo()
+        old = git(repo, "rev-parse", "main")
+        with open(os.path.join(repo, "f.txt"), "a") as handle:
+            handle.write("landed\n")
+        git(repo, "commit", "-q", "-am", "landed")
+        landing = git(repo, "rev-parse", "main")
+        t0 = task("T0", status="integrated", landed={"tip_sha": landing, "landing_sha": landing})
+        plan = write_plan(self.dir, graph(t0, task("T1", blocked_by=["T0"], scope=["src/t1/"])))
+        code, out = self.start(plan, repo, old)
+        self.assertEqual(code, 1)
+        self.assertIn("T0", out)
+        self.assertEqual(self.start(plan, repo, landing)[0], 0)
+
+
+class PerTaskIntegration(TempDir):
+    def test_task_integration_branch_overrides_graph(self):
+        t = task("T1", integration_branch="int/money")
+        self.assertEqual(jc.integration_branch(graph(t, integration_branch="x"), t), "int/money")
+        self.assertEqual(jc.integration_branch(graph(t, integration_branch="x"), task("T2")), "x")
+        self.assertEqual(jc.integration_branch(graph(t), task("T2")), "main")
+
+    def test_validate_rejects_bad_task_integration_branch(self):
+        for bad in ("", 5, "  "):
+            errs = jc.validate(graph(task("T1", integration_branch=bad)))
+            self.assertTrue(any("integration_branch" in e for e in errs), (bad, errs))
+
+    def test_integrated_checks_task_level_branch(self):
+        repo = self.make_repo()
+        git(repo, "checkout", "-q", "-b", "feat/t1")
+        with open(os.path.join(repo, "f.txt"), "w") as handle:
+            handle.write("w\n")
+        git(repo, "commit", "-q", "-am", "w")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "checkout", "-q", "-b", "int/money")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "m")
+        git(repo, "checkout", "-q", "main")
+        t = task("T1", status="review", branch="feat/t1", tip_sha=head,
+                 review={"sha": head, "verdict": "pass"},
+                 verifications=[{"command": "p", "result": "pass", "revision": head,
+                                 "environment": "l", "criteria": ["AC1"]}])
+        self.assertTrue(jc.transition_errors(graph(t), t, "integrated", repo))
+        t["integration_branch"] = "int/money"
+        self.assertEqual(jc.transition_errors(graph(t), t, "integrated", repo), [])

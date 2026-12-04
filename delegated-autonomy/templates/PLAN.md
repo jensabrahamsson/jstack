@@ -44,7 +44,9 @@ as `-`.
 
 Machine-readable graph (single source of truth for status; the table
 above is its generated view). Validate and drive transitions with the
-`delivery-graph` CLI: `jstack validate|ready|check <task>|status|transition`.
+`delivery-graph` CLI: `jstack validate|ready|check <task>|status|start|transition`.
+Start a task with `jstack start <task> --branch B --base SHA --worktree PATH`.
+A task may set its own `integration_branch`; it overrides the graph value.
 Record evidence with `jstack record-review|record-verification|record-attempt|set-tip`
 (full 40-hex SHAs; locked atomic writes) instead of hand-editing the block.
 Keep one block per plan file. `verifications[].criteria` lists the
