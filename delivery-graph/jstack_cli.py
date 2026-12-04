@@ -257,6 +257,9 @@ def validate(graph):
                 not isinstance(task["integration_branch"], str)
                 or not task["integration_branch"].strip()):
             errors.append("%s: integration_branch must be a non-empty string" % tid)
+        for field in ("base_sha", "tip_sha"):
+            if task.get(field) and not _valid_sha(task[field]):
+                errors.append("%s: %s must be a full 40-hex SHA" % (tid, field))
         review = task.get("review")
         if review is not None:
             if not isinstance(review, dict) or not review.get("sha"):
@@ -550,18 +553,25 @@ def restart_warnings(graph, repo):
                 else:
                     base = integration_branch(graph, task)
                     base_label = base
-                got = run_git(repo, "rev-list", "--count", "%s..%s" % (base, branch))
-                ahead = got[1] if got and got[0] == 0 else "?"
-                if ahead == "0":
-                    continue
                 if task.get("tip_sha") and task["tip_sha"] != head:
                     warnings.append("%s: saved tip %s != branch head %s; "
                                     "branch moved since the plan was written" % (tid, task["tip_sha"], head))
-                elif not task.get("tip_sha"):
-                    warnings.append("%s: %s but branch %s already exists "
-                                    "(%s commits beyond %s); "
-                                    "do not start a duplicate"
-                                    % (tid, status, branch, ahead, base_label))
+                    continue
+                if task.get("tip_sha"):
+                    continue
+                got = run_git(repo, "rev-list", "--count", "%s..%s" % (base, branch))
+                ahead = got[1] if got and got[0] == 0 else "?"
+                if ahead == "0":
+                    wt = wt_by_branch.get(branch)
+                    st = run_git(wt, "status", "--porcelain") if wt else None
+                    if st and st[0] == 0 and st[1]:
+                        warnings.append("%s: %s and worktree %s holds %s with uncommitted "
+                                        "changes; do not start a duplicate" % (tid, status, wt, branch))
+                    continue
+                warnings.append("%s: %s but branch %s already exists "
+                                "(%s commits beyond %s); "
+                                "do not start a duplicate"
+                                % (tid, status, branch, ahead, base_label))
         if status in ("review", "in_progress", "repairing") and branch and task.get("tip_sha"):
             head = branch_head(repo, branch) if repo else None
             if head and head != task["tip_sha"]:
@@ -662,6 +672,12 @@ def transition_errors(graph, task, new_status, repo):
                               % (tid, review["sha"], target))
     if new_status == "verified":
         candidate = graph.get("candidate_sha")
+        rsha = (task.get("review") or {}).get("sha")
+        if repo and candidate and rsha:
+            anc = run_git(repo, "merge-base", "--is-ancestor", rsha, candidate)
+            if not anc or anc[0] != 0:
+                errors.append("%s: candidate %s does not contain reviewed SHA %s"
+                              % (tid, candidate, rsha))
         errors.extend(verification_errors(task, candidate, "candidate"))
     if new_status == "done":
         landed = task.get("landed") or {}
@@ -792,6 +808,13 @@ def start_errors(graph, task, args, repo):
     """All refusals for `start`; the plan is untouched when any exist."""
     tid = task["id"]
     errors = []
+    if task.get("status") != "ready":
+        errors.append("%s: start needs status ready (is %s); use transition for "
+                      "review/repairing, which keep their branch" % (tid, task.get("status")))
+    for other in graph["tasks"]:
+        if other["id"] != tid and other.get("worktree") == args.worktree \
+                and other.get("status") in ("ready", "in_progress", "review", "repairing"):
+            errors.append("%s: worktree %s already used by %s" % (tid, args.worktree, other["id"]))
     if not args.branch.strip():
         errors.append("%s: --branch must not be empty" % tid)
     if not args.worktree.strip():

@@ -822,3 +822,89 @@ class PerTaskIntegration(TempDir):
         self.assertTrue(jc.transition_errors(graph(t), t, "integrated", repo))
         t["integration_branch"] = "int/money"
         self.assertEqual(jc.transition_errors(graph(t), t, "integrated", repo), [])
+
+
+class RepairRound1(TempDir):
+    def dirty_wt(self, repo, branch, base=None, dirty=True):
+        wt = os.path.join(self.dir, "wt-" + branch.replace("/", "-"))
+        git(repo, "worktree", "add", "-q", "-b", branch, wt, *([base] if base else []))
+        if dirty:
+            with open(os.path.join(wt, "new.txt"), "w") as handle:
+                handle.write("x\n")
+        return wt
+
+    def cases(self, repo):
+        base = git(repo, "rev-parse", "main")
+        return [("ready", base), ("ready", None), ("blocked", None)]
+
+    def test_uncommitted_worktree_warns_and_clean_is_quiet(self):
+        for i, (status, base) in enumerate(self.cases(self.make_repo()) ):
+            for dirty in (True, False):
+                d = tempfile.mkdtemp(dir=self.dir)
+                repo = os.path.join(d, "repo")
+                os.makedirs(repo)
+                git(repo, "init", "-q", "-b", "main")
+                open(os.path.join(repo, "f.txt"), "w").write("b\n")
+                git(repo, "add", "."); git(repo, "commit", "-q", "-m", "b")
+                b = git(repo, "rev-parse", "main") if base else None
+                self.dir_saved = self.dir
+                wt = os.path.join(d, "wt")
+                git(repo, "worktree", "add", "-q", "-b", "feat/t1", wt)
+                if dirty:
+                    open(os.path.join(wt, "new.txt"), "w").write("x\n")
+                g = graph(task("T1", status=status, branch="feat/t1", base_sha=b))
+                warns = jc.restart_warnings(g, repo)
+                self.assertEqual(bool(warns), dirty, (status, base, dirty, warns))
+
+    def test_moved_tip_flagged_even_with_zero_commits_beyond_base(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        git(repo, "branch", "feat/t1", base)
+        g = graph(task("T1", status="ready", branch="feat/t1", base_sha=base, tip_sha="0" * 40))
+        self.assertTrue(any("moved" in w for w in jc.restart_warnings(g, repo)))
+
+    def test_validate_checks_sha_format(self):
+        for field in ("base_sha", "tip_sha"):
+            errs = jc.validate(graph(task("T1", **{field: "abc"})))
+            self.assertTrue(any(field in e for e in errs), errs)
+        self.assertEqual(jc.validate(graph(task("T1", base_sha="a" * 40, tip_sha=None))), [])
+
+    def test_start_only_from_ready(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        plan = write_plan(self.dir, graph(task("T1", status="review", branch="feat/t1",
+                                               tip_sha=base)))
+        before = open(plan).read()
+        code, out = run_cli("--plan", plan, "--repo", repo, "start", "T1", "--branch", "feat/t1",
+                            "--base", base, "--worktree", "/tmp/w")
+        self.assertEqual(code, 1)
+        self.assertIn("ready", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_start_refuses_worktree_used_by_other_task(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        plan = write_plan(self.dir, graph(
+            task("T0", status="in_progress", branch="feat/t0", worktree="/tmp/w", scope=["src/a/"]),
+            task("T1")))
+        code, out = run_cli("--plan", plan, "--repo", repo, "start", "T1", "--branch", "feat/t1",
+                            "--base", base, "--worktree", "/tmp/w")
+        self.assertEqual(code, 1)
+        self.assertIn("worktree", out)
+
+    def test_verified_requires_candidate_to_contain_reviewed_sha(self):
+        repo = self.make_repo()
+        main = git(repo, "rev-parse", "main")
+        git(repo, "checkout", "-q", "-b", "feat/t1")
+        open(os.path.join(repo, "f.txt"), "w").write("w\n")
+        git(repo, "commit", "-q", "-am", "w")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        t = task("T1", status="integrated", branch="feat/t1", tip_sha=head,
+                 review={"sha": head, "verdict": "pass"},
+                 verifications=[{"command": "p", "result": "pass", "revision": main,
+                                 "environment": "l", "criteria": ["AC1"]}])
+        errs = jc.transition_errors(graph(t, candidate_sha=main), t, "verified", repo)
+        self.assertTrue(any("candidate" in e and "reviewed" in e for e in errs), errs)
+        t["verifications"][0]["revision"] = head
+        self.assertEqual(jc.transition_errors(graph(t, candidate_sha=head), t, "verified", repo), [])
