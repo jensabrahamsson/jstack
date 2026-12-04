@@ -1,4 +1,4 @@
-"""Tests for jstack_cli.py. Run: python3 -m pytest delivery-graph/tests -q
+"""Tests for jstack_cli.py. Run: python3 -m unittest discover -s delivery-graph/tests
 
 All data is synthetic. Git tests build temporary repositories.
 """
@@ -710,19 +710,20 @@ class RepairSeconds(unittest.TestCase):
         self.assertEqual(jc.repair_seconds(t), 30.0)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
-def test_save_plan_keeps_file_mode(tmp_path):
-    import stat
-    import jstack_cli
-    plan = tmp_path / "PLAN.md"
-    plan.write_text("x\n```jstack-graph\n{\"version\": 1, \"tasks\": []}\n```\n", encoding="utf-8")
-    plan.chmod(0o644)
-    text, graph = jstack_cli.load_plan(str(plan))
-    jstack_cli.save_plan(str(plan), text, graph)
-    assert stat.S_IMODE(plan.stat().st_mode) == 0o644
+class SavePlanFileMode(unittest.TestCase):
+    def test_save_plan_keeps_file_mode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            import stat
+
+            plan = os.path.join(directory, "PLAN.md")
+            with open(plan, "w", encoding="utf-8") as handle:
+                handle.write("x\n```jstack-graph\n{\"version\": 1, \"tasks\": []}\n```\n")
+            os.chmod(plan, 0o644)
+            text, graph = jc.load_plan(plan)
+            jc.save_plan(plan, text, graph)
+            self.assertEqual(stat.S_IMODE(os.stat(plan).st_mode), 0o644)
 
 
 class StartCommand(TempDir):
@@ -908,3 +909,7 @@ class RepairRound1(TempDir):
         self.assertTrue(any("candidate" in e and "reviewed" in e for e in errs), errs)
         t["verifications"][0]["revision"] = head
         self.assertEqual(jc.transition_errors(graph(t, candidate_sha=head), t, "verified", repo), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
