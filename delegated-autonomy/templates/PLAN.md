@@ -33,6 +33,7 @@ jstack-graph block. Do not edit it by hand; edit the block and re-render. -->
 | Task | Traces to | Blocked by | Scope | Status | Branch / SHA | Evidence |
 |---|---|---|---|---|---|---|
 | T1 <task> | R1 | - | `src/` | ready | - | - |
+| T3 <task needing T1 and Q1> | R1 | T1, Q1 | `src/api/` | blocked | - | - |
 
 Ready (frontier): T1
 <!-- jstack:status:end -->
@@ -46,7 +47,8 @@ Machine-readable graph (single source of truth for status; the table
 above is its generated view). Validate and drive transitions with the
 `delivery-graph` CLI: `jstack validate|ready|check <task>|status|start|transition`.
 Start a task with `jstack start <task> --branch B --base SHA --worktree PATH`.
-A task may set its own `integration_branch`; it overrides the graph value.
+A task may set its own `integration_branch` (a non-empty string; omit it
+to inherit); it overrides the graph value.
 Record evidence with `jstack record-review|record-verification|record-attempt|set-tip`
 (full 40-hex SHAs; locked atomic writes) instead of hand-editing the block.
 Keep one block per plan file. `verifications[].criteria` lists the

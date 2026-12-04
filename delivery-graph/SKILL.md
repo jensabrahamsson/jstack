@@ -61,8 +61,8 @@ That can be `IMPLEMENTATION_PLAN.md`, `TICKETS.md` or the `PLAN.md`
 template; never a new graph file next to an existing plan. If tickets live
 in one file and the plan in another, put the edges where the tickets are,
 reuse their IDs, and let the plan link to them. Add the columns you need:
-`Blocked by`, `Scope`, and, once merged, `Landed` (branch tip and landing
-commit). Template:
+`Blocked by`, `Scope`, and `Evidence` (reviews, verifications and, once
+merged, the `landed` branch tip and landing commit). Template:
 [`PLAN.md`](../delegated-autonomy/templates/PLAN.md).
 
 - **Blocked by** lists only real edges: a task whose output this task
@@ -77,13 +77,14 @@ commit). Template:
 
 | Status | Meaning |
 |---|---|
-| `blocked` | Waiting for the tasks or questions in `Blocked by` |
+| `blocked` | Waiting for the tasks or questions in `Blocked by`, or for a new diagnosis after exhausting the repair budget |
 | `ready` | Every blocker satisfied; can start |
-| `in progress` | A builder owns it; worktree, branch and base SHA recorded |
+| `in_progress` | A builder owns it; worktree, branch and base SHA recorded |
 | `review` | Builder reported; review bound to its tip SHA |
+| `repairing` | In-task repair loop after a failed check or review, bounded by `repair.max_attempts` / `repair.max_seconds` |
 | `integrated` | Merged into the integration branch, or into main |
 | `verified` | Its acceptance criteria proven on the candidate; not on main yet |
-| `done` | Reached the mandate's delivery boundary (local main, pushed or deployed; the row says which), with the landing revision's evidence recorded (§5) |
+| `done` | Reached the mandate's delivery boundary (local main, pushed or deployed; recorded in the plan or log), with the landing revision's evidence recorded (§5) |
 | `stopped` | A stop rule fired; the log says which |
 
 The **frontier** is every `ready` task. Recompute it after each status
@@ -99,17 +100,20 @@ graph. The plan file holds one fenced ` ```jstack-graph ` JSON block
 the single source of truth. The human task table is generated from it
 between `jstack:status` markers and is never hand-edited. Tool:
 `jstack_cli.py` in this skill (Python 3.10+, standard library only),
-run as `python3 <skill>/jstack_cli.py --plan PLAN.md <command>` or via
-the `jstack` entry script next to it.
+run as `python3 <skill>/jstack_cli.py [--plan PLAN.md] [--repo PATH] <command>`
+or via the `jstack` entry script next to it (`--plan` defaults to
+`PLAN.md`; `--repo` defaults to the git repo containing the plan).
+Tests: `python3 -m unittest discover -s <skill>/tests` (or `./run_tests.sh`
+from the repo root).
 
 | Command | What it enforces |
 |---|---|
-| `jstack validate` | Unique task IDs, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, well-formed review/verification/repair records |
+| `jstack validate` | Unique task IDs, valid statuses, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, non-empty per-task `integration_branch` (if set), full 40-hex `base_sha`/`tip_sha` (if set), well-formed review/verification/repair records |
 | `jstack ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
-| `jstack check T3` | One task against git: stale review (reviewed SHA vs current branch head), merged-ness by the merged-branch rules (landed record first, git heuristics only as fallback, a branch with zero own commits is never merged), worktree presence, restart warnings for that task |
-| `jstack status [--write]` | The generated status view plus restart checks for every task (below). `--write` re-renders the view into the plan |
-| `jstack start T3 --branch B --base SHA --worktree PATH` | Only from `ready`. Records where the task runs (base must be a full SHA that exists, and contain every landed blocker), then moves it to `in_progress` with the start guard. Writes nothing on any error |
-| `jstack transition T3 <status>` | The only way status changes. Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
+| `jstack check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (landed record first, git heuristics only as fallback, a branch with zero own commits is never merged), and restart warnings for that task (including worktree presence) |
+| `jstack status [--write]` | Validates the graph, prints the generated status view and runs restart checks for every task (below). `--write` re-renders the view into the plan |
+| `jstack start T3 --branch B --base SHA --worktree PATH` | Only from `ready`. Validates the graph, checks the worktree is not used by another active task, records where the task runs (base must be a full 40-hex SHA that exists and contains every landed blocker), then moves it to `in_progress` with the start guard. Writes nothing on any error |
+| `jstack transition T3 <status>` | Moves a task to a new status (alongside `start` for `ready -> in_progress`). Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
 | `jstack render [--write]` | Print or write the generated status view |
 | `jstack record-review T3 --sha S --verdict pass\|fail --reviewer R` | Record review evidence (full 40-hex SHA) without editing the JSON block by hand |
 | `jstack record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a verification record at an exact revision |
@@ -118,8 +122,8 @@ the `jstack` entry script next to it.
 
 Writes are atomic and locked: each write goes to a temp file in the
 same directory and `os.replace`s it over the plan (a crash mid-write
-leaves the old file intact), and `transition`, `record-*`, `set-tip`,
-`render --write` and `status --write` re-read the plan under an
+leaves the old file intact), and `start`, `transition`, `record-*`,
+`set-tip`, `render --write` and `status --write` re-read the plan under an
 advisory `fcntl.flock` on `<plan>.jstack.lock`, so two agents cannot
 lose each other's update. On Windows (no `fcntl`) writes stay atomic
 but are unlocked.
@@ -133,12 +137,16 @@ every guard and is not allowed during a run.
 **Controlled transitions.** `blocked -> ready -> in_progress -> review
 -> integrated -> verified -> done`, with `repairing` as the bounded
 in-task loop (`in_progress`/`review -> repairing -> in_progress`),
-`blocked` for budget exhaustion, and `stopped` from any live state.
-Guards beyond the shape: every transition into `in_progress`
-(`ready`, `repairing` and `review` alike) runs the same start guard —
-satisfied blockers, no scope overlap with an in-progress task, and no
-branch already in flight; `review -> integrated` needs a passing
-review whose SHA equals the current branch head, passing
+`review -> in_progress`, `ready`/`in_progress`/`repairing -> blocked`
+(e.g. for budget exhaustion), `stopped` from any live state, and
+`stopped -> blocked | ready`. Guards beyond the shape: transitioning
+into `ready` (`blocked` or `stopped`) requires every blocker to be
+satisfied; every transition into `in_progress` (`ready`, `repairing`
+and `review` alike) runs the same start guard — satisfied blockers, no
+scope overlap with an in-progress task, and no branch already in
+flight; `in_progress -> review` needs a recorded `tip_sha`;
+`review -> integrated` needs a passing review whose SHA equals the
+current branch head, passing
 verifications at that exact revision covering every acceptance
 criterion of the task, and proof the reviewed SHA is in the
 integration branch (a task's own `integration_branch`, else the graph's, else `main`:
@@ -147,9 +155,10 @@ record whose landing SHA is in that branch) — recording `integrated`
 without merging first is refused; `integrated -> verified` needs the
 same coverage at the recorded `candidate_sha`, which must contain the task's reviewed SHA; `verified -> done`
 needs a `landed` record that git proves is in the delivery branch
-(graph field `delivery_branch`, default `main`). `done` only checks
-that ancestry: pushing or deploying past the delivery branch remains
-an operator step, never something the CLI does. A green result on
+(graph field `delivery_branch`, default `main`) via the merged-branch
+check (branch exists with own commits, tip matches `landed.tip_sha`,
+and `landed.landing_sha` is an ancestor of `delivery_branch`). Pushing
+or deploying past the delivery branch remains an operator step, never something the CLI does. A green result on
 old code, or one covering only part of the requirement, is therefore
 detected, not trusted.
 
@@ -166,8 +175,9 @@ full 40-hex SHAs and write under the lock); do not hand-edit the block.
 attempts carry `started_at`/`ended_at` ISO timestamps: the summed
 durations over `max_seconds` exhaust the budget, exactly like
 `max_attempts`; attempts without timestamps do not count against it.
-Entering or leaving `repairing` past the budget is
-refused and the task goes to `blocked`: a new diagnosis is required.
+Entering `repairing`, or retrying (`repairing -> in_progress`), past the
+budget is refused; transition the task to `blocked` instead, because a
+new diagnosis is required.
 When the same `failure_signature` repeats, a retry is refused until the
 latest attempt records a different `diagnosis`. A failure in joint
 verification does not reopen tasks: brief a new correction task with
@@ -175,10 +185,11 @@ its own branch, evidence and budget.
 
 **Restart safety.** `status` and `check` compare saved status with git
 and worktrees before the next step: duplicate in-flight branches or
-worktrees, an `in_progress` task with no worktree holding its branch, a
-ready task whose branch has commits beyond its recorded base (or
-beyond the integration branch), or sits in a worktree with uncommitted
-changes, and a branch tip that moved since the plan was written are all
+worktrees, an `in_progress` task whose branch does not exist, has no
+worktree holding it, or whose recorded worktree directory is missing, a
+`blocked` or `ready` task whose branch has commits beyond its recorded
+base (or beyond the integration branch) or sits in a worktree with
+uncommitted changes, and a branch tip that moved since the plan was written are all
 flagged. A branch pre-created for the brief, with no commits and no
 dirty worktree, is quiet, so a restart does not start
 the same task or delivery twice.
@@ -186,7 +197,7 @@ the same task or delivery twice.
 **Next step (not implemented): automatic scheduling.** With validate,
 transitions and restart checks in place, a scheduler can pick frontier
 tasks by scope, machine lock and review capacity and start them through
-`transition`. That is deliberately left for later; today the
+`start` / `transition`. That is deliberately left for later; today the
 coordinator runs the commands.
 
 ## 3. Decide what runs in parallel
@@ -265,9 +276,10 @@ With an integration branch:
 8. Mark the tasks `done` and fill `Landed` when the change reaches the
    project's delivery boundary, as the mandate defines it: merged on the
    local main if the mandate allows landing but not pushing, pushed, or
-   deployed. Record which one. A local landing that is not yet pushed
-   says so in the row (`done (local, not pushed)`), so nobody reads it as
-   delivered.
+   deployed. Record which one in the plan's Integration block or log (do
+   not put free text like `done (local, not pushed)` into the `jstack-graph`
+   `status` field, which must be `done`, and do not hand-edit the
+   generated table), so nobody reads a local landing as delivered.
 
 Branches that pass one by one are not evidence that the whole works.
 Only checks on the candidate count.
@@ -298,7 +310,7 @@ plan change, not a quiet edit.
 | A task hits a stop rule | Mark it `stopped`. Its dependents stay `blocked` on it; independent tasks continue (§1). Don't merge it. If it is already merged and causes a failure, revert it on the integration branch in its own commit. Landing without it is a plan change (§2) |
 | A builder died or was stopped | Inspect its worktree, commit the WIP, and resume with a brief that names that commit (§2). Don't relaunch from scratch |
 | A canary must roll back | Run its terminal verifier first, then roll back. Tearing the canary down destroys its evidence (§5 of delegated-autonomy) |
-| Resume after a crash | Rebuild the frontier from the plan file and git, not from memory: run `jstack status` and `jstack ready` first (they flag duplicate in-flight branches, missing worktrees and moved tips), then check which task branches are merged (the `Landed` record matches, see [`merged-branch-check.md`](../delegated-autonomy/reference/merged-branch-check.md); a branch that only looks unmerged is kept, never force-deleted), which worktrees hold uncommitted work, which agents are alive. Never start a task the restart checks flag as already in flight |
+| Resume after a crash | Rebuild the frontier from the plan file and git, not from memory: run `jstack status` (which flags duplicate in-flight branches, missing worktrees and moved tips) and `jstack ready` (which lists the frontier) first, then check which task branches are merged (the `landed` record matches, see [`merged-branch-check.md`](../delegated-autonomy/reference/merged-branch-check.md); a branch that only looks unmerged is kept, never force-deleted), which worktrees hold uncommitted work, which agents are alive. Never start a task the restart checks flag as already in flight |
 
 Clean up task worktrees and branches as §3 says. Delete the integration
 branch only after main holds it.
