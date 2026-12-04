@@ -128,8 +128,9 @@ a [log](delegated-autonomy/templates/LOG.md), a
   loop. A graph and an integration branch appear only when the work
   needs them.
 - **The graph lives in the existing plan**: `Blocked by`, `Scope` and
-  `Landed` columns on its task table, pointing at existing tickets instead
-  of copying them. An open question blocks only the tasks that list it.
+  `Evidence` (reviews, verifications and landing records) columns on its
+  task table, pointing at existing tickets instead of copying them. An
+  open question blocks only the tasks that list it.
 - **Parallel only when safe**: no shared files or generated artifacts,
   tests still one at a time behind the machine lock, and no more branches
   than the coordinator can review.
@@ -159,13 +160,15 @@ a [log](delegated-autonomy/templates/LOG.md), a
   is generated from it. A small standard-library CLI
   ([`jstack_cli.py`](delivery-graph/jstack_cli.py)) validates the graph
   (unique IDs, existing dependencies, no cycles, work areas), computes
-  the frontier (`ready`), checks a task against git and its structured
-  verification records (`check`), compares saved status with git and
-  worktrees on restart (`status`), and is the only way status changes
-  (`start`, `transition`; a task may set its own `integration_branch`): `review -> integrated` needs a review on the current
-  branch SHA with verification covering every criterion at that
-  revision, and the in-task repair loop is bounded by an attempt budget
-  that demands a new diagnosis when the same failure repeats. Automatic
+  the frontier (`ready`), checks a task against git (`check`: stale
+  review, merged-ness and restart warnings), compares saved status with
+  git and worktrees on restart (`status`), and is the only way status
+  changes (`start`, `transition`; a task may set its own
+  `integration_branch`): `review -> integrated` needs a passing review on
+  the current branch SHA merged into the integration branch, with
+  structured verification covering every criterion at that revision, and
+  the in-task repair loop is bounded by an attempt (and optional time)
+  budget that demands a new diagnosis when the same failure repeats. Automatic
   scheduling on top of the frontier is a documented next step, not yet
   implemented. Tests: `./run_tests.sh`.
 
@@ -228,7 +231,10 @@ Then tell your agent:
 > Real money, production mode changes and anything irreversible need my OK.
 > Builds on the small model, reviews on a different vendor.*
 
-`openai-usage` needs Python 3.9 or later and nothing else. Its tests:
+`delivery-graph` needs Python 3.10 or later (run its CLI via
+`~/.claude/skills/delivery-graph/jstack` or add `~/jstack/delivery-graph`
+to `PATH`), and `openai-usage` needs Python 3.9 or later; both use only
+the Python standard library. Run all tests from the repo root with
 `./run_tests.sh`.
 
 ---
