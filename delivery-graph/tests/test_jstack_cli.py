@@ -911,5 +911,13 @@ class RepairRound1(TempDir):
         self.assertEqual(jc.transition_errors(graph(t, candidate_sha=head), t, "verified", repo), [])
 
 
+class RenderWithoutTip(unittest.TestCase):
+    def test_started_task_without_tip_key_renders(self):
+        t = task("T1", status="in_progress", branch="b1", base_sha="a" * 40)
+        t.pop("tip_sha", None)
+        row = [line for line in jc.render_status(graph(t)).splitlines() if line.startswith("| T1")][0]
+        self.assertIn("b1 @ -", row)
+
+
 if __name__ == "__main__":
     unittest.main()

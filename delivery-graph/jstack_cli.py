@@ -716,7 +716,7 @@ def render_status(graph):
             ", ".join(task.get("blocked_by") or []) or "-",
             ", ".join("`%s`" % s for s in task.get("scope") or []) or "-",
             task.get("status"),
-            ("%s @ %s" % (task["branch"], task["tip_sha"])) if task.get("branch") else "-",
+            ("%s @ %s" % (task["branch"], task.get("tip_sha") or "-")) if task.get("branch") else "-",
             "; ".join(evidence) or "-"))
     ready = ready_tasks(graph)
     lines.append("")
