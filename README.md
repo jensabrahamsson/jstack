@@ -162,7 +162,7 @@ a [log](delegated-autonomy/templates/LOG.md), a
   the frontier (`ready`), checks a task against git and its structured
   verification records (`check`), compares saved status with git and
   worktrees on restart (`status`), and is the only way status changes
-  (`transition`): `review -> integrated` needs a review on the current
+  (`start`, `transition`; a task may set its own `integration_branch`): `review -> integrated` needs a review on the current
   branch SHA with verification covering every criterion at that
   revision, and the in-task repair loop is bounded by an attempt budget
   that demands a new diagnosis when the same failure repeats. Automatic

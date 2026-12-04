@@ -253,6 +253,13 @@ def validate(graph):
         for dep in task.get("blocked_by") or []:
             if dep not in by_id and dep not in questions:
                 errors.append("%s: blocked_by unknown task/question %s" % (tid, dep))
+        if "integration_branch" in task and (
+                not isinstance(task["integration_branch"], str)
+                or not task["integration_branch"].strip()):
+            errors.append("%s: integration_branch must be a non-empty string" % tid)
+        for field in ("base_sha", "tip_sha"):
+            if task.get(field) and not _valid_sha(task[field]):
+                errors.append("%s: %s must be a full 40-hex SHA" % (tid, field))
         review = task.get("review")
         if review is not None:
             if not isinstance(review, dict) or not review.get("sha"):
@@ -541,15 +548,30 @@ def restart_warnings(graph, repo):
         if status in ("blocked", "ready") and branch and repo:
             head = branch_head(repo, branch)
             if head:
-                got = run_git(repo, "rev-list", "--count", "HEAD..%s" % branch)
-                ahead = got[1] if got and got[0] == 0 else "?"
+                if task.get("base_sha"):
+                    base, base_label = task["base_sha"], "base " + task["base_sha"][:8]
+                else:
+                    base = integration_branch(graph, task)
+                    base_label = base
                 if task.get("tip_sha") and task["tip_sha"] != head:
                     warnings.append("%s: saved tip %s != branch head %s; "
                                     "branch moved since the plan was written" % (tid, task["tip_sha"], head))
-                elif not task.get("tip_sha"):
-                    warnings.append("%s: %s but branch %s already exists "
-                                    "(%s commits ahead of HEAD); "
-                                    "do not start a duplicate" % (tid, status, branch, ahead))
+                    continue
+                if task.get("tip_sha"):
+                    continue
+                got = run_git(repo, "rev-list", "--count", "%s..%s" % (base, branch))
+                ahead = got[1] if got and got[0] == 0 else "?"
+                if ahead == "0":
+                    wt = wt_by_branch.get(branch)
+                    st = run_git(wt, "status", "--porcelain") if wt else None
+                    if st and st[0] == 0 and st[1]:
+                        warnings.append("%s: %s and worktree %s holds %s with uncommitted "
+                                        "changes; do not start a duplicate" % (tid, status, wt, branch))
+                    continue
+                warnings.append("%s: %s but branch %s already exists "
+                                "(%s commits beyond %s); "
+                                "do not start a duplicate"
+                                % (tid, status, branch, ahead, base_label))
         if status in ("review", "in_progress", "repairing") and branch and task.get("tip_sha"):
             head = branch_head(repo, branch) if repo else None
             if head and head != task["tip_sha"]:
@@ -566,7 +588,10 @@ def delivery_branch(graph):
     return graph.get("delivery_branch") or "main"
 
 
-def integration_branch(graph):
+def integration_branch(graph, task=None):
+    """Per-task integration_branch, then the graph value, then main."""
+    if task and task.get("integration_branch"):
+        return task["integration_branch"]
     return graph.get("integration_branch") or "main"
 
 
@@ -630,7 +655,7 @@ def transition_errors(graph, task, new_status, repo):
         if review.get("sha"):
             errors.extend(verification_errors(task, review["sha"], "reviewed"))
         if repo and review.get("sha"):
-            target = integration_branch(graph)
+            target = integration_branch(graph, task)
             anc = run_git(repo, "merge-base", "--is-ancestor", review["sha"], target)
             proved = bool(anc and anc[0] == 0)
             if not proved:
@@ -647,6 +672,12 @@ def transition_errors(graph, task, new_status, repo):
                               % (tid, review["sha"], target))
     if new_status == "verified":
         candidate = graph.get("candidate_sha")
+        rsha = (task.get("review") or {}).get("sha")
+        if repo and candidate and rsha:
+            anc = run_git(repo, "merge-base", "--is-ancestor", rsha, candidate)
+            if not anc or anc[0] != 0:
+                errors.append("%s: candidate %s does not contain reviewed SHA %s"
+                              % (tid, candidate, rsha))
         errors.extend(verification_errors(task, candidate, "candidate"))
     if new_status == "done":
         landed = task.get("landed") or {}
@@ -773,6 +804,42 @@ def _apply_record(args, task):
     return ""
 
 
+def start_errors(graph, task, args, repo):
+    """All refusals for `start`; the plan is untouched when any exist."""
+    tid = task["id"]
+    errors = []
+    if task.get("status") != "ready":
+        errors.append("%s: start needs status ready (is %s); use transition for "
+                      "review/repairing, which keep their branch" % (tid, task.get("status")))
+    for other in graph["tasks"]:
+        if other["id"] != tid and other.get("worktree") == args.worktree \
+                and other.get("status") in ("ready", "in_progress", "review", "repairing"):
+            errors.append("%s: worktree %s already used by %s" % (tid, args.worktree, other["id"]))
+    if not args.branch.strip():
+        errors.append("%s: --branch must not be empty" % tid)
+    if not args.worktree.strip():
+        errors.append("%s: --worktree must not be empty" % tid)
+    if not _valid_sha(args.base):
+        errors.append("%s: --base must be a full 40-hex SHA" % tid)
+        return errors
+    if not repo:
+        return errors + ["%s: no git repo to check --base against" % tid]
+    got = run_git(repo, "cat-file", "-e", "%s^{commit}" % args.base)
+    if not got or got[0] != 0:
+        return errors + ["%s: base %s does not exist in the repo" % (tid, args.base)]
+    by_id = tasks_by_id(graph)
+    for dep in task.get("blocked_by") or []:
+        landing = ((by_id.get(dep) or {}).get("landed") or {}).get("landing_sha")
+        if landing:
+            anc = run_git(repo, "merge-base", "--is-ancestor", landing, args.base)
+            if not anc or anc[0] != 0:
+                errors.append("%s: base %s does not contain blocker %s landing %s"
+                              % (tid, args.base, dep, landing))
+    task_view = dict(task, branch=args.branch)
+    errors.extend(transition_errors(graph, task_view, "in_progress", repo))
+    return errors
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="jstack", description=__doc__.splitlines()[0])
     parser.add_argument("--plan", default="PLAN.md", help="plan file holding the jstack-graph block")
@@ -784,6 +851,10 @@ def main(argv=None):
     check_p.add_argument("task")
     status_p = sub.add_parser("status", help="render status and run restart checks")
     status_p.add_argument("--write", action="store_true", help="write the generated view into the plan")
+    start_p = sub.add_parser("start", help="record branch, base and worktree, then move to in_progress")
+    start_p.add_argument("task"); start_p.add_argument("--branch", required=True)
+    start_p.add_argument("--base", required=True, help="full 40-hex base SHA")
+    start_p.add_argument("--worktree", required=True)
     trans_p = sub.add_parser("transition", help="move a task to a new status, with guards")
     trans_p.add_argument("task")
     trans_p.add_argument("new_status")
@@ -806,7 +877,7 @@ def main(argv=None):
     st = sub.add_parser("set-tip", help="record a task branch tip SHA")
     st.add_argument("task"); st.add_argument("--sha", required=True)
     args = parser.parse_args(argv)
-    needs_lock = (args.command in RECORD_COMMANDS or args.command == "transition"
+    needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:
         with plan_lock(args.plan):
@@ -861,7 +932,7 @@ def _run(args):
             errors.append("%s: stale review: reviewed %s, branch head %s"
                           % (task["id"], review["sha"], head))
         if task.get("status") in ("integrated", "verified", "done"):
-            target = integration_branch(graph) if task.get("status") != "done" else delivery_branch(graph)
+            target = integration_branch(graph, task) if task.get("status") != "done" else delivery_branch(graph)
             merged, reason = is_merged(task, repo, target)
             print("%s: merged into %s: %s (%s)" % (task["id"], target, merged, reason))
         for warn in restart_warnings(graph, repo):
@@ -875,6 +946,15 @@ def _run(args):
         summary = _apply_record(args, task)
         save_plan(args.plan, text, graph)
         print("%s: %s" % (task["id"], summary))
+        return 0
+    if args.command == "start":
+        errors = validate(graph) + start_errors(graph, task, args, repo)
+        if errors:
+            return report_errors(errors)
+        task["branch"], task["base_sha"], task["worktree"] = args.branch, args.base, args.worktree
+        task["status"] = "in_progress"
+        save_plan(args.plan, text, graph)
+        print("%s: in_progress (branch %s, base %s)" % (task["id"], args.branch, args.base))
         return 0
     if args.command == "transition":
         errors = validate(graph) + transition_errors(graph, task, args.new_status, repo)

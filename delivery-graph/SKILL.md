@@ -108,6 +108,7 @@ the `jstack` entry script next to it.
 | `jstack ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
 | `jstack check T3` | One task against git: stale review (reviewed SHA vs current branch head), merged-ness by the merged-branch rules (landed record first, git heuristics only as fallback, a branch with zero own commits is never merged), worktree presence, restart warnings for that task |
 | `jstack status [--write]` | The generated status view plus restart checks for every task (below). `--write` re-renders the view into the plan |
+| `jstack start T3 --branch B --base SHA --worktree PATH` | Only from `ready`. Records where the task runs (base must be a full SHA that exists, and contain every landed blocker), then moves it to `in_progress` with the start guard. Writes nothing on any error |
 | `jstack transition T3 <status>` | The only way status changes. Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
 | `jstack render [--write]` | Print or write the generated status view |
 | `jstack record-review T3 --sha S --verdict pass\|fail --reviewer R` | Record review evidence (full 40-hex SHA) without editing the JSON block by hand |
@@ -124,7 +125,7 @@ lose each other's update. On Windows (no `fcntl`) writes stay atomic
 but are unlocked.
 
 Rules are enforced only where work goes through the CLI: a task starts
-with `transition <task> in_progress`, integrates with
+with `start <task> ...` (or `transition <task> in_progress`), integrates with
 `transition <task> integrated`, and counts as landed with
 `transition <task> done`. Editing `status` in the block by hand bypasses
 every guard and is not allowed during a run.
@@ -140,11 +141,11 @@ branch already in flight; `review -> integrated` needs a passing
 review whose SHA equals the current branch head, passing
 verifications at that exact revision covering every acceptance
 criterion of the task, and proof the reviewed SHA is in the
-integration branch (`integration_branch`, default `main`:
+integration branch (a task's own `integration_branch`, else the graph's, else `main`:
 `merge-base --is-ancestor <review.sha> <branch>`, or a `landed`
 record whose landing SHA is in that branch) — recording `integrated`
 without merging first is refused; `integrated -> verified` needs the
-same coverage at the recorded `candidate_sha`; `verified -> done`
+same coverage at the recorded `candidate_sha`, which must contain the task's reviewed SHA; `verified -> done`
 needs a `landed` record that git proves is in the delivery branch
 (graph field `delivery_branch`, default `main`). `done` only checks
 that ancestry: pushing or deploying past the delivery branch remains
@@ -175,8 +176,11 @@ its own branch, evidence and budget.
 **Restart safety.** `status` and `check` compare saved status with git
 and worktrees before the next step: duplicate in-flight branches or
 worktrees, an `in_progress` task with no worktree holding its branch, a
-ready task whose branch already exists, and a branch tip that moved
-since the plan was written are all flagged, so a restart does not start
+ready task whose branch has commits beyond its recorded base (or
+beyond the integration branch), or sits in a worktree with uncommitted
+changes, and a branch tip that moved since the plan was written are all
+flagged. A branch pre-created for the brief, with no commits and no
+dirty worktree, is quiet, so a restart does not start
 the same task or delivery twice.
 
 **Next step (not implemented): automatic scheduling.** With validate,

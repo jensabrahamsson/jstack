@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entry point: `jstack validate|ready|check|status|transition|render`."""
+"""Entry point: `jstack validate|ready|check|status|start|transition|render`."""
 import os
 import sys
 
