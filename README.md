@@ -167,7 +167,7 @@ a [log](delegated-autonomy/templates/LOG.md), a
   revision, and the in-task repair loop is bounded by an attempt budget
   that demands a new diagnosis when the same failure repeats. Automatic
   scheduling on top of the frontier is a documented next step, not yet
-  implemented. Tests: `python3 -m pytest delivery-graph/tests -q`.
+  implemented. Tests: `./run_tests.sh`.
 
 ### The core ideas in `openai-usage`
 
@@ -229,7 +229,7 @@ Then tell your agent:
 > Builds on the small model, reviews on a different vendor.*
 
 `openai-usage` needs Python 3.9 or later and nothing else. Its tests:
-`python3 -m unittest discover -s ~/jstack/openai-usage/tests`.
+`./run_tests.sh`.
 
 ---
 
