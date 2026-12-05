@@ -116,6 +116,16 @@ since replaced.
 
 Template: `templates/HEARTBEAT.md`.
 
+## Optional safety hooks
+
+A safety net, not a requirement: jstack works without it. `hooks/guard.py` is a stdlib PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME or the repo root, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /path/to/jstack/delegated-autonomy/hooks/guard.py"}]}]}}
+```
+
+Escape hatch, set by the operator only: start Claude with `JSTACK_ALLOW="git push|git stash list"` (command prefixes separated by `|`), or put a prefix on a line in `~/.jstack/allow-once` (consumed on first match). The agent never sets either. Limits: static matching; quoted text is data (`echo "git push"` passes), but variable expansion, `eval` and scripts that run forbidden commands are not seen.
+
 ## 2. Durable context (survives crashes and compaction)
 
 Chat history is not memory. Keep it on disk:
