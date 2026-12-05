@@ -74,6 +74,29 @@ class Guard(unittest.TestCase):
         self.assertIn(r.returncode, (0, 2))
         self.assertNotIn("Traceback", r.stderr)
 
+    def _marker(self, data):
+        os.makedirs(os.path.join(self.home, ".jstack"), exist_ok=True)
+        path = os.path.join(self.home, ".jstack", "allow-once")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def test_non_utf8_marker_blocks(self):
+        self._marker(b"\xff\xfe git push\n")
+        self.assertEqual(self.run_guard("git push").returncode, 2)
+
+    def test_marker_not_consumed_if_command_still_blocked(self):
+        path = self._marker(b"git push\n")
+        self.assertEqual(self.run_guard("git push && git stash").returncode, 2)
+        self.assertEqual(open(path, "rb").read(), b"git push\n")
+
+    def test_here_string_and_quoted_heredoc_are_not_heredocs(self):
+        self.assertEqual(self.run_guard("cat <<< x\ngit stash").returncode, 2)
+        self.assertEqual(self.run_guard("echo '<<EOF'\ngit stash").returncode, 2)
+
+    def test_sh_c_honours_escape(self):
+        self.assertEqual(self.run_guard("bash -c 'git push'", {"JSTACK_ALLOW": "git push"}).returncode, 0)
+
     def test_marker_file_consumed_once(self):
         os.makedirs(os.path.join(self.home, ".jstack"))
         with open(os.path.join(self.home, ".jstack", "allow-once"), "w") as f:
