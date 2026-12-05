@@ -684,6 +684,8 @@ class PolishTests(Base):
         with contextlib.redirect_stdout(out):
             hb.status(self.ctx, self.plan, self.repo)
         self.assertIn("(EXPIRED)", out.getvalue())
+        self.assertIn("effective expiry: 2026-12-12T09:00:00+00:00", out.getvalue())
+        self.assertIn("expiry differs", out.getvalue())
 
     def test_uninstall_keeps_state_without_purge_and_purge_removes_it(self):
         self.quiet(self.install)
@@ -717,7 +719,7 @@ class PolishTests(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(hb.HeartbeatError) as cm:
                 self.install(agent="codex")
-        self.assertIn("did not enforce", str(cm.exception))
+        self.assertIn("not reliably enforced", str(cm.exception))
         self.assertFalse(os.path.exists(self.ctx.home))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

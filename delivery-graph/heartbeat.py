@@ -458,10 +458,12 @@ def missing_sandbox_deps(ctx, agent):
 SAME_KEYS = ("interval_seconds", "until", "agent", "caffeinate", "agent_bin", "log", "plan")
 
 
-UNENFORCED = {"codex": "`codex exec -s read-only` did not enforce read-only in a live probe "
-                       "(codex-cli 0.172.0, macOS): a shell command wrote a file and reached the "
-                       "network, even with -c sandbox_mode=read-only. The heartbeat has no other "
-                       "boundary for codex."}
+UNENFORCED = {"codex": "`codex exec -s read-only` is not reliably enforced here (codex-cli 0.172.0, "
+                       "macOS): a direct shell probe held, but in a linked-worktree probe a "
+                       "shell command wrote a file and reached the network, even with "
+                       "-c sandbox_mode=read-only. The user's codex config (sandbox_mode "
+                       "danger-full-access, approval_policy never, user hooks that run outside "
+                       "the sandbox) may play a part. The heartbeat has no other boundary for codex."}
 
 
 def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
@@ -592,11 +594,17 @@ def status(ctx, plan, repo):
     cfg = _load_config(spec["state_dir"]) or {}
     interval = cfg.get("interval_seconds", MIN_INTERVAL)
     until = cfg.get("until", "?")
+    limit = effective_limit(until, spec["state_dir"])
+    cfg_limit = effective_limit(until, "")
+    effective = datetime.datetime.fromtimestamp(limit, datetime.timezone.utc).isoformat() if limit else "?"
     print("heartbeat: %s" % spec["label"])
     print("installed: yes (%s)" % spec["scheduler"])
     rc = ctx.runner(scheduler_status_cmd(ctx, spec))[0]
     print("loaded in scheduler: %s" % ("yes" if rc == 0 else "no"))
-    print("every: %ds   until: %s%s" % (interval, until, _expired_note(ctx, until, spec["state_dir"])))
+    print("every: %ds   effective expiry: %s%s" % (interval, effective,
+                                                 _expired_note(ctx, until, spec["state_dir"])))
+    if limit != cfg_limit:
+        print("note: expiry differs: heartbeat.json until=%s, wrapper baked expiry wins (stricter)" % until)
     lines = _read_log_tail(spec["state_dir"])
     if not lines:
         print("last run: none yet\nlast exit: -\nnext fire: within %ds" % interval)
@@ -863,8 +871,7 @@ def add_parsers(sub):
                      help="accept codex, whose read-only sandbox was not enforced in a live probe")
     ins.add_argument("--dry-run", action="store_true", help="print plist/unit and commands only")
     _plan_opt(hsub.add_parser("status", help="installed?, next fire, last run, last exit, last log line"))
-    _plan_opt(hsub.add_parser("uninstall", help="remove the heartbeat (state dir is kept unless --purge)"))
-    un = [a for a in hsub.choices.values()][-1]
+    un = _plan_opt(hsub.add_parser("uninstall", help="remove the heartbeat (state dir is kept unless --purge)"))
     un.add_argument("--purge", action="store_true", help="also delete the state dir (pinned code, settings, logs)")
     run_p = hsub.add_parser("run", help="one tick (called by the wrapper)")
     run_p.add_argument("--state-dir", required=True)

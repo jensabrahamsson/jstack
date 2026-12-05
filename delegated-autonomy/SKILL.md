@@ -141,9 +141,12 @@ since replaced.
 - **Other agents.** Only claude has a verified boundary (permission rules plus
   sandbox, live-probed). `codex` is generated with `-s read-only` and
   cannot edit the log, so its final reply is appended to the heartbeat log as a
-  `finding=` line; but in a live probe (codex-cli 0.172.0, macOS) `-s read-only`
-  did NOT enforce: a shell command wrote a file and reached the network. Install
-  therefore refuses codex unless `--allow-unenforced-sandbox` is given. `agy`
+  `finding=` line; but its sandbox is not reliably enforced (codex-cli 0.172.0,
+  macOS): a direct shell probe held, while a linked-worktree probe wrote a file
+  and reached the network. The user's codex config (`sandbox_mode =
+  "danger-full-access"`, `approval_policy = "never"`, user hooks outside the
+  sandbox) may play a part. Install therefore refuses codex unless
+  `--allow-unenforced-sandbox` is given. `agy`
   runs `--mode plan -p`; in the live probe it refused commit, `.git` and file
   writes, curl and script runs while still running `git status`, but that is
   observed behavior, not a documented sandbox, so treat it as best effort.
