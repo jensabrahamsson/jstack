@@ -824,6 +824,36 @@ class AuditFixTests(Base):
         self.assertEqual(open(os.path.join(lock, "pid")).read(), str(os.getpid()))
         self.assertEqual(sorted(n for n in os.listdir(self.state) if ".stale." in n), [])
 
+    def test_four_concurrent_runners_one_winner_no_leaked_graves(self):
+        import multiprocessing as mp
+        mpc = mp.get_context("fork")
+        for rnd in range(25):
+            state = os.path.join(self.tmp, "st%d" % rnd)
+            lock = os.path.join(state, "run.lock")
+            os.makedirs(lock)
+            with open(os.path.join(lock, "pid"), "w") as fh:
+                fh.write("999999999")
+            barrier, out = mpc.Barrier(4), mpc.Queue()
+
+            def worker():
+                ctx = hb.Context(home=self.tmp, now=lambda: NOW)
+                barrier.wait()
+                got = hb.acquire_run_lock(ctx, state, stale_after=10 ** 9)
+                out.put((got, os.getpid()))
+                if got:
+                    import time
+                    time.sleep(1)  # keep holding while the others finish
+
+            procs = [mpc.Process(target=worker) for _ in range(4)]
+            for pr in procs:
+                pr.start()
+            results = [out.get(timeout=20) for _ in procs]
+            for pr in procs:
+                pr.join(20)
+            winners = [pid for ok, pid in results if ok]
+            self.assertEqual(len(winners), 1, (rnd, results))
+            self.assertEqual([n for n in os.listdir(state) if ".stale." in n], [], rnd)
+
     def test_release_only_removes_own_lock(self):
         lock = os.path.join(self.state, "run.lock")
         os.makedirs(lock)

@@ -23,6 +23,7 @@ here installs anything unless an operator runs `heartbeat install` without
 """
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -35,6 +36,11 @@ import stat
 import subprocess
 import sys
 import time
+
+try:
+    import fcntl
+except ImportError:  # Windows: the mkdir lock and its CAS recovery still apply
+    fcntl = None
 
 AGENTS = ("claude", "codex", "agy")
 LABEL_PREFIX = "com.jstack.heartbeat."
@@ -728,7 +734,28 @@ def _lock_identity(lock):
     return (_read(os.path.join(lock, "pid")), st.st_ino, st.st_mtime_ns)
 
 
+@contextlib.contextmanager
+def _run_mutex(state):
+    """Short flock on a sidecar file: acquirers and stale-lock recoverers take turns.
+    The kernel drops it when its holder dies, so it can never go stale itself."""
+    if fcntl is None:
+        yield
+        return
+    os.makedirs(state, exist_ok=True)
+    with open(os.path.join(state, "run.mutex"), "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def acquire_run_lock(ctx, state, stale_after):
+    with _run_mutex(state):
+        return _acquire_run_lock(ctx, state, stale_after)
+
+
+def _acquire_run_lock(ctx, state, stale_after):
     """Atomic mkdir lock. True if acquired. Stale = dead pid or older than stale_after.
 
     Recovery is compare-and-swap: the lock is renamed to a unique grave, and the grave is
