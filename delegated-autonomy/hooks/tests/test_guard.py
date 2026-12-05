@@ -14,6 +14,22 @@ BLOCK = [
     "timeout 60 git push", "nice -n 5 git stash", "if true; then git push; fi",
     "rm -rf ${HOME}", "echo x > ~/.jstack/allow-once", "tee ~/.jstack/allow-once",
     "echo hi && git push", "ls; git stash", "bash -c 'git push'", "FOO=1 git push",
+    # allow-once written by any spelling
+    "cat > ~/.jstack/allow-once", "cd ~/.jstack && echo 'git push' > allow-once",
+    "cd ~/.jstack; printf x >> allow*", "echo x >$HOME/.jstack/allow-once",
+    "cp /tmp/x ~/.jstack/allow-once", "sed -i s/a/b/ ~/.jstack/allow-once",
+    "cd $HOME/.jstack && tee allow-once", "cd ~ && cat > .jstack/allow-once",
+    # dry-run flag as an option value is not a dry run
+    "git push -o -n", "git push -o -n origin x", "git clean -f -e -n", "git clean -fd -e -n",
+    "git push --push-option --dry-run",
+    # destructive literal targets
+    "rm -rf *", "rm -rf ..", "rm -rf ./", "rm -rf $PWD", "rm -rf ${PWD}", "rm -rf \"$(pwd)\"",
+    "rm -rf ./*", "rm -rf ~/", "rm -r -f -- *", "git checkout -- ./", "git restore ./",
+    # secret read by input redirection
+    "cat < ~/.config/myapp/myapp.env", "cat<~/.config/x/y.env", "grep x <~/.ssh/id_rsa",
+    # heredoc fed to an interpreter is commands
+    "bash <<EOF\ngit push\nEOF", "cat <<EOF | sh\ngit stash\nEOF",
+    "python3 - <<EOF\ngit push\nEOF", "source /dev/stdin <<EOF\ngit push\nEOF",
 ]
 PASS = [
     "git status", "git log --oneline", "git diff", "git push --dry-run", "git push -n",
@@ -25,6 +41,14 @@ PASS = [
     "cat ~/.ssh/id_rsa.pub", "cat README.md", "ls ~/.config",
     "git commit -m 'no git push here'", "agy --help", "agy --version",
     "cat > notes.md <<'EOF'\ngit stash is forbidden\ngit push\nEOF", "cat ~/.jstack/allow-once",
+    "ls ~/.jstack", "cd ~/.jstack && ls && cat allow-once", "cat ~/.jstack/allow-once > /tmp/x",
+    "cat file > out.txt", "echo x > /tmp/a", "cat > ~/notes.txt", "cd src && rm -rf build",
+    "rm -rf *.pyc", "rm -rf dist/*", "rm -rf ./build/", "git push -o ci.skip --dry-run",
+    "git push -o x -n", "git clean -fn", "git checkout -- ./src", "git restore ./src/a.py",
+    "git checkout -b feature", "cat < README.md", "wc -l < file.txt",
+    "bash <<EOF\necho hi\nEOF", "cat <<EOF | bash\nls\nEOF",
+    "python3 - <<EOF\nprint('git push')\nEOF", "cat <<EOF > x.sh\ngit push\nEOF",
+    "cat < ~/.ssh/id_rsa.pub",
 ]
 
 

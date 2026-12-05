@@ -54,21 +54,39 @@ def heredoc_delims(line):
     return found
 
 
+def feeds_interpreter(line):
+    """True if a command on this line runs its stdin as code (sh/bash/zsh, python -, source)."""
+    for seg in split_segments(line, heredocs=False):
+        t = strip_prefix(seg)
+        if not t:
+            continue
+        c = os.path.basename(t[0])
+        if c in SHELLS and "-c" not in t[1:] or c in ("source", ".") \
+                or c.startswith("python") and "-" in t[1:]:
+            return True
+    return False
+
+
 def strip_heredocs(cmd):
-    out, pending = [], []
+    """Drop heredoc bodies (data), except bodies fed to a shell/python interpreter (commands)."""
+    out, pending, keep = [], [], False
     for line in cmd.split("\n"):
         if pending:
             if line.strip() == pending[0]:
                 pending.pop(0)
+            elif keep:
+                out.append(line)
             continue
         out.append(line)
         pending = heredoc_delims(line)
+        keep = bool(pending) and feeds_interpreter(line)
     return "\n".join(out)
 
 
-def split_segments(cmd):
+def split_segments(cmd, heredocs=True):
     """Split on ; & | newline outside quotes. Returns lists of tokens."""
-    cmd = strip_heredocs(cmd)
+    if heredocs:
+        cmd = strip_heredocs(cmd)
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
         lex.whitespace = " \t\r"
@@ -129,8 +147,91 @@ def has_flag(args, short, long_):
     return False
 
 
+def dry_run(args, short_val, long_val):
+    """True if -n/--dry-run is a standalone flag, not the value of an option like -o or -e."""
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+        elif a == "--":
+            return False
+        elif a == "--dry-run":
+            return True
+        elif a.startswith("--"):
+            skip = a in long_val
+        elif a.startswith("-") and len(a) > 1:
+            for j, ch in enumerate(a[1:]):
+                if ch in short_val:
+                    skip = j == len(a) - 2
+                    break
+                if ch == "n":
+                    return True
+    return False
+
+
+ALL_PATHS = {".", "./", "*", "./*", ":/"}
+DANGER_RM = {"*", ".", "..", "./", "../", "./*", "../*", "~", "~/", "/", "/*", "~/*", "$", "$PWD",
+             "${PWD}", "$(pwd)", "`pwd`", "$PWD/", "${PWD}/", "$PWD/*", "${PWD}/*", ".*", "./.*"}
+
+
+def expand(path, home):
+    return os.path.expanduser(path.replace("${HOME}", home).replace("$HOME", home))
+
+
+def is_secret(t, home):
+    p = expand(t, home).replace(home, "~")
+    return bool(SECRET_RE.search(p)) and not t.endswith(".pub")
+
+
+def in_redirects(toks):
+    """Targets of `< file`, `<file`, `cmd<file` (not `<<` heredocs/here-strings)."""
+    out = []
+    for i, t in enumerate(toks):
+        if t in ("<", "0<"):
+            if i + 1 < len(toks):
+                out.append(toks[i + 1])
+        elif "<" in t and "<<" not in t and not t.startswith("<("):
+            tail = t.split("<", 1)[1]
+            if tail:
+                out.append(tail)
+    return out
+
+
+def out_redirects(toks):
+    out = []
+    for i, t in enumerate(toks):
+        m = re.match(r"^[0-9&]*>>?\|?(.*)$", t)
+        if m and "<" not in t.split(">")[0]:
+            out.append(m.group(1) or (toks[i + 1] if i + 1 < len(toks) else ""))
+    return out
+
+
+JSTACK_WRITERS = {"tee", "touch", "truncate", "rm", "chmod", "dd", "ln", "perl", "ruby", "node",
+                  "python", "python3", "unlink", "shred"}
+DEST_LAST = {"cp", "mv", "install", "rsync", "ln"}
+
+
+def writes_jstack(toks, jcwd):
+    """Heuristic: does this segment write inside ~/.jstack (incl. cd-relative, globs)?"""
+    toks = strip_prefix(toks)
+    if not toks:
+        return False
+    cmd, args = os.path.basename(toks[0]), toks[1:]
+    mention = lambda t: ".jstack" in t or (jcwd and not t.startswith("-"))
+    if any(mention(t) for t in out_redirects(toks)):
+        return True
+    if cmd in DEST_LAST:
+        pos = [t for t in args if not t.startswith("-")]
+        return bool(pos) and mention(pos[-1])
+    if cmd == "sed" and has_flag(args, "i", ("--in-place",)):
+        return any(".jstack" in t for t in args) or jcwd
+    if cmd in JSTACK_WRITERS or cmd.startswith("python"):
+        return any(".jstack" in t for t in args) or jcwd
+    return False
+
+
 def under_root(path, cwd, home):
-    p = os.path.expanduser(path.replace("${HOME}", home).replace("$HOME", home))
+    p = expand(path, home)
     p = os.path.realpath(os.path.join(cwd or ".", p))
     if p in (home, "/", os.path.realpath(home)):
         return True
@@ -144,7 +245,12 @@ def under_root(path, cwd, home):
         d = nd
 
 
-def check_segment(toks, cwd, home, depth=0, allowed=None):
+def check_segment(toks, cwd, home, depth=0, allowed=None, jcwd=False):
+    for t in in_redirects(toks):
+        if is_secret(t, home):
+            return "reading secret files (~/.config/**/*.env, id_rsa) is blocked; ask the operator."
+    if writes_jstack(toks, jcwd):
+        return "allow-once is operator-only; the operator edits ~/.jstack/allow-once by hand."
     toks = strip_prefix(toks)
     if not toks:
         return None
@@ -157,24 +263,26 @@ def check_segment(toks, cwd, home, depth=0, allowed=None):
     if cmd == "git":
         sub, a = git_parts(toks)
         if sub == "push":
-            if has_flag(a, "n", ("--dry-run",)):
+            if dry_run(a, "o", ("--push-option", "--receive-pack", "--exec", "--repo", "--signed")):
                 return None
             return "git push is reserved for the operator; ask them to push (or set JSTACK_ALLOW)."
         if sub == "reset" and "--hard" in a:
             return "git reset --hard destroys work; use a new commit or ask the operator."
-        if sub == "clean" and has_flag(a, "f", ("--force",)) and not has_flag(a, "n", ("--dry-run",)):
+        if sub == "clean" and has_flag(a, "f", ("--force",)) and not dry_run(a, "e", ("--exclude",)):
             return "git clean -f deletes untracked files; use git clean -n to preview, or ask the operator."
         if sub == "stash":
             return "git stash is forbidden (hides work); commit on a branch instead."
-        if sub == "checkout" and ("--" in a and a[a.index("--") + 1:] in (["."], ["*"]) or a == ["."]):
+        if sub == "checkout" and any(x in ALL_PATHS for x in a):
             return "git checkout -- . discards all changes; name specific files or ask the operator."
-        if sub == "restore" and any(x in (".", "*") for x in a) and not (
+        if sub == "restore" and any(x in ALL_PATHS for x in a) and not (
                 "--staged" in a and "--worktree" not in a and "-W" not in a):
             return "git restore . discards all changes; name specific files or ask the operator."
     if cmd == "rm" and has_flag(args, "r", ("--recursive",)) or cmd == "rm" and has_flag(args, "R", ()):
         if has_flag(args, "f", ("--force",)):
             for t in args:
-                if not t.startswith("-") and under_root(t, cwd, home):
+                if t.startswith("-"):
+                    continue
+                if t in DANGER_RM or re.match(r"^(\.{0,2}/)*\*+$", t) or under_root(t, cwd, home):
                     return "rm -rf on HOME, / or the repo root is blocked; remove a subdirectory instead."
     if cmd == "codex" and any(a.startswith("--dangerously-bypass") for a in args):
         return "codex --dangerously-bypass* is forbidden; run it sandboxed."
@@ -188,16 +296,19 @@ def check_segment(toks, cwd, home, depth=0, allowed=None):
         return "allow-once is operator-only; the operator edits ~/.jstack/allow-once by hand."
     if cmd in READERS:
         for t in args:
-            if not t.startswith("-") and SECRET_RE.search(os.path.expanduser(t).replace(home, "~")):
-                if not t.endswith(".pub"):
-                    return "reading secret files (~/.config/**/*.env, id_rsa) is blocked; ask the operator."
+            if not t.startswith("-") and is_secret(t, home):
+                return "reading secret files (~/.config/**/*.env, id_rsa) is blocked; ask the operator."
     return None
 
 
 def check_command(cmd, cwd, home, depth=0, allowed=None):
     """Return first reason for a blocked segment not allowed by `allowed(segtext)`."""
-    for seg in split_segments(cmd):
-        reason = check_segment(seg, cwd, home, depth, allowed)
+    segs = split_segments(cmd)
+    jcwd = "/.jstack" in (cwd or "") or any(
+        os.path.basename(strip_prefix(s_)[0]) in ("cd", "pushd") and any(".jstack" in t for t in s_[1:])
+        for s_ in segs if strip_prefix(s_))
+    for seg in segs:
+        reason = check_segment(seg, cwd, home, depth, allowed, jcwd)
         if reason and not (allowed and allowed(" ".join(seg))):
             return reason
     return None
