@@ -124,7 +124,7 @@ A safety net, not a requirement: jstack works without it. `hooks/guard.py` is a 
 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /path/to/jstack/delegated-autonomy/hooks/guard.py"}]}]}}
 ```
 
-Escape hatch, set by the operator only: start Claude with `JSTACK_ALLOW="git push|git stash list"` (command prefixes separated by `|`), or put a prefix on a line in `~/.jstack/allow-once` (consumed on first match). The agent never sets either. Limits: static matching; quoted text is data (`echo "git push"` passes), but variable expansion, `eval` and scripts that run forbidden commands are not seen.
+Escape hatch, set by the operator only: start Claude with `JSTACK_ALLOW="git push|git stash list"` (command prefixes separated by `|`), or put a prefix on a line in `~/.jstack/allow-once` (consumed on first match). The agent never sets either (writes to that file are blocked; the operator edits it by hand). The override applies per command segment, so `git push && rm -rf ~` is still blocked. Limits: static matching; quoted text is data (`echo "git push"` passes), but variable expansion, `eval` and scripts that run forbidden commands are not seen.
 
 ## 2. Durable context (survives crashes and compaction)
 

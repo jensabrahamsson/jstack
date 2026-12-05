@@ -11,6 +11,8 @@ BLOCK = [
     "codex exec --dangerously-bypass-approvals-and-sandbox x",
     "agy run x", "agy --mode edit x",
     "cat ~/.config/myapp/myapp.env", "head ~/.ssh/id_rsa",
+    "timeout 60 git push", "nice -n 5 git stash", "if true; then git push; fi",
+    "rm -rf ${HOME}", "echo x > ~/.jstack/allow-once", "tee ~/.jstack/allow-once",
     "echo hi && git push", "ls; git stash", "bash -c 'git push'", "FOO=1 git push",
 ]
 PASS = [
@@ -21,7 +23,8 @@ PASS = [
     "echo \"git push\"", "echo 'git stash'", "grep 'git reset --hard' README.md",
     "codex exec x", "agy --mode plan x", "agy --mode=plan x",
     "cat ~/.ssh/id_rsa.pub", "cat README.md", "ls ~/.config",
-    "git commit -m 'no git push here'",
+    "git commit -m 'no git push here'", "agy --help", "agy --version",
+    "cat > notes.md <<'EOF'\ngit stash is forbidden\ngit push\nEOF", "cat ~/.jstack/allow-once",
 ]
 
 
@@ -59,6 +62,17 @@ class Guard(unittest.TestCase):
     def test_env_escape(self):
         self.assertEqual(self.run_guard("git push origin x", {"JSTACK_ALLOW": "git push"}).returncode, 0)
         self.assertEqual(self.run_guard("git stash", {"JSTACK_ALLOW": "git push"}).returncode, 2)
+
+    def test_escape_is_per_segment(self):
+        r = self.run_guard("git push && rm -rf ~", {"JSTACK_ALLOW": "git push"})
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.run_guard("git push && git status", {"JSTACK_ALLOW": "git push"}).returncode, 0)
+
+    def test_unreadable_marker_fails_open(self):
+        os.makedirs(os.path.join(self.home, ".jstack", "allow-once"))  # a directory, not a file
+        r = self.run_guard("git push")
+        self.assertIn(r.returncode, (0, 2))
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_marker_file_consumed_once(self):
         os.makedirs(os.path.join(self.home, ".jstack"))

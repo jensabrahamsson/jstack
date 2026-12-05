@@ -22,12 +22,26 @@ import sys
 SHELLS = {"sh", "bash", "zsh", "dash"}
 READERS = {"cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "awk",
            "cp", "mv", "strings", "xxd", "base64", "source", ".", "open", "scp", "curl"}
-WRAPPERS = {"sudo", "command", "env", "nohup", "time", "exec", "xargs"}
+WRAPPERS = {"sudo", "command", "env", "nohup", "time", "exec", "xargs", "nice", "timeout"}
+KEYWORDS = {"then", "do", "else", "{", "!", "if", "while", "until", "elif"}
 SECRET_RE = re.compile(r"(\.config/.*\.env$|(^|/)id_(rsa|ed25519|ecdsa|dsa)$)")
+
+
+def strip_heredocs(cmd):
+    out, pending = [], []
+    for line in cmd.split("\n"):
+        if pending:
+            if line.strip() == pending[0]:
+                pending.pop(0)
+            continue
+        out.append(line)
+        pending = [m.group(1) for m in re.finditer(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", line)]
+    return "\n".join(out)
 
 
 def split_segments(cmd):
     """Split on ; & | newline outside quotes. Returns lists of tokens."""
+    cmd = strip_heredocs(cmd)
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|()\n")
         lex.whitespace = " \t\r"
@@ -53,8 +67,11 @@ def strip_prefix(toks):
     i = 0
     while i < len(toks):
         t = toks[i]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in WRAPPERS:
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in WRAPPERS or t in KEYWORDS:
             i += 1
+            if t in ("timeout", "nice"):
+                while i < len(toks) and (toks[i].startswith("-") or re.match(r"^\d+[smhd]?$", toks[i])):
+                    i += 1
         elif t.startswith("-") and i > 0 and toks[i - 1] in WRAPPERS:
             i += 1
         else:
@@ -86,7 +103,7 @@ def has_flag(args, short, long_):
 
 
 def under_root(path, cwd, home):
-    p = os.path.expanduser(path.replace("$HOME", home))
+    p = os.path.expanduser(path.replace("${HOME}", home).replace("$HOME", home))
     p = os.path.realpath(os.path.join(cwd or ".", p))
     if p in (home, "/", os.path.realpath(home)):
         return True
@@ -134,11 +151,14 @@ def check_segment(toks, cwd, home, depth=0):
                     return "rm -rf on HOME, / or the repo root is blocked; remove a subdirectory instead."
     if cmd == "codex" and any(a.startswith("--dangerously-bypass") for a in args):
         return "codex --dangerously-bypass* is forbidden; run it sandboxed."
-    if cmd == "agy":
+    if cmd == "agy" and not any(a in ("--help", "-h", "--version", "-v") for a in args):
         ok = any(a == "--mode=plan" for a in args) or any(
             a == "--mode" and i + 1 < len(args) and args[i + 1] == "plan" for i, a in enumerate(args))
         if not ok:
             return "agy must run with --mode plan."
+    if cmd not in ("cat", "less", "more", "head", "tail", "grep", "rg", "ls", "bat") and any(
+            ".jstack/allow-once" in t for t in toks):
+        return "allow-once is operator-only; the operator edits ~/.jstack/allow-once by hand."
     if cmd in READERS:
         for t in args:
             if not t.startswith("-") and SECRET_RE.search(os.path.expanduser(t).replace(home, "~")):
@@ -147,10 +167,11 @@ def check_segment(toks, cwd, home, depth=0):
     return None
 
 
-def check_command(cmd, cwd, home, depth=0):
+def check_command(cmd, cwd, home, depth=0, allowed=None):
+    """Return first reason for a blocked segment not allowed by `allowed(segtext)`."""
     for seg in split_segments(cmd):
         reason = check_segment(seg, cwd, home, depth)
-        if reason:
+        if reason and not (allowed and allowed(" ".join(seg))):
             return reason
     return None
 
@@ -159,26 +180,29 @@ def norm(s):
     return " ".join(s.split())
 
 
-def escaped(cmd, home, env):
+def make_allowed(home, env):
     allow = [norm(x) for x in env.get("JSTACK_ALLOW", "").split("|") if x.strip()]
-    c = norm(cmd)
-    if any(c.startswith(a) for a in allow):
-        return True
     path = os.path.join(home, ".jstack", "allow-once")
-    try:
-        lines = open(path).read().splitlines()
-    except OSError:
-        return False
-    for i, line in enumerate(lines):
-        if line.strip() and c.startswith(norm(line)):
-            del lines[i]
-            try:
-                with open(path, "w") as f:
-                    f.write("\n".join(lines) + ("\n" if lines else ""))
-            except OSError:
-                pass
+
+    def allowed(seg):
+        c = norm(seg)
+        if any(c.startswith(a) for a in allow):
             return True
-    return False
+        try:
+            lines = open(path).read().splitlines()
+        except OSError:
+            return False
+        for i, line in enumerate(lines):
+            if line.strip() and c.startswith(norm(line)):
+                del lines[i]
+                try:
+                    with open(path, "w") as f:
+                        f.write("\n".join(lines) + ("\n" if lines else ""))
+                except OSError:
+                    pass
+                return True
+        return False
+    return allowed
 
 
 def main():
@@ -188,11 +212,12 @@ def main():
             return 0
         cmd = data.get("tool_input", {}).get("command", "")
         home = os.environ.get("HOME", os.path.expanduser("~"))
-        reason = check_command(cmd, data.get("cwd") or os.getcwd(), home)
+        reason = check_command(cmd, data.get("cwd") or os.getcwd(), home,
+                               allowed=make_allowed(home, os.environ))
     except Exception as e:  # safety net: never block on our own failure
         print(f"jstack guard: skipped ({type(e).__name__}: {e})", file=sys.stderr)
         return 0
-    if reason and not escaped(cmd, home, os.environ):
+    if reason:
         print(f"jstack guard: blocked. {reason} Operator override: JSTACK_ALLOW=\"<command prefix>\" "
               f"or a line in ~/.jstack/allow-once.", file=sys.stderr)
         return 2
