@@ -13,6 +13,7 @@ Operator escape hatch (never set by the agent):
 Limits: static token matching. Quoted strings are data (echo "git push" passes).
 Variable expansion, eval, and scripts that run forbidden commands are not seen.
 """
+import fnmatch
 import json
 import os
 import re
@@ -197,12 +198,24 @@ def in_redirects(toks):
     return out
 
 
+def is_jstack(t):
+    """True if a path component is exactly `.jstack` (or a glob that matches it).
+    `x.jstack.lock`, `notes.jstack.txt` and `~/.jstack-old` are not."""
+    for comp in t.split("/"):
+        if comp == ".jstack" or (comp.startswith(".j") and any(c in comp for c in "*?[")
+                                        and fnmatch.fnmatchcase(".jstack", comp)):
+            return True
+    return False
+
+
 def out_redirects(toks):
     out = []
     for i, t in enumerate(toks):
         m = re.match(r"^[0-9&]*>>?\|?(.*)$", t)
         if m and "<" not in t.split(">")[0]:
-            out.append(m.group(1) or (toks[i + 1] if i + 1 < len(toks) else ""))
+            target = m.group(1) or (toks[i + 1] if i + 1 < len(toks) else "")
+            if target != "/dev/null" and not target.startswith("&"):
+                out.append(target)
     return out
 
 
@@ -217,16 +230,16 @@ def writes_jstack(toks, jcwd):
     if not toks:
         return False
     cmd, args = os.path.basename(toks[0]), toks[1:]
-    mention = lambda t: ".jstack" in t or (jcwd and not t.startswith("-"))
+    mention = lambda t: is_jstack(t) or (jcwd and not t.startswith("-"))
     if any(mention(t) for t in out_redirects(toks)):
         return True
     if cmd in DEST_LAST:
         pos = [t for t in args if not t.startswith("-")]
         return bool(pos) and mention(pos[-1])
     if cmd == "sed" and has_flag(args, "i", ("--in-place",)):
-        return any(".jstack" in t for t in args) or jcwd
+        return any(is_jstack(t) for t in args) or jcwd
     if cmd in JSTACK_WRITERS or cmd.startswith("python"):
-        return any(".jstack" in t for t in args) or jcwd
+        return any(is_jstack(t) for t in args) or jcwd
     return False
 
 
@@ -282,7 +295,10 @@ def check_segment(toks, cwd, home, depth=0, allowed=None, jcwd=False):
             for t in args:
                 if t.startswith("-"):
                     continue
-                if t in DANGER_RM or re.match(r"^(\.{0,2}/)*\*+$", t) or under_root(t, cwd, home):
+                glob_in_root = any(c in os.path.basename(t) for c in "*?[") and \
+                    bool(os.path.dirname(t)) and under_root(os.path.dirname(t), cwd, home)
+                if t in DANGER_RM or re.match(r"^(\.{0,2}/)*\*+$", t) or under_root(t, cwd, home) \
+                        or glob_in_root:
                     return "rm -rf on HOME, / or the repo root is blocked; remove a subdirectory instead."
     if cmd == "codex" and any(a.startswith("--dangerously-bypass") for a in args):
         return "codex --dangerously-bypass* is forbidden; run it sandboxed."
@@ -294,6 +310,10 @@ def check_segment(toks, cwd, home, depth=0, allowed=None, jcwd=False):
     if cmd not in ("cat", "less", "more", "head", "tail", "grep", "rg", "ls", "bat") and any(
             ".jstack/allow-once" in t for t in toks):
         return "allow-once is operator-only; the operator edits ~/.jstack/allow-once by hand."
+    if cmd == "dd":
+        for t in args:
+            if t.startswith("if=") and is_secret(t[3:], home):
+                return "reading secret files (~/.config/**/*.env, id_rsa) is blocked; ask the operator."
     if cmd in READERS:
         for t in args:
             if not t.startswith("-") and is_secret(t, home):
@@ -305,7 +325,7 @@ def check_command(cmd, cwd, home, depth=0, allowed=None):
     """Return first reason for a blocked segment not allowed by `allowed(segtext)`."""
     segs = split_segments(cmd)
     jcwd = "/.jstack" in (cwd or "") or any(
-        os.path.basename(strip_prefix(s_)[0]) in ("cd", "pushd") and any(".jstack" in t for t in s_[1:])
+        os.path.basename(strip_prefix(s_)[0]) in ("cd", "pushd") and any(is_jstack(t) for t in s_[1:])
         for s_ in segs if strip_prefix(s_))
     for seg in segs:
         reason = check_segment(seg, cwd, home, depth, allowed, jcwd)

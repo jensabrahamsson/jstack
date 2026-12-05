@@ -25,6 +25,9 @@ BLOCK = [
     # destructive literal targets
     "rm -rf *", "rm -rf ..", "rm -rf ./", "rm -rf $PWD", "rm -rf ${PWD}", "rm -rf \"$(pwd)\"",
     "rm -rf ./*", "rm -rf ~/", "rm -r -f -- *", "git checkout -- ./", "git restore ./",
+    "rm -rf $HOME/*", "rm -rf \"$HOME\"/*", "rm -rf ~/.*", "rm -rf ${HOME}/*",
+    "dd if=~/.ssh/id_rsa of=/tmp/x", "dd if=~/.config/myapp/myapp.env",
+    "echo x >> ./.jst*/allow-once", "cd ~/.jst* && echo x > allow-once",
     # secret read by input redirection
     "cat < ~/.config/myapp/myapp.env", "cat<~/.config/x/y.env", "grep x <~/.ssh/id_rsa",
     # heredoc fed to an interpreter is commands
@@ -48,7 +51,10 @@ PASS = [
     "git checkout -b feature", "cat < README.md", "wc -l < file.txt",
     "bash <<EOF\necho hi\nEOF", "cat <<EOF | bash\nls\nEOF",
     "python3 - <<EOF\nprint('git push')\nEOF", "cat <<EOF > x.sh\ngit push\nEOF",
-    "cat < ~/.ssh/id_rsa.pub",
+    "cat < ~/.ssh/id_rsa.pub", "rm -f PLAN.md.jstack.lock", "echo x > notes.jstack.txt",
+    "mkdir ~/.jstack-old && echo y > ~/.jstack-old/y", "cd ~/.jstack && ls 2>/dev/null",
+    "cd ~/.jstack && ls", "rm -rf build/*", "dd if=/dev/zero of=/tmp/x count=1",
+    "dd if=~/.ssh/id_rsa.pub",
 ]
 
 
