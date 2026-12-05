@@ -15,3 +15,8 @@
   user-only settings, read-only absolute-path jstack rules, agy uses `-p`,
   `--plan` accepted after the subcommand, expiry check inside the wrapper,
   rollback on failed bootstrap, reinstall updates, one heartbeat per plan.
+- Heartbeat round 2: Bash sandbox via generated `--settings`, `Edit(./**)`
+  with `//`-absolute deny rules, no git commit/add or built-in-git allow rules,
+  pinned read-only copy of the jstack code, expiry baked into the wrapper (the
+  stricter of wrapper and heartbeat.json wins), stdin from /dev/null, and a
+  manual live probe in `delivery-graph/tests/manual/live_probe.py`.

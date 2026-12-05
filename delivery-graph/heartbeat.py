@@ -49,6 +49,7 @@ class HeartbeatError(Exception):
 # --------------------------------------------------------------------------
 
 def default_runner(cmd, **kw):
+    kw.setdefault("stdin", subprocess.DEVNULL)
     proc = subprocess.run(cmd, capture_output=True, text=True, **kw)
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
@@ -109,23 +110,47 @@ def jstack_prefix(python, cli, plan):
     return shlex.join([python, cli, "--plan", plan])
 
 
+def _abs_rule(path):
+    """Read/Edit rules write an absolute path as //path (permissions docs: a single
+    leading slash anchors at the settings source, not the filesystem root)."""
+    return "/" + path
+
+
 def claude_rules(expired, prefix, state_dir):
-    """(allowed, disallowed) rules. Only read-only jstack subcommands are allowed;
-    install/uninstall/session start are never reachable. No test runner: a
-    heartbeat monitors, commits and reports; it does not execute repo scripts."""
+    """(allowed, disallowed) rules, per code.claude.com/docs/en/permissions.
+
+    Read-only git (status/log/diff) comes from Claude's built-in read-only command
+    set, not from allow rules (an allow rule for `git log` also accepted --output=).
+    No git add/commit and no test runner: the Bash sandbox denies writes to .git, and a
+    heartbeat monitors and reports. Edit rules also cover Write (Write(...) rules
+    are ignored by Claude Code). Bare Edit would pre-approve paths outside the working
+    directories, so the allow is scoped to Edit(./**)."""
     jstack = ["Bash(%s %s:*)" % (prefix, sub) for sub in READONLY_SUBCOMMANDS]
-    git_read = ["Bash(git status:*)", "Bash(git log:*)", "Bash(git diff:*)"]
     if expired:
-        return ["Read", "Glob", "Grep"] + git_read + jstack[:1] + jstack[3:], []
-    allowed = ["Read", "Glob", "Grep", "Edit", "Write"] + git_read + \
-        ["Bash(git add:*)", "Bash(git commit:*)"] + jstack
+        return ["Read", "Glob", "Grep"] + jstack[:1] + jstack[3:], []
+    allowed = ["Read", "Glob", "Grep", "Edit(./**)"] + jstack
     denied = ["Bash(git push:*)", "Bash(git merge:*)", "Bash(git reset:*)", "Bash(git clean:*)",
               "Bash(git rebase:*)", "Bash(git stash:*)", "Bash(git config:*)",
-              "Bash(git worktree:*)", "Bash(git checkout:*)", "Bash(git switch:*)"]
-    for tool in ("Edit", "Write"):
-        for path in ("**/.git/**", "**/.claude/**", "**/run_tests.sh", state_dir + "/**"):
-            denied.append("%s(%s)" % (tool, path))
+              "Bash(git worktree:*)", "Bash(git checkout:*)", "Bash(git switch:*)",
+              "Bash(git commit:*)", "Bash(git add:*)", "Bash(git * --output*)"]
+    if state_dir:
+        denied.append("Edit(%s/**)" % _abs_rule(state_dir))
+    denied += ["Edit(**/.git/**)", "Edit(**/.claude/**)", "Edit(**/run_tests.sh)"]
     return allowed, denied
+
+
+def claude_settings(repo, state_dir):
+    """Settings passed with --settings: Bash sandbox (no network, no writes to
+    .git/.claude/the state dir; fail closed if the sandbox cannot start) and
+    no Write/Edit outside the working directory."""
+    return {
+        "sandbox": {
+            "enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
+            "filesystem": {"denyWrite": [repo + "/.git", repo + "/.claude", state_dir]},
+            "network": {"allowedDomains": []},
+        },
+        "permissions": {"blockWritesOutsideWorkingDirectories": True},
+    }
 
 
 def agent_command(agent, prompt, expired, cli=None, python=None, plan="PLAN.md",
@@ -136,7 +161,10 @@ def agent_command(agent, prompt, expired, cli=None, python=None, plan="PLAN.md",
         prefix = jstack_prefix(python or sys.executable, cli or "jstack_cli.py", plan)
         allowed, denied = claude_rules(expired, prefix, state_dir)
         cmd = [binary, "-p", prompt, "--permission-mode", "dontAsk",
-               "--setting-sources", "user", "--allowedTools"] + allowed
+               "--setting-sources", "user"]
+        if state_dir:
+            cmd += ["--settings", os.path.join(state_dir, "settings.json")]
+        cmd += ["--allowedTools"] + allowed
         if denied:
             cmd += ["--disallowedTools"] + denied
         return cmd
@@ -201,12 +229,14 @@ def build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log=None, ag
         "caffeinate": bool(caffeinate), "state_dir": state,
         "wrapper": os.path.join(state, "wrapper.sh"),
         "config_path": os.path.join(state, "heartbeat.json"),
+        "settings_path": os.path.join(state, "settings.json"),
         "plist_path": os.path.join(ctx.home, "Library", "LaunchAgents", label + ".plist"),
         "service_path": os.path.join(ctx.home, ".config", "systemd", "user", label + ".service"),
         "timer_path": os.path.join(ctx.home, ".config", "systemd", "user", label + ".timer"),
         "path_env": minimal_path(ctx, agent_bin),
         "agent_bin": agent_bin, "python": sys.executable, "uid": ctx.uid,
-        "cli": os.path.join(os.path.dirname(os.path.abspath(__file__)), "jstack_cli.py"),
+        "cli": os.path.join(state, "code", "jstack_cli.py"),
+        "cli_source_dir": os.path.dirname(os.path.abspath(__file__)),
         "until_epoch": int(parse_until(until).timestamp()) if until else 0,
     }
 
@@ -267,18 +297,19 @@ def render_wrapper(spec):
             "  if [ ! -d %s ] || [ ! -f %s ]; then\n"
             "    # repo or jstack checkout is gone after expiry: remove this job\n"
             "%s%s    exit 0\n  fi\nfi\n"
-            "cd %s || exit 1\nexec %s%s %s heartbeat run --state-dir %s\n"
+            "cd %s || exit 1\nexec %s%s %s heartbeat run --state-dir %s --until-epoch %d\n"
             % (spec["until_epoch"], shlex.quote(spec["repo"]), shlex.quote(spec["cli"]),
                "".join("  " + l + "\n" for l in removals.splitlines()),
                "".join("  " + l.strip() + "\n" for l in cmds.splitlines()),
                shlex.quote(spec["repo"]), prefix, shlex.quote(spec["python"]),
-               shlex.quote(spec["cli"]), shlex.quote(spec["state_dir"])))
+               shlex.quote(spec["cli"]), shlex.quote(spec["state_dir"]),
+               spec["until_epoch"]))
 
 
 def config_of(spec):
     keys = ("id", "label", "slug", "scheduler", "repo", "plan", "log", "interval_seconds",
             "until", "agent", "caffeinate", "state_dir", "wrapper", "plist_path",
-            "service_path", "timer_path", "agent_bin", "python", "cli", "uid", "until_epoch",
+            "service_path", "timer_path", "agent_bin", "python", "cli", "cli_source_dir", "uid", "until_epoch",
             "path_env")
     return {k: spec[k] for k in keys}
 
@@ -327,8 +358,25 @@ def _is_installed(ctx, spec):
 # install / uninstall / status
 # --------------------------------------------------------------------------
 
+PINNED_FILES = ("jstack_cli.py", "heartbeat.py")  # jstack_cli imports heartbeat + stdlib only
+
+
+def _pin_code(spec):
+    """Copy the jstack code the heartbeat runs into the state dir, read-only, so
+    editing the repo's (or checkout's) jstack_cli.py cannot change what ticks run."""
+    code = os.path.dirname(spec["cli"])
+    os.makedirs(code, exist_ok=True)
+    os.chmod(code, 0o755)
+    for name in PINNED_FILES:
+        with open(os.path.join(spec["cli_source_dir"], name), encoding="utf-8") as fh:
+            _write(os.path.join(code, name), fh.read(), 0o444)
+    os.chmod(code, 0o555)
+
+
 def _write(path, text, mode=0o644):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        os.chmod(path, 0o644)
     tmp = "%s.tmp.%d" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -347,7 +395,10 @@ def _print_dry_run(ctx, spec):
     else:
         service, timer = render_systemd(spec)
         print("# %s\n%s\n# %s\n%s" % (spec["service_path"], service, spec["timer_path"], timer))
-    print("## %s (mode 755)\n%s" % (spec["wrapper"], render_wrapper(spec)))
+    print("## %s (mode 555)\n%s" % (spec["wrapper"], render_wrapper(spec)))
+    print("## %s (mode 444, passed with --settings)\n%s\n" % (
+        spec["settings_path"], json.dumps(claude_settings(spec["repo"], spec["state_dir"]), indent=2)))
+    print("## pinned copies (mode 444) in %s: %s\n" % (os.path.dirname(spec["cli"]), ", ".join(PINNED_FILES)))
     print("## %s\n%s\n" % (spec["config_path"], json.dumps(config_of(spec), indent=2)))
     print("## agent command, before --until:\n%s\n" % shlex.join(agent_argv(spec, False)))
     print("## agent command, after --until (monitor only, then self-uninstall):\n%s\n"
@@ -399,7 +450,9 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None)
         _remove_job(ctx, spec)
     os.makedirs(spec["state_dir"], exist_ok=True)
     _write(spec["config_path"], json.dumps(config_of(spec), indent=2) + "\n")
-    _write(spec["wrapper"], render_wrapper(spec), 0o755)
+    _pin_code(spec)
+    _write(spec["settings_path"], json.dumps(claude_settings(spec["repo"], spec["state_dir"]), indent=2) + "\n", 0o444)
+    _write(spec["wrapper"], render_wrapper(spec), 0o555)
     if ctx.scheduler == "launchd":
         _write(spec["plist_path"], render_plist(spec))
     else:
@@ -650,13 +703,17 @@ def _head_sha(ctx, repo):
     return out.strip() if rc == 0 and out.strip() else "unknown"
 
 
-def run(ctx, state):
+def run(ctx, state, until_epoch=None):
     cfg = _load_config(state)
     if cfg is None:
         print("error: no heartbeat.json in %s" % state)
         return 1
     interval = cfg["interval_seconds"]
-    expired = parse_until(cfg["until"]) <= ctx.now()
+    # stricter of heartbeat.json and the epoch baked into the read-only wrapper
+    limit = parse_until(cfg["until"]).timestamp()
+    if until_epoch:
+        limit = min(limit, until_epoch)
+    expired = limit <= ctx.now().timestamp()
     mode = "expired" if expired else "active"
     sha = _head_sha(ctx, cfg["repo"])
     live, _ = session_live(ctx, state)
@@ -717,6 +774,7 @@ def add_parsers(sub):
     _plan_opt(hsub.add_parser("uninstall", help="remove the heartbeat"))
     run_p = hsub.add_parser("run", help="one tick (called by the wrapper)")
     run_p.add_argument("--state-dir", required=True)
+    run_p.add_argument("--until-epoch", type=int, default=None, help=argparse.SUPPRESS)
     se = sub.add_parser("session", help="coordinator session lock the heartbeat respects")
     ssub = se.add_subparsers(dest="session_command", required=True)
     st = _plan_opt(ssub.add_parser("start", help="take or refresh the lock (call again to refresh)"))
@@ -735,7 +793,7 @@ def dispatch(args, repo):
                   "status": lambda: session_status(ctx, args.plan, repo)}[args.session_command]
             return fn()
         if args.hb_command == "run":
-            return run(ctx, args.state_dir)
+            return run(ctx, args.state_dir, args.until_epoch)
         if args.hb_command == "install":
             return install(ctx, args.plan, repo, args.every, args.until, args.agent,
                            args.caffeinate, args.dry_run, args.log)

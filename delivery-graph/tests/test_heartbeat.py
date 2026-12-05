@@ -137,12 +137,19 @@ class GenerationTests(Base):
         _, allowed, denied = self.claude(False)
         for rule in ("Bash(git push:*)", "Bash(git merge:*)", "Bash(git reset:*)", "Bash(git clean:*)",
                      "Bash(git rebase:*)", "Bash(git stash:*)", "Bash(git config:*)",
-                     "Write(**/.git/**)", "Edit(**/.git/**)", "Write(**/.claude/**)",
-                     "Edit(**/run_tests.sh)", "Write(/s/state/**)"):
+                     "Bash(git * --output*)", "Bash(git commit:*)",
+                     "Edit(**/.git/**)", "Edit(**/.claude/**)", "Edit(**/run_tests.sh)",
+                     "Edit(//s/state/**)"):
             self.assertIn(rule, denied)
-        _, allowed, _ = self.claude(True)
+        self.assertFalse([d for d in denied if d.startswith("Write(")])
+        self.assertIn("Edit(./**)", allowed)
         self.assertNotIn("Edit", allowed)
-        self.assertFalse([a for a in allowed if "commit" in a or "git add" in a])
+        self.assertNotIn("Write", allowed)
+        self.assertFalse([a for a in allowed if a.startswith("Bash(git")])
+        cmd, _, _ = self.claude(False)
+        self.assertEqual(cmd[cmd.index("--settings") + 1], "/s/state/settings.json")
+        _, allowed, _ = self.claude(True)
+        self.assertFalse([a for a in allowed if a.startswith("Edit") or a.startswith("Bash(git")])
 
     def test_jstack_rules_are_absolute_and_read_only(self):
         _, allowed, _ = self.claude(False)
@@ -409,7 +416,7 @@ class RunTests(Base):
         hb.run(self.ctx, self.state)
         flat = " ".join(self.agent_calls[0])
         self.assertIn("expired", flat)
-        self.assertNotIn("Edit", self.agent_calls[0])
+        self.assertFalse([a for a in self.agent_calls[0] if a.startswith("Edit")])
         self.assertIn("mode=expired", self.log_lines()[0])
         self.assertFalse(os.path.exists(self.spec["plist_path"]))
         self.assertIn(["launchctl", "bootout", "gui/501/" + self.spec["label"]],
@@ -548,6 +555,75 @@ class RepairTests(Base):
             with self.assertRaises(hb.HeartbeatError):
                 self.install()
             self.assertEqual(self.install(dry_run=True), 0)
+
+
+class DeltaTests(Base):
+    def setUp(self):
+        super().setUp()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.install()
+        self.spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+                                  agent_bin="/usr/bin/claude")
+
+    def test_sandbox_settings_file(self):
+        data = json.load(open(self.spec["settings_path"]))
+        sb = data["sandbox"]
+        self.assertTrue(sb["enabled"] and sb["failIfUnavailable"])
+        self.assertFalse(sb["allowUnsandboxedCommands"])
+        self.assertEqual(sb["network"]["allowedDomains"], [])
+        real = os.path.realpath(self.repo)
+        for p in (real + "/.git", real + "/.claude", self.spec["state_dir"]):
+            self.assertIn(p, sb["filesystem"]["denyWrite"])
+        self.assertTrue(data["permissions"]["blockWritesOutsideWorkingDirectories"])
+        self.assertEqual(os.stat(self.spec["settings_path"]).st_mode & 0o777, 0o444)
+
+    def test_state_dir_rule_uses_double_slash_and_wrapper_readonly(self):
+        argv = hb.agent_argv(json.load(open(self.spec["config_path"])), False)
+        self.assertIn("Edit(/%s/**)" % self.spec["state_dir"], argv)
+        self.assertTrue(argv[argv.index("--disallowedTools"):][1:])
+        self.assertEqual(os.stat(self.spec["wrapper"]).st_mode & 0o777, 0o555)
+
+    def test_pinned_copy_used_and_isolated_from_repo_edits(self):
+        cfg = json.load(open(self.spec["config_path"]))
+        self.assertEqual(os.path.dirname(cfg["cli"]), os.path.join(self.spec["state_dir"], "code"))
+        for name in hb.PINNED_FILES:
+            self.assertEqual(os.stat(os.path.join(os.path.dirname(cfg["cli"]), name)).st_mode & 0o777, 0o444)
+        self.assertIn(cfg["cli"], open(self.spec["wrapper"]).read())
+        argv = " ".join(hb.agent_argv(cfg, False))
+        self.assertIn(cfg["cli"], argv)
+        # the pinned copy is a snapshot: mutating the source does not change it
+        before = open(cfg["cli"]).read()
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        for name in hb.PINNED_FILES:
+            open(os.path.join(src, name), "w").write("# edited\n")
+        self.assertEqual(open(cfg["cli"]).read(), before)
+        self.assertEqual(before, open(os.path.join(cfg["cli_source_dir"], "jstack_cli.py")).read())
+
+    def test_editing_config_cannot_extend_mandate(self):
+        self.now = datetime.datetime(2026, 12, 12, 12, 0, tzinfo=UTC)  # after UNTIL
+        cfg = json.load(open(self.spec["config_path"]))
+        cfg["until"] = "2027-12-12T10:00:00+01:00"
+        os.chmod(self.spec["config_path"], 0o644)
+        json.dump(cfg, open(self.spec["config_path"], "w"))
+        calls = []
+        def fake(cmd, **kw):
+            if os.path.basename(cmd[0]) in hb.AGENTS:
+                calls.append(cmd)
+            return (0, "sha")
+        self.ctx.runner = fake
+        hb.run(self.ctx, self.spec["state_dir"], until_epoch=self.spec["until_epoch"])
+        self.assertIn("mode=expired", open(os.path.join(self.spec["state_dir"], "heartbeat.log")).read())
+        self.assertFalse([a for a in calls[0] if a.startswith("Edit")])
+
+    def test_wrapper_passes_baked_epoch(self):
+        self.assertIn("--until-epoch %d" % self.spec["until_epoch"], open(self.spec["wrapper"]).read())
+
+    def test_default_runner_stdin_devnull(self):
+        with unittest.mock.patch("subprocess.run") as m:
+            m.return_value = unittest.mock.Mock(returncode=0, stdout="", stderr="")
+            hb.default_runner(["x"])
+        self.assertEqual(m.call_args.kwargs["stdin"], subprocess.DEVNULL)
 
 
 if __name__ == "__main__":

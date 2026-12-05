@@ -114,17 +114,23 @@ since replaced.
   `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--caffeinate] [--dry-run]`.
   Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`.
 - **What the heartbeat agent may do.** Claude runs with
-  `--permission-mode dontAsk` and `--setting-sources user` (a repo
-  `.claude/settings*.json` cannot widen it). It may read, edit, and
-  `git add`/`git commit`; push, merge, reset, clean, rebase, stash,
-  config, worktree, and writes to `.git/`, `.claude/`, `run_tests.sh` and the
-  heartbeat state dir are denied. It does not run tests; it monitors and
-  reports. Only read-only jstack subcommands are allowed, called by absolute
-  path (`jstack` on PATH may be another tool). After `--until` it is
-  read-only. Known limits: `git commit` still runs hooks already present in
-  `.git/hooks`; systemd units reject paths with spaces or `%`; the log and
-  `launchd.out` are not rotated; caffeinate covers each run, not the gap
-  between ticks.
+  `--permission-mode dontAsk`, `--setting-sources user` (repo
+  `.claude/settings*.json` cannot widen it) and a generated `--settings`
+  file that turns on Claude's Bash sandbox (no network; writes denied to
+  `.git`, `.claude` and the heartbeat state dir; `failIfUnavailable`, so a
+  tick fails closed when the sandbox cannot start, for example on Linux
+  without bubblewrap/socat) and sets `blockWritesOutsideWorkingDirectories`.
+  It may read, `Edit(./**)` (plan, log, code in the repo) and run the
+  read-only built-in git commands; it cannot commit, push, merge, reset,
+  clean, rebase, stash or run tests: a heartbeat monitors and reports.
+  jstack runs from a read-only copy in the state dir (`code/`), pinned at
+  install, by absolute path, with only read-only subcommands allowed. The
+  expiry is baked into the read-only wrapper and the stricter of it and
+  `heartbeat.json` wins. After `--until` it is read-only. Remaining limits:
+  managed settings and installed mods can still approve calls; the repo's
+  CLAUDE.md is still read as prompt text (an injection surface, not
+  authority); systemd units reject paths with spaces or `%`; logs are not
+  rotated; caffeinate covers each run, not the gap between ticks.
 - **Resume rule.** On start or resume, run `jstack heartbeat status`
   before scheduling anything. If one is installed, do not install another;
   install twice is a no-op anyway.
