@@ -159,7 +159,7 @@ since replaced.
   or socat is missing (the claude sandbox needs both).
 - **Resume rule.** On start or resume, run `jstack heartbeat status`
   before scheduling anything. If one is installed, do not install another;
-  install twice is a no-op anyway.
+  reinstalling is idempotent and updates the existing job in place.
 - **Coordinator session lock.** While you work interactively, run
   `jstack session start` (repeat it to refresh; `jstack session stop` when
   done) so the heartbeat skips its tick instead of colliding with you. The

@@ -8,8 +8,9 @@ so the prompt cannot go stale when the plan changes; the mandate and the
 plan live in `PLAN.md` / `LOG.md` (or the files the project maps those
 roles to). A session-scoped cron is acceptable only for short supervised
 windows; any window that must survive sleep, crash or terminal close needs
-the durable heartbeat. Hold `jstack session start` while you work
-interactively so ticks skip instead of colliding.
+the durable heartbeat. Run `jstack session start` while you work
+interactively (again to refresh it, `jstack session stop` when done) so
+ticks skip instead of colliding.
 
 A durable tick (1.0) is **observe and record only**. It reads local state,
 checks what it can without network, and records findings in the log or plan
