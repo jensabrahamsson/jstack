@@ -161,7 +161,7 @@ class GenerationTests(Base):
 
     def test_prompt_uses_absolute_jstack(self):
         text = hb.build_prompt("P", "L", False, "/usr/bin/python3 /opt/j/jstack_cli.py --plan P")
-        self.assertIn("/opt/j/jstack_cli.py --plan P heartbeat status", text)
+        self.assertIn("/opt/j/jstack_cli.py --plan P status", text)
         self.assertNotIn("`jstack ", text)
 
     def test_z_suffix_and_naive(self):
@@ -624,6 +624,32 @@ class DeltaTests(Base):
             m.return_value = unittest.mock.Mock(returncode=0, stdout="", stderr="")
             hb.default_runner(["x"])
         self.assertEqual(m.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+
+class ObserveOnlyTests(Base):
+    def test_prompt_is_observe_and_record_only(self):
+        text = hb.build_prompt("P", "L", False, "J")
+        self.assertIn("observe and record only", text)
+        self.assertIn("uncommitted", text)
+        for promise in ("production health", "start the next planned", "background agents"):
+            self.assertNotIn(promise, text)
+        self.assertIn("cannot check production", text)
+
+    def test_template_matches_prompt_contract(self):
+        here = os.path.dirname(os.path.dirname(HERE))
+        tpl = open(os.path.join(here, "delegated-autonomy", "templates", "HEARTBEAT.md")).read()
+        self.assertIn("observe and record only", tpl)
+        for promise in ("production health", "start the next planned step", "finish local work"):
+            self.assertNotIn(promise, tpl)
+
+    def test_linked_worktree_common_dir_denied(self):
+        subprocess.run(["git", "-C", self.repo, "-c", "user.email=a@b", "-c", "user.name=n",
+                        "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        wt = os.path.join(self.tmp, "wt")
+        subprocess.run(["git", "-C", self.repo, "worktree", "add", "-q", wt], check=True)
+        deny = hb.claude_settings(wt, "/s/state")["sandbox"]["filesystem"]["denyWrite"]
+        self.assertIn(os.path.realpath(os.path.join(self.repo, ".git")), deny)
+        self.assertIn(wt + "/.git", deny)
 
 
 if __name__ == "__main__":

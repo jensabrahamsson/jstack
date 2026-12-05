@@ -139,14 +139,31 @@ def claude_rules(expired, prefix, state_dir):
     return allowed, denied
 
 
+def git_common_dir(repo):
+    """Absolute shared .git dir (differs from repo/.git in a linked worktree), or None."""
+    try:
+        out = subprocess.run(["git", "-C", repo, "rev-parse", "--git-common-dir"],
+                             capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    path = out.stdout.strip()
+    if out.returncode != 0 or not path:
+        return None
+    return os.path.realpath(path if os.path.isabs(path) else os.path.join(repo, path))
+
+
 def claude_settings(repo, state_dir):
     """Settings passed with --settings: Bash sandbox (no network, no writes to
-    .git/.claude/the state dir; fail closed if the sandbox cannot start) and
-    no Write/Edit outside the working directory."""
+    .git (including a linked worktree's shared .git), .claude or the state dir; fail
+    closed if the sandbox cannot start) and no Write/Edit outside the working directory."""
+    deny = [repo + "/.git", repo + "/.claude", state_dir]
+    common = git_common_dir(repo)
+    if common and common not in deny:
+        deny.insert(1, common)
     return {
         "sandbox": {
             "enabled": True, "allowUnsandboxedCommands": False, "failIfUnavailable": True,
-            "filesystem": {"denyWrite": [repo + "/.git", repo + "/.claude", state_dir]},
+            "filesystem": {"denyWrite": deny},
             "network": {"allowedDomains": []},
         },
         "permissions": {"blockWritesOutsideWorkingDirectories": True},
@@ -178,15 +195,21 @@ def agent_command(agent, prompt, expired, cli=None, python=None, plan="PLAN.md",
 
 
 def build_prompt(plan, log, expired, jstack="jstack"):
-    text = ("Heartbeat. Read the current mandate block and the \"Now\" section of the plan (%s) "
-            "and the tail of the log (%s); they override anything older, including this prompt. "
-            "Follow delegated-autonomy templates/HEARTBEAT.md: one cheap check, handle what "
-            "finished or failed under the mandate, never start unplanned heavy work, reply in "
-            "one line if nothing changed. Run `%s heartbeat status` before scheduling "
-            "anything; never install or uninstall a heartbeat or start a session." % (plan, log, jstack))
+    """Observe-and-record only (1.0): no network, no builds, no agents, no commits."""
+    text = ("Heartbeat (observe and record only). Read the current mandate block and the "
+            "\"Now\" section of the plan (%s) and the tail of the log (%s); they override "
+            "anything older, including this prompt. You have no network, cannot commit, "
+            "run tests or start agents, and cannot check production: do not claim to. "
+            "1. Read local state only: `%s status`, `git status`, `git log -1`, the plan and "
+            "the log. 2. Note what changed or looks stuck (a task past its repair budget, "
+            "an expired or near mandate, uncommitted work). 3. Record findings as one short "
+            "dated entry in the log or plan; edits stay uncommitted for the next coordinator "
+            "session to review and commit. 4. If nothing changed, reply in one line and "
+            "write nothing. Never install or uninstall a heartbeat or start a session; "
+            "never start unplanned work." % (plan, log, jstack))
     if expired:
-        text += (" The mandate has expired: monitor and report only. Do not merge, push, "
-                 "deploy or edit files; no merge until the operator renews it.")
+        text += (" The mandate has expired: read-only. Do not edit any file; report only. "
+                 "No merge, push or deploy until the operator renews it.")
     return text
 
 

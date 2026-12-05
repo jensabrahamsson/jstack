@@ -20,3 +20,8 @@
   pinned read-only copy of the jstack code, expiry baked into the wrapper (the
   stricter of wrapper and heartbeat.json wins), stdin from /dev/null, and a
   manual live probe in `delivery-graph/tests/manual/live_probe.py`.
+- Heartbeat round 3: a 1.0 tick is observe-and-record only (template, prompt
+  and SKILL.md agree); an "advance work" mode is a possible future opt-in, not
+  in 1.0. Sandbox also denies writes to a linked worktree's shared `.git`.
+  The manual live probe is rewritten with one `claude -p` per attack and
+  positive controls (default dry-run, `--live` to call claude).

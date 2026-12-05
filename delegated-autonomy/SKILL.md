@@ -113,6 +113,13 @@ since replaced.
   `--until` (one final monitor-only tick, no merge/push/deploy):
   `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--caffeinate] [--dry-run]`.
   Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`.
+- **A 1.0 heartbeat observes and records only.** It cannot advance work: no
+  commits, tests, builds, agents, network or production checks. Findings land
+  as uncommitted edits to the log or plan, which the next coordinator session
+  reviews and commits (edits pile up in the worktree between sessions; the
+  session lock keeps ticks away while you work). An "advance work" mode is a
+  possible future opt-in, not in 1.0. Production checks belong in
+  server-side timers.
 - **What the heartbeat agent may do.** Claude runs with
   `--permission-mode dontAsk`, `--setting-sources user` (repo
   `.claude/settings*.json` cannot widen it) and a generated `--settings`
@@ -122,7 +129,7 @@ since replaced.
   without bubblewrap/socat) and sets `blockWritesOutsideWorkingDirectories`.
   It may read, `Edit(./**)` (plan, log, code in the repo) and run the
   read-only built-in git commands; it cannot commit, push, merge, reset,
-  clean, rebase, stash or run tests: a heartbeat monitors and reports.
+  clean, rebase, stash or run tests.
   jstack runs from a read-only copy in the state dir (`code/`), pinned at
   install, by absolute path, with only read-only subcommands allowed. The
   expiry is baked into the read-only wrapper and the stricter of it and

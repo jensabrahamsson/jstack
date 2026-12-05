@@ -11,18 +11,24 @@ windows; any window that must survive sleep, crash or terminal close needs
 the durable heartbeat. Hold `jstack session start` while you work
 interactively so ticks skip instead of colliding.
 
+A durable tick (1.0) is **observe and record only**. It reads local state,
+checks what it can without network, and records findings in the log or plan
+as uncommitted edits that the next coordinator session reviews and commits.
+It cannot commit, run tests, start builds or agents, reach the network or
+check production, and must not claim to. Advancing work on its own is a
+possible future opt-in, not part of 1.0; production checks belong in
+server-side timers.
+
 ```
-Heartbeat. Read the current mandate block and the "Now" section of the plan
-(<plan file>) and the tail of the log (<log file>); they override anything
-older, including this prompt. If this prompt is stale, say so once.
-1. Cheap check: production health, the event you are waiting for, and
-   background agents and jobs (finished, stuck, or died with uncommitted work).
-2. If something finished or failed: handle it under the current mandate
-   block, log it, and start the next planned step if it is due.
-   A stop rule stops that item only. Never start unplanned heavy work.
-3. If the mandate has expired: monitor and finish local work only; no merge,
-   push or deploy until it is renewed.
-4. If nothing changed: reply in one line. Do not repeat the status or the
-   open question.
-One heavy job per machine, behind the lock.
+Heartbeat (observe and record only). Read the current mandate block and the
+"Now" section of the plan (<plan file>) and the tail of the log (<log file>);
+they override anything older, including this prompt.
+1. Read local state: jstack status, git status, git log -1, plan, log.
+2. Note what changed or looks stuck (a task past its repair budget, a
+   mandate that is expired or near expiry, uncommitted work).
+3. Record findings as one short dated entry in the log or plan. Leave the
+   edit uncommitted. Never start unplanned work.
+4. If the mandate has expired: read-only, report only; no merge, push or
+   deploy until it is renewed.
+5. If nothing changed: reply in one line and write nothing.
 ```
