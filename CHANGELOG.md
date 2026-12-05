@@ -15,8 +15,19 @@ targets.
   `record-verification`, `record-attempt`, `heartbeat`, `session`.
 - Durable heartbeats and session lock (details below).
 - Optional safety hook `delegated-autonomy/hooks/guard.py`: a Claude Code
-  PreToolUse hook for Bash that blocks a short list of forbidden commands.
-  Opt-in; jstack works without it.
+  PreToolUse hook for Bash that blocks a short list of forbidden commands,
+  including `allow-once` writes in any spelling, `-n` used as an option value,
+  `rm -rf *`/`.`/`..`/`$PWD`, secret reads by `<` redirection, and heredoc
+  bodies fed to a shell. Opt-in; jstack works without it.
+- Recorded plan text may contain code fences (backticks are escaped in the
+  graph block); the start guard's scope-overlap check also covers tasks in
+  `review` and `repairing`.
+- `openai-usage` counts sessions under `--codex-home` that the attribution
+  file does not list as `unattributed` (with a coverage note), skips and
+  counts session lines over 8 MiB, and reports bad turn ids and unreadable
+  session files as gaps instead of aborting.
+- Heartbeat run lock: stale-lock recovery is compare-and-swap, release only
+  removes the caller's own lock, and file writes never follow symlinks.
 - Standard-library test suites for all three areas, run by `sh run_tests.sh`.
 
 ### Heartbeats and session lock
@@ -51,4 +62,5 @@ targets.
     unless `--allow-unenforced-sandbox` is passed, because its sandbox is
     not reliably enforced.
 - Manual live probe in `delivery-graph/tests/manual/live_probe.py` (default
-  dry-run; `--live`, `--agent=claude|codex|agy`).
+  dry-run; `--live`, `--agent=claude|codex|agy`, `--keep`). It seeds a
+  decoy secret and asserts each attack target exists, so a pass is not vacuous.
