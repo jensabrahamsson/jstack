@@ -1,25 +1,34 @@
 # Heartbeat prompt
 
-Schedule this as the recurring check-in, for example every 30-60 minutes.
-Keep the mandate and the plan out of it: they live in the plan and the
-log (`PLAN.md`, `LOG.md`, or the files the project maps those roles to),
-so the prompt cannot go stale when the plan changes. Session-scoped
-schedules expire (typically after about 7 days): heartbeats and critical
-checks belong in the OS scheduler or server-side timers, and server-side
-stop rules must not depend on the laptop or this session.
+Install it with `jstack heartbeat install --plan PLAN.md --every 30m
+--until <ISO time with TZ>` (add `--dry-run` to review first). Run
+`jstack heartbeat status` before scheduling anything: never install a
+second one. The installer builds this prompt with the plan and log paths,
+so the prompt cannot go stale when the plan changes; the mandate and the
+plan live in `PLAN.md` / `LOG.md` (or the files the project maps those
+roles to). A session-scoped cron is acceptable only for short supervised
+windows; any window that must survive sleep, crash or terminal close needs
+the durable heartbeat. Hold `jstack session start` while you work
+interactively so ticks skip instead of colliding.
+
+A durable tick (1.0) is **observe and record only**. It reads local state,
+checks what it can without network, and records findings in the log or plan
+as uncommitted edits that the next coordinator session reviews and commits.
+It cannot commit, run tests, start builds or agents, reach the network or
+check production, and must not claim to. Advancing work on its own is a
+possible future opt-in, not part of 1.0; production checks belong in
+server-side timers.
 
 ```
-Heartbeat. Read the current mandate block and the "Now" section of the plan
-(<plan file>) and the tail of the log (<log file>); they override anything
-older, including this prompt. If this prompt is stale, say so once.
-1. Cheap check: production health, the event you are waiting for, and
-   background agents and jobs (finished, stuck, or died with uncommitted work).
-2. If something finished or failed: handle it under the current mandate
-   block, log it, and start the next planned step if it is due.
-   A stop rule stops that item only. Never start unplanned heavy work.
-3. If the mandate has expired: monitor and finish local work only; no merge,
-   push or deploy until it is renewed.
-4. If nothing changed: reply in one line. Do not repeat the status or the
-   open question.
-One heavy job per machine, behind the lock.
+Heartbeat (observe and record only). Read the current mandate block and the
+"Now" section of the plan (<plan file>) and the tail of the log (<log file>);
+they override anything older, including this prompt.
+1. Read local state: jstack status, git status, git log -1, plan, log.
+2. Note what changed or looks stuck (a task past its repair budget, a
+   mandate that is expired or near expiry, uncommitted work).
+3. Record findings as one short dated entry in the log or plan. Leave the
+   edit uncommitted. Never start unplanned work.
+4. If the mandate has expired: read-only, report only; no merge, push or
+   deploy until it is renewed.
+5. If nothing changed: reply in one line and write nothing.
 ```

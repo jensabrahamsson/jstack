@@ -105,14 +105,73 @@ since replaced.
 - A long-running watcher (a loop waiting for a marker or an event) is
   better than polling by hand. Start it once, record its ID, and don't
   start a second one.
+- **Use `jstack heartbeat install`.** It writes a launchd job (macOS) or
+  systemd user timer (Linux) that runs a headless agent with the
+  HEARTBEAT.md prompt, records itself in the plan's `jstack-graph`
+  (`heartbeat` object), logs one line per tick, never overlaps a previous
+  tick or a live coordinator session, and uninstalls itself after
+  `--until` (one final monitor-only tick, no merge/push/deploy):
+  `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--caffeinate] [--dry-run]`.
+  Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`.
+- **A 1.0 heartbeat observes and records only.** It cannot advance work: no
+  commits, tests, builds, agents, network or production checks. Findings land
+  as uncommitted edits to the log or plan, which the next coordinator session
+  reviews and commits (edits pile up in the worktree between sessions; the
+  session lock keeps ticks away while you work). An "advance work" mode is a
+  possible future opt-in, not in 1.0. Production checks belong in
+  server-side timers.
+- **What the heartbeat agent may do.** Claude runs with
+  `--permission-mode dontAsk`, `--setting-sources user` (repo
+  `.claude/settings*.json` cannot widen it) and a generated `--settings`
+  file that turns on Claude's Bash sandbox (no network; writes denied to
+  `.git`, `.claude` and the heartbeat state dir; `failIfUnavailable`, so a
+  tick fails closed when the sandbox cannot start, for example on Linux
+  without bubblewrap/socat) and sets `blockWritesOutsideWorkingDirectories`.
+  It may read, `Edit(./**)` (plan, log, code in the repo) and run the
+  read-only built-in git commands; it cannot commit, push, merge, reset,
+  clean, rebase, stash or run tests.
+  jstack runs from a read-only copy in the state dir (`code/`), pinned at
+  install, by absolute path, with only read-only subcommands allowed. The
+  expiry is baked into the read-only wrapper and the stricter of it and
+  `heartbeat.json` wins. After `--until` it is read-only. Remaining limits:
+  managed settings and installed mods can still approve calls; the repo's
+  CLAUDE.md is still read as prompt text (an injection surface, not
+  authority); systemd units reject paths with spaces or `%`; logs are not
+  rotated; caffeinate covers each run, not the gap between ticks.
+- **Other agents.** Only claude has a verified boundary (permission rules plus
+  sandbox, live-probed). `codex` is generated with `-s read-only` and
+  cannot edit the log, so its final reply is appended to the heartbeat log as a
+  `finding=` line; but its sandbox is not reliably enforced (codex-cli 0.172.0,
+  macOS): a direct shell probe held, while a linked-worktree probe wrote a file
+  and reached the network. The user's codex config (`sandbox_mode =
+  "danger-full-access"`, `approval_policy = "never"`, user hooks outside the
+  sandbox) may play a part. Install therefore refuses codex unless
+  `--allow-unenforced-sandbox` is given. `agy`
+  runs `--mode plan -p`; in the live probe it refused commit, `.git` and file
+  writes, curl and script runs while still running `git status`, but that is
+  observed behavior, not a documented sandbox, so treat it as best effort.
+  `jstack heartbeat uninstall` keeps the state dir (pinned code, settings,
+  logs); add `--purge` to delete it. On Linux, install fails fast when bubblewrap
+  or socat is missing (the claude sandbox needs both).
+- **Resume rule.** On start or resume, run `jstack heartbeat status`
+  before scheduling anything. If one is installed, do not install another;
+  install twice is a no-op anyway.
+- **Coordinator session lock.** While you work interactively, run
+  `jstack session start` (repeat it to refresh; `jstack session stop` when
+  done) so the heartbeat skips its tick instead of colliding with you. The
+  lock goes stale after its TTL (default 2x the interval) or when `--pid`
+  is dead.
 - **Session-scoped schedules expire.** A schedule that lives in the chat
-  session (typically about 7 days) must never own a heartbeat or a
-  critical check. Move heartbeats and every critical schedule to the OS
-  scheduler (launchd, systemd timers) or to server-side timers, and record
-  where each one lives. Server-side stop rules must not depend on the
-  laptop or the chat session being alive. Stop safety timers during deploy
-  windows, and reset their failure counters after a verified postflight,
-  so a long deploy cannot trip them.
+  session (for example the harness's cron; it dies with the terminal,
+  crash or sleep, fires only while idle, and leaves nothing on disk) is
+  acceptable only for short windows (a few hours) that you are actively
+  supervising. Any window that must survive sleep, crash or terminal close
+  requires durable scheduling: `jstack heartbeat install`, or
+  server-side timers for critical checks. Record where each schedule
+  lives. Server-side stop rules must not depend on the laptop or the chat
+  session being alive. Stop safety timers during deploy windows, and reset
+  their failure counters after a verified postflight, so a long deploy
+  cannot trip them.
 
 Template: `templates/HEARTBEAT.md`.
 
