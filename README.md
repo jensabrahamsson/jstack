@@ -118,12 +118,12 @@ You course-correct now and then. That's the job.
 **Durable heartbeats.** `jstack heartbeat install` writes a launchd job
 (macOS) or systemd user timer (Linux) that runs a headless agent (`claude`,
 `codex` or `agy`) on an interval. In 1.0 a tick only observes and records:
-it appends to the log or plan and cannot commit, test, build, merge or
+it appends to the log (never the plan) and cannot commit, test, build, merge or
 deploy. It never overlaps a previous tick or a live coordinator session,
 and it uninstalls itself after `--until`. The security boundary is verified
-for `claude` (permission rules plus Bash sandbox), best effort for `agy`,
-and `codex` is refused unless you pass `--allow-unenforced-sandbox`, because
-its read-only sandbox did not enforce in a live probe. See
+for `claude` (permission rules plus Bash sandbox), best effort for `agy` and `codex`, which are refused unless you pass
+`--allow-unenforced-sandbox` (neither has a documented, enforced sandbox;
+codex's did not enforce in a live probe). See
 [Heartbeats](delegated-autonomy/SKILL.md#heartbeats-and-recurring-prompts).
 
 **Optional safety hooks.** A Claude Code PreToolUse hook

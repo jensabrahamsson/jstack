@@ -31,18 +31,22 @@ targets.
 - `jstack session start|stop|status`: coordinator session lock that makes
   heartbeat ticks skip while a session is live.
 - Observe-and-record-only ticks: a tick reads local state and records
-  findings as uncommitted edits (no commits, tests, builds, agents, network
+  findings as an uncommitted edit to the log only; the plan is
+  denied (no commits, tests, builds, agents, network
   or production checks). Advancing work is not in 1.0.
 - Agent boundaries:
   - `claude` (verified): `--permission-mode dontAsk`, `--setting-sources
     user`, a generated `--settings` Bash sandbox (no network; writes denied
     to `.git`, a linked worktree's shared `.git`, `.claude` and the
     heartbeat state dir; Linux install checks bubblewrap and socat),
-    `Edit(./**)` with `//`-absolute deny rules, a pinned read-only copy of
+    Read scoped to the repo with host secret dirs denied, Edit only on the
+    log, `//`-absolute deny rules, a prompt that treats plan, log and repo
+    text as data, a pinned read-only copy of
     jstack run by absolute path, and stdin from /dev/null. No explicit git
     allow rules are added; Claude's built-in read-only git (`git status`,
     `git log`) works.
-  - `agy` (best effort): runs `--mode plan -p`.
+  - `agy` (best effort, not a documented sandbox): runs `--mode plan -p`;
+    refused unless `--allow-unenforced-sandbox` is passed, like codex.
   - `codex`: runs `-s read-only` (reply appended to the log) and is refused
     unless `--allow-unenforced-sandbox` is passed, because its sandbox is
     not reliably enforced.

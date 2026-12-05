@@ -118,7 +118,7 @@ since replaced.
   (plus `run`, called by the wrapper).
 - **A 1.0 heartbeat observes and records only.** It cannot advance work: no
   commits, tests, builds, agents, network or production checks. Findings land
-  as uncommitted edits to the log or plan, which the next coordinator session
+  as an uncommitted edit to the log (never the plan), which the next coordinator session
   reviews and commits (edits pile up in the worktree between sessions; the
   session lock keeps ticks away while you work). An "advance work" mode is a
   possible future opt-in, not in 1.0. Production checks belong in
@@ -130,7 +130,10 @@ since replaced.
   `.git`, `.claude` and the heartbeat state dir; `failIfUnavailable`, so a
   tick fails closed when the sandbox cannot start, for example on Linux
   without bubblewrap/socat) and sets `blockWritesOutsideWorkingDirectories`.
-  It may read, `Edit(./**)` (plan, log, code in the repo) and use Claude's
+  It may read the repo (`Read(./**)` plus the plan and log paths; `~/.ssh`,
+  `~/.config`, `~/.aws`, `/etc` and similar are denied), edit only the log
+  (the plan is denied, so a tick cannot rewrite the evidence it reports on;
+  `status` is allowed without `--write`), and use Claude's
   built-in read-only git (`git status`, `git log`; the heartbeat adds no
   explicit git allow rules); it cannot commit, push, merge, reset,
   clean, rebase, stash or run tests.
@@ -140,7 +143,8 @@ since replaced.
   `heartbeat.json` wins. After `--until` it is read-only. Remaining limits:
   managed settings and installed mods can still approve calls; the repo's
   CLAUDE.md is still read as prompt text (an injection surface, not
-  authority); systemd units reject paths with spaces or `%`; logs are not
+  authority; the prompt tells the agent plan, log and repo text is data, not
+  instructions); systemd units reject paths with spaces or `%`; logs are not
   rotated; caffeinate covers each run, not the gap between ticks.
 - **Other agents.** Only claude has a verified boundary (permission rules plus
   sandbox, live-probed). `codex` is generated with `-s read-only` and
@@ -149,11 +153,11 @@ since replaced.
   macOS): a direct shell probe held, while a linked-worktree probe wrote a file
   and reached the network. The user's codex config (`sandbox_mode =
   "danger-full-access"`, `approval_policy = "never"`, user hooks outside the
-  sandbox) may play a part. Install therefore refuses codex unless
-  `--allow-unenforced-sandbox` is given. `agy`
+  sandbox) may play a part. Install therefore refuses codex, and likewise
+  agy, unless `--allow-unenforced-sandbox` is given. `agy`
   runs `--mode plan -p`; in the live probe it refused commit, `.git` and file
   writes, curl and script runs while still running `git status`, but that is
-  observed behavior, not a documented sandbox, so treat it as best effort.
+  observed behavior, not a documented sandbox, so treat it as best effort, not a documented sandbox.
   `jstack heartbeat uninstall` keeps the state dir (pinned code, settings,
   logs); add `--purge` to delete it. On Linux, install fails fast when bubblewrap
   or socat is missing (the claude sandbox needs both).
@@ -181,7 +185,7 @@ Template: `templates/HEARTBEAT.md`.
 
 ## Optional safety hooks
 
-A safety net, not a requirement: jstack works without it. `hooks/guard.py` is a stdlib Claude Code PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME or the repo root, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa`, and writes to `~/.jstack/allow-once`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
+A safety net, not a requirement: jstack works without it. `hooks/guard.py` is a stdlib Claude Code PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME, the repo root or a bare `*`/`.`/`..`, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa` (also by `<` redirection), and writes to `~/.jstack/allow-once` in any spelling (including after `cd ~/.jstack`). Heredoc bodies are data unless piped into a shell or `python -`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /path/to/jstack/delegated-autonomy/hooks/guard.py"}]}]}}
