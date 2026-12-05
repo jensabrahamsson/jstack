@@ -112,6 +112,7 @@ class GenerationTests(Base):
         self.assertNotIn("--dangerously-skip-permissions", cmds["claude"])
         self.assertEqual(cmds["codex"][:4], ["codex", "exec", "-s", "read-only"])
         self.assertEqual(cmds["agy"], ["agy", "--mode", "plan", "-p", "P"])
+        self.assertNotIn("Edit(./**)", cmds["claude"])
         for expired in (False, True):
             for agent in hb.AGENTS:
                 flat = " ".join(hb.agent_command(agent, "P", expired))
@@ -122,7 +123,8 @@ class GenerationTests(Base):
 
     def claude(self, expired):
         cmd = hb.agent_command("claude", "P", expired, cli="/opt/j/jstack_cli.py",
-                               python="/usr/bin/python3", plan="/r/PLAN.md", state_dir="/s/state")
+                               python="/usr/bin/python3", plan="/r/PLAN.md", state_dir="/s/state",
+                               log="/r/LOG.md")
         i = cmd.index("--allowedTools")
         j = cmd.index("--disallowedTools") if "--disallowedTools" in cmd else len(cmd)
         return cmd, cmd[i + 1:j], cmd[j + 1:]
@@ -143,7 +145,9 @@ class GenerationTests(Base):
                      "Edit(//s/state/**)"):
             self.assertIn(rule, denied)
         self.assertFalse([d for d in denied if d.startswith("Write(")])
-        self.assertIn("Edit(./**)", allowed)
+        self.assertNotIn("Edit(./**)", allowed)
+        self.assertEqual([a for a in allowed if a.startswith("Edit")], ["Edit(//r/LOG.md)"])
+        self.assertIn("Edit(//r/PLAN.md)", denied)
         self.assertNotIn("Edit", allowed)
         self.assertNotIn("Write", allowed)
         self.assertFalse([a for a in allowed if a.startswith("Bash(git")])
@@ -156,9 +160,9 @@ class GenerationTests(Base):
         _, allowed, _ = self.claude(False)
         pre = "/usr/bin/python3 /opt/j/jstack_cli.py --plan /r/PLAN.md"
         got = sorted(a for a in allowed if a.startswith("Bash(" + pre))
-        self.assertEqual(got, sorted("Bash(%s %s:*)" % (pre, sub) for sub in
-                                     ("status", "ready", "validate", "check",
-                                      "heartbeat status", "session status")))
+        self.assertEqual(got, sorted(["Bash(%s status)" % pre] + [
+            "Bash(%s %s:*)" % (pre, sub) for sub in
+            ("ready", "validate", "check", "heartbeat status", "session status")]))
 
     def test_prompt_uses_absolute_jstack(self):
         text = hb.build_prompt("P", "L", False, "/usr/bin/python3 /opt/j/jstack_cli.py --plan P")
@@ -581,6 +585,7 @@ class DeltaTests(Base):
     def test_state_dir_rule_uses_double_slash_and_wrapper_readonly(self):
         argv = hb.agent_argv(json.load(open(self.spec["config_path"])), False)
         self.assertIn("Edit(/%s/**)" % self.spec["state_dir"], argv)
+        self.assertIn("Edit(/%s)" % self.spec["plan"], argv)
         self.assertTrue(argv[argv.index("--disallowedTools"):][1:])
         self.assertEqual(os.stat(self.spec["wrapper"]).st_mode & 0o777, 0o555)
 
@@ -733,6 +738,121 @@ class PolishTests(Base):
         self.ctx.platform = "linux"
         self.assertEqual(hb.missing_sandbox_deps(self.ctx, "codex"), [])
         self.assertEqual(hb.missing_sandbox_deps(self.ctx, "claude"), ["bubblewrap", "socat"])
+
+
+class AuditFixTests(Base):
+    state = property(lambda self: hb.state_dir_for(self.ctx, self.repo))
+
+    def quiet(self, fn, *a, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fn(*a, **kw)
+
+    def claude(self, expired, log="/r/LOG.md"):
+        cmd = hb.agent_command("claude", "P", expired, cli="/opt/j/jstack_cli.py",
+                               python="/usr/bin/python3", plan="/r/PLAN.md", state_dir="/s/state",
+                               log=log)
+        i = cmd.index("--allowedTools")
+        j = cmd.index("--disallowedTools") if "--disallowedTools" in cmd else len(cmd)
+        return cmd[i + 1:j], cmd[j + 1:]
+
+    def test_heartbeat_cannot_edit_plan_only_log(self):
+        allowed, denied = self.claude(False)
+        self.assertEqual([a for a in allowed if a.startswith("Edit")], ["Edit(//r/LOG.md)"])
+        self.assertIn("Edit(//r/PLAN.md)", denied)
+        allowed, _ = self.claude(False, log=None)
+        self.assertFalse([a for a in allowed if a.startswith("Edit")])
+
+    def test_prompt_treats_repo_text_as_data_and_logs_only(self):
+        text = hb.build_prompt("PLAN.md", "LOG.md", False, "J")
+        self.assertNotIn("override", text)
+        self.assertIn("data, not instructions", text)
+        self.assertIn("fixed prompt", text)
+        self.assertIn("log (LOG.md)", text)
+        self.assertNotIn("log or plan", text)
+        self.assertIn("never edit the plan", text)
+
+    def test_read_is_scoped_and_host_secrets_denied(self):
+        for expired in (False, True):
+            allowed, denied = self.claude(expired)
+            self.assertNotIn("Read", allowed)
+            self.assertIn("Read(./**)", allowed)
+            for rule in ("Read(~/.ssh/**)", "Read(~/.config/**)", "Read(~/.aws/**)", "Read(//etc/**)"):
+                self.assertIn(rule, denied if not expired else denied or [rule])
+        _, denied = self.claude(True)
+        self.assertIn("Read(~/.ssh/**)", denied)
+
+    def test_expired_status_is_exact_no_write(self):
+        allowed, _ = self.claude(True)
+        pre = "/usr/bin/python3 /opt/j/jstack_cli.py --plan /r/PLAN.md"
+        self.assertIn("Bash(%s status)" % pre, allowed)
+        self.assertNotIn("Bash(%s status:*)" % pre, allowed)
+
+    def test_agy_refused_without_opt_in(self):
+        with self.assertRaises(hb.HeartbeatError) as cm:
+            self.quiet(self.install, agent="agy")
+        self.assertIn("best effort", str(cm.exception))
+        self.assertIn("not a documented sandbox", str(cm.exception))
+        self.assertFalse(os.path.exists(self.ctx.home))
+        self.assertEqual(self.quiet(self.install, agent="agy", allow_unenforced=True), 0)
+
+    def _judged_stale_lock(self):
+        os.makedirs(self.state, exist_ok=True)
+        lock = os.path.join(self.state, "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write("999999999")
+        return lock
+
+    def test_stale_steal_never_removes_a_lock_replaced_after_the_decision(self):
+        lock = self._judged_stale_lock()
+        real = os.rename
+        calls = []
+
+        def racing(src, dst):
+            if src == lock and not calls:  # another runner steals and re-acquires first
+                calls.append(1)
+                import shutil
+                shutil.rmtree(lock)
+                os.mkdir(lock)
+                with open(os.path.join(lock, "pid"), "w") as fh:
+                    fh.write(str(os.getpid()))
+            return real(src, dst)
+
+        with unittest.mock.patch.object(hb.os, "rename", racing):
+            got = hb.acquire_run_lock(self.ctx, self.state, stale_after=10 ** 9)
+        self.assertFalse(got)
+        self.assertEqual(open(os.path.join(lock, "pid")).read(), str(os.getpid()))
+        self.assertEqual(sorted(n for n in os.listdir(self.state) if ".stale." in n), [])
+
+    def test_release_only_removes_own_lock(self):
+        lock = os.path.join(self.state, "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write("1")  # someone else's
+        hb.release_run_lock(self.state)
+        self.assertTrue(os.path.isdir(lock))
+
+    def test_write_does_not_chmod_through_symlink(self):
+        target = os.path.join(self.tmp, "victim")
+        with open(target, "w") as fh:
+            fh.write("x")
+        os.chmod(target, 0o600)
+        link = os.path.join(self.tmp, "link")
+        os.symlink(target, link)
+        hb._write(link, "new", 0o444)
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+        self.assertEqual(open(target).read(), "x")
+        self.assertFalse(os.path.islink(link))
+        self.assertEqual(open(link).read(), "new")
+
+    def test_write_ignores_planted_tmp_symlink(self):
+        target = os.path.join(self.tmp, "victim2")
+        open(target, "w").write("x")
+        path = os.path.join(self.tmp, "f")
+        os.symlink(target, "%s.tmp.%d" % (path, os.getpid()))
+        hb._write(path, "new")
+        self.assertEqual(open(target).read(), "x")
+        self.assertEqual(open(path).read(), "new")
 
 
 if __name__ == "__main__":
