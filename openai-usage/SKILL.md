@@ -99,12 +99,16 @@ python3 <skill>/openai_usage.py \
 | `unknown` | No usage, model not in the table, tier not observed, inconsistent counts, or audio and image tokens | `unknown`; never added as 0 |
 
 - **Attribution** comes only from the attribution file. Calls from threads
-  it doesn't list are `unattributed`. A subagent thread is attributed to the
+  it doesn't list are `unattributed`: with an attribution file, every other
+  session under `--codex-home` is read too and shown as an `unattributed`
+  row with a coverage note (use a dedicated `CODEX_HOME` to keep unrelated
+  work out). A subagent thread is attributed to the
   run that spawned it and counted as such. `attempt` above 1 is a retry,
   summed separately as well.
 - **Coverage** lists listed runs with no usage ("unknown, not zero"), runs
   marked not measured, session files without usage, input files that are
-  missing or unreadable (by file name), duplicates dropped,
+  missing or unreadable (by file name), session lines over 8 MiB skipped,
+  malformed turn ids, duplicates dropped,
   every assumption and gap with its call count, and the charges no amount
   includes: per-call tool fees, container sessions, the 10% regional or
   FedRAMP uplift, and audio or image tokens.

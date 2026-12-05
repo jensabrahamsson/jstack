@@ -80,21 +80,47 @@ def short_str(value, limit=120):
 # Codex CLI session logs ($CODEX_HOME/sessions/**/rollout-*-<thread>.jsonl)
 # --------------------------------------------------------------------------
 
-def iter_json_lines(path):
+MAX_LINE = 8 * 1024 * 1024  # a longer line is skipped and counted, never held in memory
+
+
+def iter_raw_lines(path, stats=None):
+    """Yield (raw line index, event or None) for every line, including bad JSON.
+    A line longer than MAX_LINE is dropped unparsed and counted in stats."""
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
+        index = 0
+        while True:
+            line = handle.readline(MAX_LINE + 1)
+            if not line:
+                return
+            if len(line) > MAX_LINE and not line.endswith("\n"):
+                while line and not line.endswith("\n"):  # discard the rest of it
+                    line = handle.readline(MAX_LINE)
+                if stats is not None:
+                    stats["oversized_lines"] = stats.get("oversized_lines", 0) + 1
+                yield index, None
+                index += 1
+                continue
             try:
                 event = json.loads(line)
             except ValueError:
-                continue
-            if isinstance(event, dict):
-                yield event
+                event = None
+            yield index, event if isinstance(event, dict) else None
+            index += 1
+
+
+def iter_json_lines(path, stats=None):
+    for _, event in iter_raw_lines(path, stats):
+        if event is not None:
+            yield event
 
 
 def codex_meta(path, max_lines=20):
-    """First session_meta of a session file: this thread's own metadata."""
-    for i, event in enumerate(iter_json_lines(path)):
-        if event.get("type") == "session_meta" and isinstance(event.get("payload"), dict):
+    """First session_meta of a session file: this thread's own metadata.
+    The cutoff counts raw lines, so junk lines cannot push it further down."""
+    for i, event in iter_raw_lines(path):
+        if i > max_lines:
+            break
+        if event and event.get("type") == "session_meta" and isinstance(event.get("payload"), dict):
             p = event["payload"]
             return {
                 "thread_id": short_str(p.get("id")),
@@ -102,8 +128,6 @@ def codex_meta(path, max_lines=20):
                 "parent_thread_id": short_str(p.get("parent_thread_id")),
                 "forked": bool(p.get("forked_from_id")),
             }
-        if i >= max_lines:
-            break
     return None
 
 
@@ -111,6 +135,7 @@ def parse_codex_file(path, tier_map):
     """Return (meta, records). Reads only allow-listed metadata fields."""
     meta = codex_meta(path) or {"thread_id": None, "session_id": None,
                                 "parent_thread_id": None, "forked": False}
+    stats = {}
     thread = meta["thread_id"]
     turn_model = {}
     latest_model = None
@@ -120,13 +145,20 @@ def parse_codex_file(path, tier_map):
     fallback = []
     prev_total = None
 
-    for event in iter_json_lines(path):
+    def turn_key(value):
+        if isinstance(value, str):
+            return value
+        if value is not None:
+            stats["bad_turn_ids"] = stats.get("bad_turn_ids", 0) + 1  # unhashable or not text
+        return None
+
+    for event in iter_json_lines(path, stats):
         etype = event.get("type")
         p = event.get("payload") if isinstance(event.get("payload"), dict) else {}
         ts = short_str(event.get("timestamp"), 40)
         if etype == "turn_context":
             model = short_str(p.get("model"), 80)
-            turn_model[p.get("turn_id")] = model
+            turn_model[turn_key(p.get("turn_id"))] = model
             latest_model = model
         elif etype == "event_msg" and p.get("type") == "thread_settings_applied":
             tier = short_str(dig(p, "thread_settings", "service_tier"), 40)
@@ -150,7 +182,7 @@ def parse_codex_file(path, tier_map):
                 parent_run=meta["parent_thread_id"] if run == thread else None,
                 key=short_str(p.get("response_id")),
                 timestamp=ts, api="codex",
-                model=turn_model.get(p.get("turn_id")),
+                model=turn_model.get(turn_key(p.get("turn_id"))),
                 input=count(u.get("input_tokens")),
                 cached=count(u.get("cached_input_tokens")),
                 # Codex logs report 0 cache writes even when most input is a
@@ -210,6 +242,8 @@ def parse_codex_file(path, tier_map):
             rec["billing_evidence"] = "Codex rate_limits.plan_type=%s" % plan_type
     meta["path"] = path
     meta["usage_records"] = len(records)
+    meta["oversized_lines"] = stats.get("oversized_lines", 0)
+    meta["bad_turn_ids"] = stats.get("bad_turn_ids", 0)
     return meta, records
 
 
@@ -221,13 +255,19 @@ def codex_files(codex_home):
     return sorted(files)
 
 
-def find_codex_threads(codex_home, thread_ids):
-    """Session files for the given threads plus every subagent below them."""
+def find_codex_threads(codex_home, thread_ids, unreadable=None):
+    """Session files for the given threads plus every subagent below them.
+    A file that cannot be read is a gap (named in `unreadable`), not a crash."""
     files = codex_files(codex_home)
     by_thread = {}
     children = collections.defaultdict(list)
     for path in files:
-        meta = codex_meta(path)
+        try:
+            meta = codex_meta(path)
+        except OSError:
+            if unreadable is not None:
+                unreadable.append(os.path.basename(path))
+            continue
         if not meta or not meta["thread_id"]:
             continue
         by_thread.setdefault(meta["thread_id"], []).append(path)
@@ -495,19 +535,32 @@ def price(rec, table):
 def collect(args, table, attribution):
     tier_map = table["service_tier_map"]
     runs = attribution.get("runs", []) if attribution else []
-    files, missing_threads = [], set()
+    files, missing_threads, unreadable = [], set(), []
     codex_ids = [r["id"] for r in runs if r.get("source", "codex") == "codex" and r.get("id")]
     if codex_ids:
-        found, missing_threads = find_codex_threads(args.codex_home, codex_ids)
+        found, missing_threads = find_codex_threads(args.codex_home, codex_ids, unreadable)
         files.extend(found)
+    listed = {os.path.realpath(f) for f in files}
     files.extend(args.codex_session or [])
-    metas, records, unreadable = [], [], []
+    explicit = {os.path.realpath(f) for f in args.codex_session or []}
+    unlisted = set()
+    if attribution is not None:
+        # Every other session under --codex-home is spend the attribution file does
+        # not mention: count it as unattributed instead of leaving it out.
+        for path in codex_files(args.codex_home):
+            real = os.path.realpath(path)
+            if real not in listed and real not in explicit:
+                files.append(path)
+                unlisted.add(real)
+    metas = []
+    records = []
     for path in dict.fromkeys(os.path.realpath(f) for f in files):  # each file once
         try:
             meta, recs = parse_codex_file(path, tier_map)
         except OSError:
             unreadable.append(os.path.basename(path))  # a gap, never a crash
             continue
+        meta["unlisted"] = os.path.realpath(path) in unlisted
         metas.append(meta)
         records.extend(recs)
     for path in args.ledger or []:
@@ -515,7 +568,7 @@ def collect(args, table, attribution):
             records.extend(parse_ledger(path, tier_map))
         except OSError:
             unreadable.append(os.path.basename(path))
-    args.unreadable = unreadable
+    args.unreadable = list(dict.fromkeys(unreadable))
 
     unique, duplicates = [], 0
     seen = set()
@@ -647,6 +700,9 @@ def summarize(args, table, attribution, metas, records, duplicates, missing_thre
         "files_not_readable": list(getattr(args, "unreadable", [])),
         "session_files_without_usage": [os.path.basename(m["path"]) for m in sessions_without_usage
                                         if m["thread_id"] not in {r.get("id") for r in runs}],
+        "unlisted_session_files": sum(1 for m in metas if m.get("unlisted")),
+        "oversized_lines": sum(m.get("oversized_lines", 0) for m in metas),
+        "bad_turn_ids": sum(m.get("bad_turn_ids", 0) for m in metas),
         "duplicates_ignored": duplicates,
         "calls": len(records),
         "calls_by_status": dict(total.status),
@@ -744,6 +800,18 @@ def render_markdown(args, table, attribution, s):
         lines.append("- **Unknown, not zero**: input file `%s` was not found or not readable." % name)
     for name in cov["session_files_without_usage"]:
         lines.append("- **Unknown, not zero**: session file `%s` has no usage records." % name)
+    if cov["unlisted_session_files"]:
+        n = cov["unlisted_session_files"]
+        lines.append("- %d Codex session file%s under `--codex-home` %s not listed in the attribution file; "
+                     "%s counted as unattributed. Use a dedicated CODEX_HOME to keep unrelated work out."
+                     % (n, "" if n == 1 else "s", "is" if n == 1 else "are", "its calls are" if n == 1 else "their calls are"))
+    if cov["oversized_lines"]:
+        lines.append("- **Unknown, not zero**: %d session line%s over the %d MiB cap skipped unread."
+                     % (cov["oversized_lines"], "" if cov["oversized_lines"] == 1 else "s", MAX_LINE // 2**20))
+    if cov["bad_turn_ids"]:
+        lines.append("- %d session event%s had a malformed turn id; the model for %s was not matched to a turn."
+                     % (cov["bad_turn_ids"], "" if cov["bad_turn_ids"] == 1 else "s",
+                        "it" if cov["bad_turn_ids"] == 1 else "them"))
     if cov["unattributed_calls"]:
         lines.append("- %s not attributed to a listed run." % calls(cov["unattributed_calls"]))
     if cov["subagent_calls"]:

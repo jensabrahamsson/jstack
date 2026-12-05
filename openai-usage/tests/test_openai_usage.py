@@ -403,6 +403,79 @@ class AttributionAndBilling(TempDir):
         self.assertNotIn("billed per token; this figure", md)
 
 
+class Hardening(TempDir):
+    def test_unlisted_sessions_under_codex_home_are_counted_as_unattributed(self):
+        home = os.path.join(self.dir, "codex")
+        self.write_jsonl("codex/sessions/rollout-1-listed.jsonl",
+                         codex_session("listed", "gpt-6.1-terra", [("l1", 1000, 0, 10, 0)]))
+        self.write_jsonl("codex/sessions/rollout-2-other.jsonl",
+                         codex_session("other", "gpt-6.1-terra", [("o1", 2000, 0, 10, 0)]))
+        attr = self.write_json("a.json", {"goal": "g", "runs": [
+            {"id": "listed", "source": "codex", "role": "builder", "task": "T1", "attempt": 1}]})
+        r = self.report("--attribution", attr, "--codex-home", home)
+        rows = {(x["role"], x["task"]): x for x in r["by_run"]}
+        self.assertEqual(rows[("builder", "T1")]["calls"], 1)
+        self.assertEqual(rows[("unattributed", "-")]["calls"], 1)
+        self.assertEqual(r["total"]["calls"], 2)
+        self.assertEqual(r["coverage"]["unlisted_session_files"], 1)
+        _, md = run("--attribution", attr, "--codex-home", home)
+        self.assertIn("1 Codex session file under `--codex-home` is not listed in the attribution", md)
+
+    def test_no_attribution_file_does_not_sweep_codex_home(self):
+        home = os.path.join(self.dir, "codex")
+        self.write_jsonl("codex/sessions/rollout-1-x.jsonl",
+                         codex_session("x", "gpt-6.1-terra", [("x1", 1000, 0, 10, 0)]))
+        self.assertEqual(self.report("--codex-home", home)["total"]["calls"], 0)
+
+    def test_oversized_line_is_skipped_and_counted(self):
+        rows = codex_session("big", "gpt-6.1-terra", [("b1", 1000, 0, 10, 0)])
+        path = self.write_jsonl("s/rollout-big.jsonl", rows[:2])
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"type": "noise", "payload": {"x": "y" * 5000}}) + "\n")
+            for row in rows[2:]:
+                fh.write(json.dumps(row) + "\n")
+        old, ou.MAX_LINE = ou.MAX_LINE, 2000
+        try:
+            r = self.report("--codex-session", path)
+        finally:
+            ou.MAX_LINE = old
+        self.assertEqual(r["total"]["calls"], 1)
+        self.assertEqual(r["coverage"]["oversized_lines"], 1)
+
+    def test_metadata_cutoff_counts_raw_lines(self):
+        path = os.path.join(self.dir, "junk.jsonl")
+        with open(path, "w") as fh:
+            fh.write("not json\n" * 50)
+            fh.write(json.dumps({"type": "session_meta", "payload": {"id": "late"}}) + "\n")
+        self.assertIsNone(ou.codex_meta(path))
+
+    def test_unhashable_turn_id_does_not_abort(self):
+        rows = codex_session("t", "gpt-6.1-terra", [("t1", 1000, 0, 10, 0)])
+        rows.append({"type": "turn_context", "payload": {"turn_id": ["a"], "model": "gpt-6.1-terra"}})
+        rows.append({"type": "token_usage_record", "payload": {
+            "response_id": "t2", "thread_id": "t", "turn_id": {"k": 1},
+            "usage": {"input_tokens": 5, "output_tokens": 1}}})
+        path = self.write_jsonl("s/rollout-t.jsonl", rows)
+        r = self.report("--codex-session", path)
+        self.assertEqual(r["total"]["calls"], 2)
+
+    def test_unreadable_session_under_codex_home_is_a_gap_not_a_crash(self):
+        home = os.path.join(self.dir, "codex")
+        bad = self.write_jsonl("codex/sessions/rollout-1-bad.jsonl",
+                               codex_session("bad", "gpt-6.1-terra", [("z1", 1, 0, 1, 0)]))
+        os.chmod(bad, 0)
+        if os.access(bad, os.R_OK):
+            self.skipTest("running with privileges that ignore file modes")
+        attr = self.write_json("a.json", {"goal": "g", "runs": [
+            {"id": "bad", "source": "codex", "role": "builder", "task": "T1", "attempt": 1}]})
+        try:
+            r = self.report("--attribution", attr, "--codex-home", home)
+        finally:
+            os.chmod(bad, 0o600)
+        self.assertEqual(r["total"]["calls"], 0)
+        self.assertEqual(r["coverage"]["files_not_readable"], ["rollout-1-bad.jsonl"])
+
+
 class Privacy(TempDir):
     def test_no_content_reaches_any_output(self):
         secret = "SECRET-PROMPT-TEXT"
