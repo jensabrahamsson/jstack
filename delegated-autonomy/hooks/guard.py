@@ -27,6 +27,33 @@ KEYWORDS = {"then", "do", "else", "{", "!", "if", "while", "until", "elif"}
 SECRET_RE = re.compile(r"(\.config/.*\.env$|(^|/)id_(rsa|ed25519|ecdsa|dsa)$)")
 
 
+def heredoc_delims(line):
+    """Delimiters of `<<` heredocs outside quotes; `<<<` here-strings are ignored."""
+    found, q, i = [], None, 0
+    while i < len(line):
+        c = line[i]
+        if q:
+            if c == q:
+                q = None
+            elif c == "\\" and q == '"':
+                i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "\\":
+            i += 1
+        elif line.startswith("<<<", i):
+            i += 3
+            continue
+        elif line.startswith("<<", i):
+            m = re.match(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", line[i:])
+            if m:
+                found.append(m.group(1))
+                i += m.end()
+                continue
+        i += 1
+    return found
+
+
 def strip_heredocs(cmd):
     out, pending = [], []
     for line in cmd.split("\n"):
@@ -35,7 +62,7 @@ def strip_heredocs(cmd):
                 pending.pop(0)
             continue
         out.append(line)
-        pending = [m.group(1) for m in re.finditer(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", line)]
+        pending = heredoc_delims(line)
     return "\n".join(out)
 
 
@@ -117,7 +144,7 @@ def under_root(path, cwd, home):
         d = nd
 
 
-def check_segment(toks, cwd, home, depth=0):
+def check_segment(toks, cwd, home, depth=0, allowed=None):
     toks = strip_prefix(toks)
     if not toks:
         return None
@@ -126,7 +153,7 @@ def check_segment(toks, cwd, home, depth=0):
     if cmd in SHELLS and "-c" in args and depth < 3:
         i = args.index("-c")
         if i + 1 < len(args):
-            return check_command(args[i + 1], cwd, home, depth + 1)
+            return check_command(args[i + 1], cwd, home, depth + 1, allowed)
     if cmd == "git":
         sub, a = git_parts(toks)
         if sub == "push":
@@ -170,7 +197,7 @@ def check_segment(toks, cwd, home, depth=0):
 def check_command(cmd, cwd, home, depth=0, allowed=None):
     """Return first reason for a blocked segment not allowed by `allowed(segtext)`."""
     for seg in split_segments(cmd):
-        reason = check_segment(seg, cwd, home, depth)
+        reason = check_segment(seg, cwd, home, depth, allowed)
         if reason and not (allowed and allowed(" ".join(seg))):
             return reason
     return None
@@ -180,29 +207,44 @@ def norm(s):
     return " ".join(s.split())
 
 
-def make_allowed(home, env):
-    allow = [norm(x) for x in env.get("JSTACK_ALLOW", "").split("|") if x.strip()]
-    path = os.path.join(home, ".jstack", "allow-once")
+class Allowed:
+    """Escape hatch. A marker line is consumed (commit) only if the whole command is allowed."""
 
-    def allowed(seg):
+    def __init__(self, home, env):
+        self.allow = [norm(x) for x in env.get("JSTACK_ALLOW", "").split("|") if x.strip()]
+        self.path = os.path.join(home, ".jstack", "allow-once")
+        self.used = []
+
+    def __call__(self, seg):
         c = norm(seg)
-        if any(c.startswith(a) for a in allow):
+        if any(c.startswith(a) for a in self.allow):
             return True
         try:
-            lines = open(path).read().splitlines()
-        except OSError:
+            lines = open(self.path, encoding="utf-8").read().splitlines()
+        except (OSError, ValueError):  # unreadable or non-UTF-8: nothing is allowed
             return False
-        for i, line in enumerate(lines):
+        avail = list(lines)
+        for u in self.used:
+            if u in avail:
+                avail.remove(u)
+        for line in avail:
             if line.strip() and c.startswith(norm(line)):
-                del lines[i]
-                try:
-                    with open(path, "w") as f:
-                        f.write("\n".join(lines) + ("\n" if lines else ""))
-                except OSError:
-                    pass
+                self.used.append(line)
                 return True
         return False
-    return allowed
+
+    def commit(self):
+        if not self.used:
+            return
+        try:
+            lines = open(self.path, encoding="utf-8").read().splitlines()
+            for u in self.used:
+                if u in lines:
+                    lines.remove(u)
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + ("\n" if lines else ""))
+        except (OSError, ValueError):
+            pass
 
 
 def main():
@@ -212,8 +254,10 @@ def main():
             return 0
         cmd = data.get("tool_input", {}).get("command", "")
         home = os.environ.get("HOME", os.path.expanduser("~"))
-        reason = check_command(cmd, data.get("cwd") or os.getcwd(), home,
-                               allowed=make_allowed(home, os.environ))
+        allowed = Allowed(home, os.environ)
+        reason = check_command(cmd, data.get("cwd") or os.getcwd(), home, allowed=allowed)
+        if not reason:
+            allowed.commit()
     except Exception as e:  # safety net: never block on our own failure
         print(f"jstack guard: skipped ({type(e).__name__}: {e})", file=sys.stderr)
         return 0
