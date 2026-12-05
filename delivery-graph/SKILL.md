@@ -119,6 +119,8 @@ from the repo root).
 | `jstack record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a verification record at an exact revision |
 | `jstack record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
+| `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. See delegated-autonomy, Heartbeats |
+| `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
 
 Writes are atomic and locked: each write goes to a temp file in the
 same directory and `os.replace`s it over the plan (a crash mid-write

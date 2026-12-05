@@ -128,7 +128,7 @@ its read-only sandbox did not enforce in a live probe. See
 
 **Optional safety hooks.** A Claude Code PreToolUse hook
 ([`guard.py`](delegated-autonomy/hooks/guard.py)) blocks a short list of
-commands the skills already forbid (`git push`, `git stash`,
+commands the skills already forbid (e.g. `git push`, `git stash`,
 `git reset --hard`, `rm -rf` of home). It is a safety net, not a
 requirement: everything works without it, and you opt in yourself. See
 [Optional safety hooks](delegated-autonomy/SKILL.md#optional-safety-hooks).

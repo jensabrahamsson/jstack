@@ -97,9 +97,11 @@ since replaced.
 
 - The log and the latest operator decisions win over the heartbeat text.
   Follow the current plan, and mention once that the prompt is stale.
-- Each heartbeat runs one cheap check (health, the thing you are waiting
-  for, background jobs). It may start the next *planned* step when that
-  step is due. It never starts unplanned heavy work.
+- Each durable heartbeat (1.0) runs one cheap local check (plan, log, git
+  and worktree state) and records findings; it does not advance work or run
+  network/production checks. (A short, actively supervised session-scoped
+  check-in may start the next *planned* step when due, but never starts
+  unplanned heavy work.)
 - If nothing changed, answer in one line. Don't repeat the full status
   or the open question every tick; the operator already has it.
 - A long-running watcher (a loop waiting for a marker or an event) is
@@ -110,9 +112,10 @@ since replaced.
   HEARTBEAT.md prompt, records itself in the plan's `jstack-graph`
   (`heartbeat` object), logs one line per tick, never overlaps a previous
   tick or a live coordinator session, and uninstalls itself after
-  `--until` (one final monitor-only tick, no merge/push/deploy):
-  `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--caffeinate] [--dry-run]`.
-  Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`.
+  `--until` (one final read-only tick):
+  `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--log LOG] [--caffeinate] [--allow-unenforced-sandbox] [--dry-run]`.
+  Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`
+  (plus `run`, called by the wrapper).
 - **A 1.0 heartbeat observes and records only.** It cannot advance work: no
   commits, tests, builds, agents, network or production checks. Findings land
   as uncommitted edits to the log or plan, which the next coordinator session
@@ -127,8 +130,9 @@ since replaced.
   `.git`, `.claude` and the heartbeat state dir; `failIfUnavailable`, so a
   tick fails closed when the sandbox cannot start, for example on Linux
   without bubblewrap/socat) and sets `blockWritesOutsideWorkingDirectories`.
-  It may read, `Edit(./**)` (plan, log, code in the repo) and run the
-  read-only built-in git commands; it cannot commit, push, merge, reset,
+  It may read, `Edit(./**)` (plan, log, code in the repo) and use Claude's
+  built-in read-only git (`git status`, `git log`; the heartbeat adds no
+  explicit git allow rules); it cannot commit, push, merge, reset,
   clean, rebase, stash or run tests.
   jstack runs from a read-only copy in the state dir (`code/`), pinned at
   install, by absolute path, with only read-only subcommands allowed. The
@@ -177,7 +181,7 @@ Template: `templates/HEARTBEAT.md`.
 
 ## Optional safety hooks
 
-A safety net, not a requirement: jstack works without it. `hooks/guard.py` is a stdlib PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME or the repo root, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
+A safety net, not a requirement: jstack works without it. `hooks/guard.py` is a stdlib Claude Code PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME or the repo root, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa`, and writes to `~/.jstack/allow-once`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /path/to/jstack/delegated-autonomy/hooks/guard.py"}]}]}}

@@ -27,8 +27,9 @@ they override anything older, including this prompt.
 2. Note what changed or looks stuck (a task past its repair budget, a
    mandate that is expired or near expiry, uncommitted work).
 3. Record findings as one short dated entry in the log or plan. Leave the
-   edit uncommitted. Never start unplanned work.
-4. If the mandate has expired: read-only, report only; no merge, push or
-   deploy until it is renewed.
+   edit uncommitted. Never advance work, commit, run tests/builds or
+   touch the network.
+4. If the mandate has expired: read-only, report only (do not edit the
+   log or plan).
 5. If nothing changed: reply in one line and write nothing.
 ```
