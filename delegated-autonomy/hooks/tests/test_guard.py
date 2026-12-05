@@ -1,0 +1,104 @@
+import json, os, subprocess, sys, tempfile, time, unittest
+
+GUARD = os.path.join(os.path.dirname(__file__), "..", "guard.py")
+
+BLOCK = [
+    "git push", "git push origin main", "git push --force", "git -C /x push",
+    "git reset --hard", "git reset --hard HEAD~1", "git clean -fd", "git clean -f", "git clean --force",
+    "git stash", "git stash pop", "git stash list", "git stash drop",
+    "git checkout -- .", "git checkout .", "git restore .",
+    "rm -rf ~", "rm -rf $HOME", "rm -rf /", "rm -rf .", "rm -fr .",
+    "codex exec --dangerously-bypass-approvals-and-sandbox x",
+    "agy run x", "agy --mode edit x",
+    "cat ~/.config/myapp/myapp.env", "head ~/.ssh/id_rsa",
+    "timeout 60 git push", "nice -n 5 git stash", "if true; then git push; fi",
+    "rm -rf ${HOME}", "echo x > ~/.jstack/allow-once", "tee ~/.jstack/allow-once",
+    "echo hi && git push", "ls; git stash", "bash -c 'git push'", "FOO=1 git push",
+]
+PASS = [
+    "git status", "git log --oneline", "git diff", "git push --dry-run", "git push -n",
+    "git clean -n", "git clean -nd", "git restore --staged .", "git restore file.py",
+    "git checkout -- file.py", "git checkout main", "git reset --soft HEAD~1", "git reset HEAD file",
+    "rm -rf build/", "rm -rf ./node_modules", "rm file",
+    "echo \"git push\"", "echo 'git stash'", "grep 'git reset --hard' README.md",
+    "codex exec x", "agy --mode plan x", "agy --mode=plan x",
+    "cat ~/.ssh/id_rsa.pub", "cat README.md", "ls ~/.config",
+    "git commit -m 'no git push here'", "agy --help", "agy --version",
+    "cat > notes.md <<'EOF'\ngit stash is forbidden\ngit push\nEOF", "cat ~/.jstack/allow-once",
+]
+
+
+class Guard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self.tmp.name)
+        self.repo = os.path.join(self.home, "repo")
+        os.makedirs(os.path.join(self.repo, ".git"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_guard(self, cmd, extra=None, raw=None):
+        env = {"PATH": os.environ["PATH"], "HOME": self.home}
+        env.update(extra or {})
+        inp = raw if raw is not None else json.dumps(
+            {"tool_name": "Bash", "tool_input": {"command": cmd}, "cwd": self.repo})
+        return subprocess.run([sys.executable, GUARD], input=inp, capture_output=True,
+                              text=True, env=env)
+
+    def test_blocks(self):
+        for c in BLOCK:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
+    def test_passes(self):
+        for c in PASS:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_env_escape(self):
+        self.assertEqual(self.run_guard("git push origin x", {"JSTACK_ALLOW": "git push"}).returncode, 0)
+        self.assertEqual(self.run_guard("git stash", {"JSTACK_ALLOW": "git push"}).returncode, 2)
+
+    def test_escape_is_per_segment(self):
+        r = self.run_guard("git push && rm -rf ~", {"JSTACK_ALLOW": "git push"})
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.run_guard("git push && git status", {"JSTACK_ALLOW": "git push"}).returncode, 0)
+
+    def test_unreadable_marker_fails_open(self):
+        os.makedirs(os.path.join(self.home, ".jstack", "allow-once"))  # a directory, not a file
+        r = self.run_guard("git push")
+        self.assertIn(r.returncode, (0, 2))
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_marker_file_consumed_once(self):
+        os.makedirs(os.path.join(self.home, ".jstack"))
+        with open(os.path.join(self.home, ".jstack", "allow-once"), "w") as f:
+            f.write("git push\n")
+        self.assertEqual(self.run_guard("git push").returncode, 0)
+        self.assertEqual(self.run_guard("git push").returncode, 2)
+
+    def test_parse_error_allows_with_warning(self):
+        for raw in ("not json", "", '{"tool_input": 5}'):
+            r = self.run_guard("", raw=raw)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("jstack guard: skipped", r.stderr)
+
+    def test_unbalanced_quote_does_not_crash(self):
+        self.assertEqual(self.run_guard("echo 'oops").returncode, 0)
+
+    def test_non_bash_tool_ignored(self):
+        raw = json.dumps({"tool_name": "Read", "tool_input": {"command": "git push"}})
+        self.assertEqual(self.run_guard("", raw=raw).returncode, 0)
+
+    def test_fast(self):
+        t = time.time()
+        self.run_guard("git status")
+        self.assertLess(time.time() - t, 0.25)  # includes interpreter start
+
+
+if __name__ == "__main__":
+    unittest.main()
