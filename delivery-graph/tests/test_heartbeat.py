@@ -58,7 +58,8 @@ class Base(unittest.TestCase):
         self.now = NOW
         self.ctx = hb.Context(home=os.path.join(self.tmp, "home"), platform="darwin",
                               runner=self.runner, now=lambda: self.now, uid=501,
-                              path_env="/usr/bin:/bin")
+                              path_env="/usr/bin:/bin",
+                              which=lambda name: "/usr/bin/" + name)
 
     def install(self, **kw):
         args = dict(plan=self.plan, repo=self.repo, every="30m", until=UNTIL, agent="claude",
@@ -87,7 +88,7 @@ class ParseTests(unittest.TestCase):
 
 class GenerationTests(Base):
     def test_plist_generation(self):
-        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
         data = plistlib.loads(hb.render_plist(spec).encode())
         self.assertEqual(data["Label"], spec["label"])
         self.assertTrue(spec["label"].startswith("com.jstack.heartbeat.my-repo-"))
@@ -109,7 +110,7 @@ class GenerationTests(Base):
         self.assertIn("--allowedTools", cmds["claude"])
         self.assertNotIn("--dangerously-skip-permissions", cmds["claude"])
         self.assertEqual(cmds["codex"][:4], ["codex", "exec", "-s", "workspace-write"])
-        self.assertEqual(cmds["agy"][:3], ["agy", "--mode", "plan"])
+        self.assertEqual(cmds["agy"], ["agy", "--mode", "plan", "-p", "P"])
         for expired in (False, True):
             for agent in hb.AGENTS:
                 flat = " ".join(hb.agent_command(agent, "P", expired))
@@ -117,7 +118,47 @@ class GenerationTests(Base):
                 self.assertNotIn("bypass", flat)
         self.assertEqual(hb.agent_command("codex", "P", True)[2:4], ["-s", "read-only"])
         self.assertNotIn("Edit", hb.agent_command("claude", "P", True))
-        self.assertNotIn("push", " ".join(hb.agent_command("claude", "P", False)))
+
+    def claude(self, expired):
+        cmd = hb.agent_command("claude", "P", expired, cli="/opt/j/jstack_cli.py",
+                               python="/usr/bin/python3", plan="/r/PLAN.md", state_dir="/s/state")
+        i = cmd.index("--allowedTools")
+        j = cmd.index("--disallowedTools") if "--disallowedTools" in cmd else len(cmd)
+        return cmd, cmd[i + 1:j], cmd[j + 1:]
+
+    def test_claude_permission_boundary(self):
+        for expired in (False, True):
+            cmd, allowed, denied = self.claude(expired)
+            self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+            self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
+            self.assertFalse([a for a in allowed if "run_tests" in a or a.startswith("Bash(jstack")])
+            self.assertFalse([a for a in allowed if "install" in a or "session start" in a
+                              or "uninstall" in a or "worktree" in a or "push" in a])
+        _, allowed, denied = self.claude(False)
+        for rule in ("Bash(git push:*)", "Bash(git merge:*)", "Bash(git reset:*)", "Bash(git clean:*)",
+                     "Bash(git rebase:*)", "Bash(git stash:*)", "Bash(git config:*)",
+                     "Write(**/.git/**)", "Edit(**/.git/**)", "Write(**/.claude/**)",
+                     "Edit(**/run_tests.sh)", "Write(/s/state/**)"):
+            self.assertIn(rule, denied)
+        _, allowed, _ = self.claude(True)
+        self.assertNotIn("Edit", allowed)
+        self.assertFalse([a for a in allowed if "commit" in a or "git add" in a])
+
+    def test_jstack_rules_are_absolute_and_read_only(self):
+        _, allowed, _ = self.claude(False)
+        pre = "/usr/bin/python3 /opt/j/jstack_cli.py --plan /r/PLAN.md"
+        got = sorted(a for a in allowed if a.startswith("Bash(" + pre))
+        self.assertEqual(got, sorted("Bash(%s %s:*)" % (pre, sub) for sub in
+                                     ("status", "ready", "validate", "check",
+                                      "heartbeat status", "session status")))
+
+    def test_prompt_uses_absolute_jstack(self):
+        text = hb.build_prompt("P", "L", False, "/usr/bin/python3 /opt/j/jstack_cli.py --plan P")
+        self.assertIn("/opt/j/jstack_cli.py --plan P heartbeat status", text)
+        self.assertNotIn("`jstack ", text)
+
+    def test_z_suffix_and_naive(self):
+        self.assertEqual(hb.parse_until("2026-12-12T10:00:00Z").utcoffset(), datetime.timedelta(0))
 
     def test_prompt_expired_mentions_no_merge(self):
         text = hb.build_prompt("PLAN.md", "LOG.md", expired=True)
@@ -143,7 +184,7 @@ class InstallTests(Base):
     def test_install_writes_files_and_records_graph(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.install(), 0)
-        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
         self.assertTrue(os.path.isfile(spec["plist_path"]))
         self.assertTrue(os.access(spec["wrapper"], os.X_OK))
         self.assertIn(["launchctl", "bootstrap", "gui/501", spec["plist_path"]], self.runner.calls)
@@ -189,7 +230,7 @@ class InstallTests(Base):
         with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-SECRET"}):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.install()
-        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
         for root, _, files in os.walk(self.tmp):
             for name in files:
                 path = os.path.join(root, name)
@@ -201,7 +242,7 @@ class InstallTests(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             self.install()
             self.assertEqual(hb.uninstall(self.ctx, self.plan, self.repo), 0)
-        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
         self.assertFalse(os.path.exists(spec["plist_path"]))
         self.assertIn(["launchctl", "bootout", "gui/501/" + spec["label"]], self.runner.calls)
         _, graph = jc.load_plan(self.plan)
@@ -213,7 +254,7 @@ class InstallTests(Base):
             self.install()
         flat = [" ".join(c) for c in self.runner.calls]
         self.assertTrue(any(c.startswith("systemctl --user enable --now") for c in flat), flat)
-        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
         self.assertTrue(os.path.isfile(spec["timer_path"]))
         self.assertTrue(os.path.isfile(spec["service_path"]))
 
@@ -228,7 +269,7 @@ class StatusTests(Base):
     def test_status_reports_last_run_and_next(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.install()
-        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
         with open(os.path.join(spec["state_dir"], "heartbeat.log"), "w") as fh:
             fh.write("2026-12-05T11:30:00+00:00 outcome=ok exit=0 sha=abc mode=active\n")
         out = io.StringIO()
@@ -254,7 +295,7 @@ class RunTests(Base):
         super().setUp()
         with contextlib.redirect_stdout(io.StringIO()):
             self.install()
-        self.spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        self.spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
         self.state = self.spec["state_dir"]
         self.agent_calls = []
         self.runner.results = {}
@@ -263,7 +304,7 @@ class RunTests(Base):
         def run(cmd, **kw):
             if cmd[0] == "git":
                 return (0, "deadbeef")
-            if cmd[0] in hb.AGENTS:
+            if os.path.basename(cmd[0]) in hb.AGENTS:
                 self.agent_calls.append(cmd)
                 return (rc, "")
             self.runner.calls.append(cmd)
@@ -294,7 +335,7 @@ class RunTests(Base):
         started, release, results = threading.Event(), threading.Event(), []
 
         def slow(cmd, **kw):
-            if cmd[0] in hb.AGENTS:
+            if os.path.basename(cmd[0]) in hb.AGENTS:
                 self.agent_calls.append(cmd)
                 started.set()
                 release.wait(5)
@@ -381,7 +422,7 @@ class RunTests(Base):
 
     def test_missing_agent_binary_logged(self):
         def run(cmd, **kw):
-            if cmd[0] in hb.AGENTS:
+            if os.path.basename(cmd[0]) in hb.AGENTS:
                 raise FileNotFoundError(cmd[0])
             return (0, "sha")
         self.ctx.runner = run
@@ -398,6 +439,115 @@ class RunTests(Base):
     def test_caffeinate_opt_in(self):
         spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", True)
         self.assertIn("caffeinate -i", hb.render_wrapper(spec))
+
+
+class RepairTests(Base):
+    def quiet_install(self, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.install(**kw)
+
+    def spec(self, **kw):
+        return hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+                             agent_bin="/usr/bin/claude")
+
+    def test_documented_command_line_exactly(self):
+        out = io.StringIO()
+        argv = ["heartbeat", "install", "--plan", self.plan, "--every", "30m", "--until", UNTIL,
+                "--dry-run"]
+        with unittest.mock.patch.object(hb, "default_context", return_value=self.ctx), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(jc.main(argv), 0)
+        self.assertIn("StartInterval", out.getvalue())
+        with unittest.mock.patch.object(hb, "default_context", return_value=self.ctx), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(jc.main(["session", "status", "--plan", self.plan]), 1)
+
+    def test_wrapper_self_uninstalls_without_repo(self):
+        self.quiet_install()
+        spec = self.spec()
+        text = open(spec["wrapper"]).read()
+        self.assertLess(text.index("date +%s"), text.index("cd "))
+        self.assertIn("launchctl bootout gui/501/" + spec["label"], text)
+        # execute it for real with a past expiry, missing repo, fake launchctl/rm targets
+        fake = dict(spec, until_epoch=1, repo=os.path.join(self.tmp, "gone"),
+                    plist_path=os.path.join(self.tmp, "x.plist"))
+        open(fake["plist_path"], "w").close()
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        marker = os.path.join(self.tmp, "called")
+        with open(os.path.join(bindir, "launchctl"), "w") as fh:
+            fh.write("#!/bin/sh\necho \"$@\" > %s\n" % marker)
+        os.chmod(os.path.join(bindir, "launchctl"), 0o755)
+        path = os.path.join(self.tmp, "w.sh")
+        open(path, "w").write(hb.render_wrapper(fake))
+        env = dict(os.environ, PATH=bindir + ":/usr/bin:/bin")
+        self.assertEqual(subprocess.run(["sh", path], env=env).returncode, 0)
+        self.assertFalse(os.path.exists(fake["plist_path"]))
+        self.assertIn("bootout", open(marker).read())
+
+    def test_failed_bootstrap_rolls_back(self):
+        self.runner.results = {"bootstrap": (5, "boom")}
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError):
+                self.install()
+        self.assertFalse(os.path.exists(self.spec()["plist_path"]))
+        self.runner.results = {}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.install()
+        self.assertIn("installed ", out.getvalue())
+        self.assertNotIn("already", out.getvalue())
+
+    def test_reinstall_with_new_until_updates(self):
+        self.quiet_install()
+        new = "2026-12-20T10:00:00+01:00"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.install(until=new)
+        self.assertIn("updating", out.getvalue())
+        cfg = json.load(open(self.spec()["config_path"]))
+        self.assertEqual(cfg["until"], new)
+        _, graph = jc.load_plan(self.plan)
+        self.assertEqual(graph["heartbeat"]["until"], new)
+
+    def test_stale_limit_exceeds_agent_timeout(self):
+        self.quiet_install(every="1m")
+        seen = {}
+        orig = hb.acquire_run_lock
+        def spy(ctx, state, stale_after):
+            seen["s"] = stale_after
+            return orig(ctx, state, stale_after)
+        def fake(cmd, **kw):
+            if kw.get("timeout"):
+                seen["t"] = kw["timeout"]
+            return (0, "x")
+        self.ctx.runner = fake
+        with unittest.mock.patch.object(hb, "acquire_run_lock", spy):
+            hb.run(self.ctx, self.spec()["state_dir"])
+        self.assertGreater(seen["s"], seen["t"])
+
+    def test_other_recorded_heartbeat_blocks_install(self):
+        def add(g):
+            g["heartbeat"] = {"id": "com.jstack.heartbeat.other-1234abcd"}
+        hb._update_graph(self.plan, add)
+        with self.assertRaises(hb.HeartbeatError):
+            self.install()
+
+    def test_path_is_absolute_existing_and_agent_is_resolved(self):
+        self.ctx.path_env = ".:rel:/nonexistent:/usr/bin:/bin"
+        self.quiet_install()
+        cfg = json.load(open(self.spec()["config_path"]))
+        for d in cfg["path_env"].split(":"):
+            self.assertTrue(os.path.isabs(d) and os.path.isdir(d), d)
+        self.assertEqual(cfg["agent_bin"], "/usr/bin/claude")
+        self.assertEqual(hb.agent_argv(cfg, False)[0], "/usr/bin/claude")
+
+    def test_missing_agent_fails_install_but_not_dry_run(self):
+        self.ctx.which = lambda name: None
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError):
+                self.install()
+            self.assertEqual(self.install(dry_run=True), 0)
 
 
 if __name__ == "__main__":

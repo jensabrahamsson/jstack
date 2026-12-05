@@ -113,6 +113,18 @@ since replaced.
   `--until` (one final monitor-only tick, no merge/push/deploy):
   `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--caffeinate] [--dry-run]`.
   Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`.
+- **What the heartbeat agent may do.** Claude runs with
+  `--permission-mode dontAsk` and `--setting-sources user` (a repo
+  `.claude/settings*.json` cannot widen it). It may read, edit, and
+  `git add`/`git commit`; push, merge, reset, clean, rebase, stash,
+  config, worktree, and writes to `.git/`, `.claude/`, `run_tests.sh` and the
+  heartbeat state dir are denied. It does not run tests; it monitors and
+  reports. Only read-only jstack subcommands are allowed, called by absolute
+  path (`jstack` on PATH may be another tool). After `--until` it is
+  read-only. Known limits: `git commit` still runs hooks already present in
+  `.git/hooks`; systemd units reject paths with spaces or `%`; the log and
+  `launchd.out` are not rotated; caffeinate covers each run, not the gap
+  between ticks.
 - **Resume rule.** On start or resume, run `jstack heartbeat status`
   before scheduling anything. If one is installed, do not install another;
   install twice is a no-op anyway.

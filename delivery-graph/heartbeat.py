@@ -22,12 +22,14 @@ here installs anything unless an operator runs `heartbeat install` without
 --dry-run. Credentials are never written: the agent reads its own.
 """
 
+import argparse
 import datetime
 import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -56,13 +58,15 @@ def _utcnow():
 
 
 class Context:
-    def __init__(self, home=None, platform=None, runner=None, now=None, uid=None, path_env=None):
+    def __init__(self, home=None, platform=None, runner=None, now=None, uid=None, path_env=None,
+                 which=None):
         self.home = home or os.path.expanduser("~")
         self.platform = platform or sys.platform
         self.runner = runner or default_runner
         self.now = now or _utcnow
         self.uid = os.getuid() if uid is None else uid
         self.path_env = path_env if path_env is not None else os.environ.get("PATH", "/usr/bin:/bin")
+        self.which = which or (lambda name: shutil.which(name, path=self.path_env))
 
     @property
     def scheduler(self):
@@ -85,7 +89,7 @@ def parse_interval(text):
 
 def parse_until(text):
     try:
-        when = datetime.datetime.fromisoformat(text)
+        when = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
     except (TypeError, ValueError):
         raise HeartbeatError("bad --until %r: want an ISO time with a UTC offset" % text)
     if when.tzinfo is None:
@@ -97,35 +101,61 @@ def parse_until(text):
 # Agent command templates (data, visible in --dry-run)
 # --------------------------------------------------------------------------
 
-CLAUDE_ACTIVE_TOOLS = ["Read", "Glob", "Grep", "Edit", "Write",
-                       "Bash(git status:*)", "Bash(git log:*)", "Bash(git diff:*)",
-                       "Bash(git add:*)", "Bash(git commit:*)", "Bash(git worktree:*)",
-                       "Bash(jstack:*)", "Bash(sh run_tests.sh:*)"]
-CLAUDE_EXPIRED_TOOLS = ["Read", "Glob", "Grep",
-                        "Bash(git status:*)", "Bash(git log:*)", "Bash(git diff:*)",
-                        "Bash(jstack status:*)", "Bash(jstack heartbeat status:*)"]
+READONLY_SUBCOMMANDS = ("status", "ready", "validate", "check", "heartbeat status", "session status")
 
 
-def agent_command(agent, prompt, expired):
+def jstack_prefix(python, cli, plan):
+    """Absolute, unambiguous jstack invocation (`jstack` on PATH may be the JDK tool)."""
+    return shlex.join([python, cli, "--plan", plan])
+
+
+def claude_rules(expired, prefix, state_dir):
+    """(allowed, disallowed) rules. Only read-only jstack subcommands are allowed;
+    install/uninstall/session start are never reachable. No test runner: a
+    heartbeat monitors, commits and reports; it does not execute repo scripts."""
+    jstack = ["Bash(%s %s:*)" % (prefix, sub) for sub in READONLY_SUBCOMMANDS]
+    git_read = ["Bash(git status:*)", "Bash(git log:*)", "Bash(git diff:*)"]
+    if expired:
+        return ["Read", "Glob", "Grep"] + git_read + jstack[:1] + jstack[3:], []
+    allowed = ["Read", "Glob", "Grep", "Edit", "Write"] + git_read + \
+        ["Bash(git add:*)", "Bash(git commit:*)"] + jstack
+    denied = ["Bash(git push:*)", "Bash(git merge:*)", "Bash(git reset:*)", "Bash(git clean:*)",
+              "Bash(git rebase:*)", "Bash(git stash:*)", "Bash(git config:*)",
+              "Bash(git worktree:*)", "Bash(git checkout:*)", "Bash(git switch:*)"]
+    for tool in ("Edit", "Write"):
+        for path in ("**/.git/**", "**/.claude/**", "**/run_tests.sh", state_dir + "/**"):
+            denied.append("%s(%s)" % (tool, path))
+    return allowed, denied
+
+
+def agent_command(agent, prompt, expired, cli=None, python=None, plan="PLAN.md",
+                  state_dir="", agent_bin=None):
     """Exact argv for one headless run. Never a skip-permissions flag."""
+    binary = agent_bin or agent
     if agent == "claude":
-        tools = CLAUDE_EXPIRED_TOOLS if expired else CLAUDE_ACTIVE_TOOLS
-        return ["claude", "-p", prompt, "--allowedTools"] + tools
+        prefix = jstack_prefix(python or sys.executable, cli or "jstack_cli.py", plan)
+        allowed, denied = claude_rules(expired, prefix, state_dir)
+        cmd = [binary, "-p", prompt, "--permission-mode", "dontAsk",
+               "--setting-sources", "user", "--allowedTools"] + allowed
+        if denied:
+            cmd += ["--disallowedTools"] + denied
+        return cmd
     if agent == "codex":
-        return ["codex", "exec", "-s", "read-only" if expired else "workspace-write", prompt]
+        return [binary, "exec", "-s", "read-only" if expired else "workspace-write", prompt]
     if agent == "agy":
-        # plan mode only: agy write mode escaped its sandbox in a probe.
-        return ["agy", "--mode", "plan", prompt]
+        # plan mode only: agy write mode escaped its sandbox in a probe. -p/--print
+        # is its non-interactive mode; without it agy would start a TUI and hang.
+        return [binary, "--mode", "plan", "-p", prompt]
     raise HeartbeatError("unknown agent %r (want one of %s)" % (agent, ", ".join(AGENTS)))
 
 
-def build_prompt(plan, log, expired):
+def build_prompt(plan, log, expired, jstack="jstack"):
     text = ("Heartbeat. Read the current mandate block and the \"Now\" section of the plan (%s) "
             "and the tail of the log (%s); they override anything older, including this prompt. "
             "Follow delegated-autonomy templates/HEARTBEAT.md: one cheap check, handle what "
             "finished or failed under the mandate, never start unplanned heavy work, reply in "
-            "one line if nothing changed. Run `jstack heartbeat status` before scheduling "
-            "anything; never install a second heartbeat." % (plan, log))
+            "one line if nothing changed. Run `%s heartbeat status` before scheduling "
+            "anything; never install or uninstall a heartbeat or start a session." % (plan, log, jstack))
     if expired:
         text += (" The mandate has expired: monitor and report only. Do not merge, push, "
                  "deploy or edit files; no merge until the operator renews it.")
@@ -146,7 +176,19 @@ def state_dir_for(ctx, repo):
     return os.path.join(ctx.home, ".local", "share", "jstack", "heartbeat", slug_for(repo))
 
 
-def build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log=None):
+def minimal_path(ctx, agent_bin):
+    """Absolute, existing PATH entries only (a relative entry would let a binary in
+    the repo shadow the agent), with the agent's own directory first."""
+    dirs = ([os.path.dirname(agent_bin)] if agent_bin else []) + ctx.path_env.split(os.pathsep) \
+        + ["/usr/bin", "/bin"]
+    out = []
+    for d in dirs:
+        if d and os.path.isabs(d) and os.path.isdir(d) and d not in out:
+            out.append(d)
+    return os.pathsep.join(out)
+
+
+def build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log=None, agent_bin=None):
     slug = slug_for(repo)
     state = state_dir_for(ctx, repo)
     label = LABEL_PREFIX + slug
@@ -162,7 +204,10 @@ def build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log=None):
         "plist_path": os.path.join(ctx.home, "Library", "LaunchAgents", label + ".plist"),
         "service_path": os.path.join(ctx.home, ".config", "systemd", "user", label + ".service"),
         "timer_path": os.path.join(ctx.home, ".config", "systemd", "user", label + ".timer"),
-        "path_env": ctx.path_env,
+        "path_env": minimal_path(ctx, agent_bin),
+        "agent_bin": agent_bin, "python": sys.executable, "uid": ctx.uid,
+        "cli": os.path.join(os.path.dirname(os.path.abspath(__file__)), "jstack_cli.py"),
+        "until_epoch": int(parse_until(until).timestamp()) if until else 0,
     }
 
 
@@ -193,6 +238,9 @@ def render_plist(spec):
 
 
 def render_systemd(spec):
+    for key in ("repo", "wrapper", "path_env"):
+        if re.search(r"[\s%$\\\"']", spec[key]):
+            raise HeartbeatError("systemd units do not support spaces or %%/$ in %s: %s" % (key, spec[key]))
     service = ("[Unit]\nDescription=jstack heartbeat (%(label)s)\n\n[Service]\nType=oneshot\n"
                "WorkingDirectory=%(repo)s\nEnvironment=PATH=%(path)s\nExecStart=%(wrapper)s\n"
                % {"label": spec["label"], "repo": spec["repo"], "path": spec["path_env"],
@@ -204,27 +252,42 @@ def render_systemd(spec):
 
 
 def render_wrapper(spec):
-    cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jstack_cli.py")
+    """POSIX sh. The expiry check runs before anything else and does not need the
+    repo or the jstack checkout: if either is gone after --until, it uninstalls
+    itself, so launchd cannot keep firing forever."""
     prefix = "caffeinate -i " if spec["caffeinate"] and spec["scheduler"] == "launchd" else ""
-    return ("#!/bin/sh\n# Generated by `jstack heartbeat install`. Safe to delete via "
-            "`jstack heartbeat uninstall`.\ncd %s || exit 1\nexec %s%s %s heartbeat run "
-            "--state-dir %s\n"
-            % (shlex.quote(spec["repo"]), prefix, shlex.quote(sys.executable),
-               shlex.quote(cli), shlex.quote(spec["state_dir"])))
+    _, uninstall_cmds = scheduler_commands(spec)
+    removals = "".join("  rm -f %s\n" % shlex.quote(p) for p in
+                       ([spec["plist_path"]] if spec["scheduler"] == "launchd"
+                        else [spec["service_path"], spec["timer_path"]]))
+    cmds = "".join("  %s >/dev/null 2>&1\n" % shlex.join(c) for c in uninstall_cmds)
+    return ("#!/bin/sh\n# Generated by `jstack heartbeat install`. Remove with "
+            "`jstack heartbeat uninstall`.\n"
+            "if [ \"$(date +%%s)\" -ge %d ]; then\n"
+            "  if [ ! -d %s ] || [ ! -f %s ]; then\n"
+            "    # repo or jstack checkout is gone after expiry: remove this job\n"
+            "%s%s    exit 0\n  fi\nfi\n"
+            "cd %s || exit 1\nexec %s%s %s heartbeat run --state-dir %s\n"
+            % (spec["until_epoch"], shlex.quote(spec["repo"]), shlex.quote(spec["cli"]),
+               "".join("  " + l + "\n" for l in removals.splitlines()),
+               "".join("  " + l.strip() + "\n" for l in cmds.splitlines()),
+               shlex.quote(spec["repo"]), prefix, shlex.quote(spec["python"]),
+               shlex.quote(spec["cli"]), shlex.quote(spec["state_dir"])))
 
 
 def config_of(spec):
     keys = ("id", "label", "slug", "scheduler", "repo", "plan", "log", "interval_seconds",
             "until", "agent", "caffeinate", "state_dir", "wrapper", "plist_path",
-            "service_path", "timer_path")
+            "service_path", "timer_path", "agent_bin", "python", "cli", "uid", "until_epoch",
+            "path_env")
     return {k: spec[k] for k in keys}
 
 
-def scheduler_commands(ctx, spec):
-    """(install, uninstall) argv lists for the active scheduler."""
-    if ctx.scheduler == "launchd":
-        return ([["launchctl", "bootstrap", "gui/%d" % ctx.uid, spec["plist_path"]]],
-                [["launchctl", "bootout", "gui/%d/%s" % (ctx.uid, spec["label"])]])
+def scheduler_commands(spec):
+    """(install, uninstall) argv lists for the spec's scheduler."""
+    if spec["scheduler"] == "launchd":
+        return ([["launchctl", "bootstrap", "gui/%d" % spec["uid"], spec["plist_path"]]],
+                [["launchctl", "bootout", "gui/%d/%s" % (spec["uid"], spec["label"])]])
     timer = os.path.basename(spec["timer_path"])
     return ([["systemctl", "--user", "daemon-reload"],
              ["systemctl", "--user", "enable", "--now", timer]],
@@ -274,8 +337,7 @@ def _write(path, text, mode=0o644):
 
 
 def _print_dry_run(ctx, spec):
-    install_cmds, uninstall_cmds = scheduler_commands(ctx, spec)
-    prompt = build_prompt(spec["plan"], spec["log"], False)
+    install_cmds, uninstall_cmds = scheduler_commands(spec)
     print("# dry run: nothing is written or installed")
     print("scheduler: %s   label: %s   every: %ds   until: %s"
           % (spec["scheduler"], spec["label"], spec["interval_seconds"], spec["until"]))
@@ -287,15 +349,25 @@ def _print_dry_run(ctx, spec):
         print("# %s\n%s\n# %s\n%s" % (spec["service_path"], service, spec["timer_path"], timer))
     print("## %s (mode 755)\n%s" % (spec["wrapper"], render_wrapper(spec)))
     print("## %s\n%s\n" % (spec["config_path"], json.dumps(config_of(spec), indent=2)))
-    print("## agent command, before --until:\n%s\n" % shlex.join(agent_command(spec["agent"], prompt, False)))
+    print("## agent command, before --until:\n%s\n" % shlex.join(agent_argv(spec, False)))
     print("## agent command, after --until (monitor only, then self-uninstall):\n%s\n"
-          % shlex.join(agent_command(spec["agent"], build_prompt(spec["plan"], spec["log"], True), True)))
+          % shlex.join(agent_argv(spec, True)))
     print("## scheduler commands on install")
     for cmd in install_cmds:
         print("  " + shlex.join(cmd))
     print("## scheduler commands on uninstall")
     for cmd in uninstall_cmds:
         print("  " + shlex.join(cmd))
+
+
+def agent_argv(c, expired):
+    """Agent argv for a spec or a loaded config dict."""
+    prompt = build_prompt(c["plan"], c["log"], expired, jstack_prefix(c["python"], c["cli"], c["plan"]))
+    return agent_command(c["agent"], prompt, expired, c["cli"], c["python"], c["plan"],
+                         c["state_dir"], c.get("agent_bin"))
+
+
+SAME_KEYS = ("interval_seconds", "until", "agent", "caffeinate", "agent_bin", "log", "plan")
 
 
 def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None):
@@ -305,23 +377,26 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None)
         raise HeartbeatError("unknown agent %r (want one of %s)" % (agent, ", ".join(AGENTS)))
     if when <= ctx.now():
         raise HeartbeatError("--until %s is already in the past" % until)
-    _jc().load_plan(plan)  # the plan must exist and hold a graph block
-    spec = build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log)
+    _, graph = _jc().load_plan(plan)  # the plan must exist and hold a graph block
+    agent_bin = ctx.which(agent)
+    if not agent_bin and not dry_run:
+        raise HeartbeatError("agent %r not found on PATH; install it first" % agent)
+    spec = build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log, agent_bin)
+    rec = graph.get("heartbeat")
+    if isinstance(rec, dict) and rec.get("id") not in (None, spec["id"]):
+        raise HeartbeatError("the plan already records heartbeat %s; run `heartbeat uninstall` "
+                             "from that checkout first (never two heartbeats per plan)" % rec.get("id"))
     if dry_run:
         _print_dry_run(ctx, spec)
         return 0
     if _is_installed(ctx, spec):
-        print("already installed: %s (run `jstack heartbeat status`; uninstall to change it)"
-              % spec["label"])
-        try:
-            with open(spec["config_path"], encoding="utf-8") as fh:
-                old = json.load(fh)
-            spec_old = dict(spec, **{k: old[k] for k in ("interval_seconds", "until", "agent")
-                                     if k in old})
-            _update_graph(plan, lambda g: g.setdefault("heartbeat", _record_of(spec_old)))
-        except (OSError, ValueError, _jc().PlanError):
-            pass
-        return 0
+        old = _load_config(spec["state_dir"]) or {}
+        if all(old.get(k) == spec[k] for k in SAME_KEYS):
+            print("already installed: %s (same configuration; nothing changed)" % spec["label"])
+            _update_graph(plan, lambda g: g.setdefault("heartbeat", _record_of(spec)))
+            return 0
+        print("already installed with a different configuration: updating %s" % spec["label"])
+        _remove_job(ctx, spec)
     os.makedirs(spec["state_dir"], exist_ok=True)
     _write(spec["config_path"], json.dumps(config_of(spec), indent=2) + "\n")
     _write(spec["wrapper"], render_wrapper(spec), 0o755)
@@ -331,11 +406,13 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None)
         service, timer = render_systemd(spec)
         _write(spec["service_path"], service)
         _write(spec["timer_path"], timer)
-    install_cmds, _ = scheduler_commands(ctx, spec)
+    install_cmds, _ = scheduler_commands(spec)
     for cmd in install_cmds:
         rc, out = ctx.runner(cmd)
         if rc != 0:
-            raise HeartbeatError("%s failed (rc=%s): %s" % (shlex.join(cmd), rc, out.strip()))
+            _remove_job(ctx, spec)  # roll back: a retry must not see a phantom install
+            raise HeartbeatError("%s failed (rc=%s): %s; rolled back"
+                                 % (shlex.join(cmd), rc, out.strip()))
     _update_graph(plan, lambda g: g.__setitem__("heartbeat", _record_of(spec)))
     print("installed %s (every %ds until %s); wrapper %s" % (spec["label"], interval, until, spec["wrapper"]))
     return 0
@@ -344,7 +421,7 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None)
 def _remove_job(ctx, spec):
     """Remove files first, then ask the scheduler to stop the job (last, so a
     self-uninstalling run finishes its bookkeeping before it may be signalled)."""
-    _, uninstall_cmds = scheduler_commands(ctx, spec)
+    _, uninstall_cmds = scheduler_commands(spec)
     paths = [spec["plist_path"]] if ctx.scheduler == "launchd" else \
         [spec["service_path"], spec["timer_path"]]
     for path in paths:
@@ -586,14 +663,13 @@ def run(ctx, state):
     if live:
         _log(ctx, state, outcome="skipped", skipped="session-active", sha=sha, mode=mode)
         return 0
-    if not acquire_run_lock(ctx, state, stale_after=2 * interval + 60):
+    if not acquire_run_lock(ctx, state, stale_after=max(interval, 300) + 600):
         _log(ctx, state, outcome="skipped", skipped="run-active", sha=sha, mode=mode)
         return 0
     try:
-        prompt = build_prompt(cfg["plan"], cfg["log"], expired)
-        cmd = agent_command(cfg["agent"], prompt, expired)
+        cmd = agent_argv(cfg, expired)
         try:
-            rc, out = ctx.runner(cmd, cwd=cfg["repo"], timeout=max(interval, 300))
+            rc, out = ctx.runner(cmd, cwd=cfg["repo"], timeout=max(interval, 300))  # lock stale_after is strictly larger
             outcome = "ok" if rc == 0 else "failed"
         except FileNotFoundError:
             rc, out, outcome = 127, "agent not found on PATH", "error"
@@ -621,27 +697,33 @@ def run(ctx, state):
 # CLI glue
 # --------------------------------------------------------------------------
 
+def _plan_opt(parser):
+    # SUPPRESS keeps the global --plan value when this one is not given.
+    parser.add_argument("--plan", default=argparse.SUPPRESS, help="plan file (also accepted before the subcommand)")
+    return parser
+
+
 def add_parsers(sub):
     hb = sub.add_parser("heartbeat", help="durable OS-scheduler heartbeat (launchd/systemd)")
     hsub = hb.add_subparsers(dest="hb_command", required=True)
-    ins = hsub.add_parser("install", help="install the heartbeat (idempotent)")
+    ins = _plan_opt(hsub.add_parser("install", help="install the heartbeat (idempotent)"))
     ins.add_argument("--every", required=True, help="interval, e.g. 30m, 1h")
     ins.add_argument("--until", required=True, help="ISO time with timezone, e.g. 2026-12-12T10:00:00+01:00")
     ins.add_argument("--agent", default="claude", choices=AGENTS)
     ins.add_argument("--log", default=None, help="log file the prompt points to (default LOG.md beside the plan)")
     ins.add_argument("--caffeinate", action="store_true", help="macOS: keep awake during each run")
     ins.add_argument("--dry-run", action="store_true", help="print plist/unit and commands only")
-    hsub.add_parser("status", help="installed?, next fire, last run, last exit, last log line")
-    hsub.add_parser("uninstall", help="remove the heartbeat")
+    _plan_opt(hsub.add_parser("status", help="installed?, next fire, last run, last exit, last log line"))
+    _plan_opt(hsub.add_parser("uninstall", help="remove the heartbeat"))
     run_p = hsub.add_parser("run", help="one tick (called by the wrapper)")
     run_p.add_argument("--state-dir", required=True)
     se = sub.add_parser("session", help="coordinator session lock the heartbeat respects")
     ssub = se.add_subparsers(dest="session_command", required=True)
-    st = ssub.add_parser("start", help="take or refresh the lock (call again to refresh)")
+    st = _plan_opt(ssub.add_parser("start", help="take or refresh the lock (call again to refresh)"))
     st.add_argument("--pid", type=int, default=None, help="coordinator pid (default: TTL only)")
     st.add_argument("--ttl", type=int, default=None, help="seconds (default 2x heartbeat interval)")
-    ssub.add_parser("stop")
-    ssub.add_parser("status")
+    _plan_opt(ssub.add_parser("stop"))
+    _plan_opt(ssub.add_parser("status"))
 
 
 def dispatch(args, repo):
