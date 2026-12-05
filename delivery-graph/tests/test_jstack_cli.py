@@ -585,6 +585,31 @@ class StartGuardsExtra(unittest.TestCase):
         self.assertEqual(self.errs(g, "T2", "in_progress"), [])
 
 
+    def test_scope_overlap_with_review_and_repairing_tasks(self):
+        for other in ("review", "repairing"):
+            g = graph(task("T1", status=other, scope=["src/api/"], tip_sha="a" * 40),
+                      task("T2", status="ready", scope=["src/api/x.py"]))
+            self.assertTrue(any("overlaps" in e for e in self.errs(g, "T2", "in_progress")), other)
+
+    def test_scope_disjoint_from_review_task_ok(self):
+        g = graph(task("T1", status="review", scope=["src/a/"], tip_sha="a" * 40),
+                  task("T2", status="ready", scope=["src/b/"]))
+        self.assertEqual(self.errs(g, "T2", "in_progress"), [])
+
+
+class FenceRoundTrip(TempDir):
+    def test_backticks_in_recorded_text_round_trip(self):
+        text = "see ```python\nprint(1)\n``` and ```jstack-graph\n{}\n```"
+        g = graph(task("T1", title=text))
+        plan = write_plan(self.dir, graph(task("T1")))
+        t, _ = jc.load_plan(plan)
+        jc.save_plan(plan, t, g)
+        t2, g2 = jc.load_plan(plan)
+        self.assertEqual(g2["tasks"][0]["title"], text)
+        jc.save_plan(plan, t2, g2)  # second write still finds exactly one block
+        self.assertEqual(jc.load_plan(plan)[1]["tasks"][0]["title"], text)
+
+
 class ExactIdAndDelivery(TempDir):
     def test_warn_mentions_task_exact_token(self):
         self.assertFalse(jc.warn_mentions_task("T10: in_progress but no worktree", "T1"))

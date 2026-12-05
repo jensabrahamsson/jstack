@@ -153,12 +153,16 @@ def plan_lock(plan_path):
 
 
 def save_plan(path, text, graph):
-    block = "```jstack-graph\n%s\n```" % json.dumps(graph, indent=2)
+    # Backticks occur only inside JSON strings; \u0060 is the same string to any
+    # JSON reader but cannot close or reopen the fence.
+    block = "```jstack-graph\n%s\n```" % json.dumps(graph, indent=2).replace("`", "\\u0060")
     new_text, count = BLOCK_RE.subn(lambda _m: block, text, count=1)
     if count != 1:
         raise PlanError("could not rewrite jstack-graph block in %s" % path)
     if VIEW_START in new_text and VIEW_END in new_text:
-        view = "%s\n%s\n%s" % (VIEW_START, render_status(graph), VIEW_END)
+        # The view shares the file: it must not carry a code fence of its own.
+        rendered = render_status(graph).replace("```", "'''")
+        view = "%s\n%s\n%s" % (VIEW_START, rendered, VIEW_END)
         new_text = re.sub(re.escape(VIEW_START) + r".*?" + re.escape(VIEW_END),
                           lambda _m: view, new_text, flags=re.DOTALL)
     directory = os.path.dirname(os.path.abspath(path)) or "."
@@ -611,11 +615,11 @@ def start_guard_errors(graph, task):
     if unmet:
         errors.append("%s: cannot start; blockers not satisfied: %s" % (tid, ", ".join(unmet)))
     for other in graph["tasks"]:
-        if other["id"] != tid and other.get("status") == "in_progress":
+        if other["id"] != tid and other.get("status") in ("in_progress", "review", "repairing"):
             for a in task.get("scope") or []:
                 for b in other.get("scope") or []:
                     if scopes_overlap(a, b):
-                        errors.append("%s: scope %s overlaps in-progress %s scope %s; "
+                        errors.append("%s: scope %s overlaps in-flight %s scope %s; "
                                       "serialize or merge the tasks" % (tid, a, other["id"], b))
     if task.get("branch"):
         for other in graph["tasks"]:
