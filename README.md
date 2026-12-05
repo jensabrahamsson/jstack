@@ -2,8 +2,8 @@
 
 **Stop supervising your coding agent. Delegate to it.**
 
-jstack is a set of agent skills for running Claude Code (or any compatible
-agent) the way you would run a senior team. You give it a goal that spans
+jstack is a set of agent skills for running Claude Code, Codex or Gemini
+(`agy`) the way you would run a senior team. Version 1.0.0. You give it a goal that spans
 days or weeks, a mandate and clear boundaries. It plans the work,
 delegates to sub-agents, verifies the results, ships through gates and
 keeps a written record. It interrupts you only for the decisions that
@@ -98,7 +98,7 @@ You course-correct now and then. That's the job.
   evidence, and no shortcuts past a refusal.
 - **Heartbeats**: a recurring check-in runs one cheap check, follows the
   log rather than its own possibly stale text, and stays to one line when
-  nothing changed.
+  nothing changed. Durable ones run from the OS scheduler (see below).
 - **Evidence**: collect what only the current state can show before any
   rollback, and prove a source would have recorded X before concluding
   that X never happened.
@@ -114,6 +114,24 @@ You course-correct now and then. That's the job.
 - **Communication**: short status, questions answerable in one line, and
   loud reports of what did *not* happen. A deploy waiting on approval
   opens with "NOT deployed" as its first line.
+
+**Durable heartbeats.** `jstack heartbeat install` writes a launchd job
+(macOS) or systemd user timer (Linux) that runs a headless agent (`claude`,
+`codex` or `agy`) on an interval. In 1.0 a tick only observes and records:
+it appends to the log or plan and cannot commit, test, build, merge or
+deploy. It never overlaps a previous tick or a live coordinator session,
+and it uninstalls itself after `--until`. The security boundary is verified
+for `claude` (permission rules plus Bash sandbox), best effort for `agy`,
+and `codex` is refused unless you pass `--allow-unenforced-sandbox`, because
+its read-only sandbox did not enforce in a live probe. See
+[Heartbeats](delegated-autonomy/SKILL.md#heartbeats-and-recurring-prompts).
+
+**Optional safety hooks.** A Claude Code PreToolUse hook
+([`guard.py`](delegated-autonomy/hooks/guard.py)) blocks a short list of
+commands the skills already forbid (`git push`, `git stash`,
+`git reset --hard`, `rm -rf` of home). It is a safety net, not a
+requirement: everything works without it, and you opt in yourself. See
+[Optional safety hooks](delegated-autonomy/SKILL.md#optional-safety-hooks).
 
 Templates are included: [requirements](delegated-autonomy/templates/REQUIREMENTS.md),
 a [plan](delegated-autonomy/templates/PLAN.md), a [builder brief](delegated-autonomy/templates/BUILDER_BRIEF.md),
@@ -170,7 +188,15 @@ a [log](delegated-autonomy/templates/LOG.md), a
   the in-task repair loop is bounded by an attempt (and optional time)
   budget that demands a new diagnosis when the same failure repeats. Automatic
   scheduling on top of the frontier is a documented next step, not yet
-  implemented. Tests: `./run_tests.sh`.
+  implemented.
+
+The CLI is the repo's `delivery-graph/jstack` entry point. Commands:
+`validate`, `ready`, `check`, `status`, `start`, `transition`, `render`,
+`set-tip`, `record-review`, `record-verification`, `record-attempt`,
+`heartbeat` (`install`, `status`, `uninstall`, `run`) and `session`
+(`start`, `stop`, `status`). Run `python3 delivery-graph/jstack --help`
+for flags. On some machines `jstack` on `PATH` is the Java tool, so invoke
+it by path or put `delivery-graph` first on `PATH`.
 
 ### The core ideas in `openai-usage`
 
@@ -231,11 +257,15 @@ Then tell your agent:
 > Real money, production mode changes and anything irreversible need my OK.
 > Builds on the small model, reviews on a different vendor.*
 
-`delivery-graph` needs Python 3.10 or later (run its CLI via
-`~/.claude/skills/delivery-graph/jstack` or add `~/jstack/delivery-graph`
-to `PATH`), and `openai-usage` needs Python 3.9 or later; both use only
-the Python standard library. Run all tests from the repo root with
-`./run_tests.sh`.
+The skills are plain Markdown, so Codex and Gemini (`agy`) can read them
+from wherever their instructions are loaded. `delivery-graph` needs Python
+3.10 or later (run its CLI via `~/.claude/skills/delivery-graph/jstack` or
+add `~/jstack/delivery-graph` to `PATH`), and `openai-usage` needs Python
+3.9 or later; both use only the Python standard library. Run all tests from
+the repo root with `sh run_tests.sh` (no dependencies).
+
+**Versioning.** jstack follows [semver](https://semver.org); this is 1.0.0.
+See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 

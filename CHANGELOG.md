@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 - 2026-12-06
+
+First stable release. Claude Code, Codex and Gemini (agy) are supported
+targets.
+
+### Added
+- Skills: `delegated-autonomy` (mandate, durable context, decisions, SHA
+  binding, coordinator and sub-agents, gates, memory hygiene), `delivery-graph`
+  (task graph, integration branch, recovery) and `openai-usage` (token usage
+  and list-price cost with explicit coverage).
+- `jstack` CLI (`delivery-graph/jstack`): `validate`, `ready`, `check`,
+  `status`, `start`, `transition`, `render`, `set-tip`, `record-review`,
+  `record-verification`, `record-attempt`, `heartbeat`, `session`.
+- Durable heartbeats and session lock (details below).
+- Optional safety hook `delegated-autonomy/hooks/guard.py`: a Claude Code
+  PreToolUse hook for Bash that blocks a short list of forbidden commands.
+  Opt-in; jstack works without it.
+- Standard-library test suites for all three areas, run by `sh run_tests.sh`.
+
+### Heartbeats and session lock
 
 - `jstack heartbeat install|status|uninstall` (delivery-graph): durable
   heartbeats via a launchd job (macOS) or systemd user timer (Linux), with
