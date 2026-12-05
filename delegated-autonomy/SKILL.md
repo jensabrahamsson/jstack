@@ -157,7 +157,7 @@ since replaced.
   agy, unless `--allow-unenforced-sandbox` is given. `agy`
   runs `--mode plan -p`; in the live probe it refused commit, `.git` and file
   writes, curl and script runs while still running `git status`, but that is
-  observed behavior, not a documented sandbox, so treat it as best effort, not a documented sandbox.
+  observed behavior, not a documented sandbox, so treat it as best effort.
   `jstack heartbeat uninstall` keeps the state dir (pinned code, settings,
   logs); add `--purge` to delete it. On Linux, install fails fast when bubblewrap
   or socat is missing (the claude sandbox needs both).

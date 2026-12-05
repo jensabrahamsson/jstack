@@ -842,7 +842,7 @@ class AuditFixTests(Base):
                 out.put((got, os.getpid()))
                 if got:
                     import time
-                    time.sleep(1)  # keep holding while the others finish
+                    time.sleep(0.3)  # keep holding while the others finish
 
             procs = [mpc.Process(target=worker) for _ in range(4)]
             for pr in procs:

@@ -105,6 +105,12 @@ python3 <skill>/openai_usage.py \
   work out). A subagent thread is attributed to the
   run that spawned it and counted as such. `attempt` above 1 is a retry,
   summed separately as well.
+- **Shared `~/.codex`.** With `--attribution`, every session under
+  `--codex-home` is counted, with no time window, so a shared `~/.codex`
+  adds all its history as `unattributed` and inflates the total (it fails
+  safe for a cost limit). Point `CODEX_HOME` at a dedicated directory per
+  goal. The JSON `coverage` object adds `unlisted_session_files`,
+  `oversized_lines` (lines over 8 MiB skipped) and `bad_turn_ids`.
 - **Coverage** lists listed runs with no usage ("unknown, not zero"), runs
   marked not measured, session files without usage, input files that are
   missing or unreadable (by file name), session lines over 8 MiB skipped,
