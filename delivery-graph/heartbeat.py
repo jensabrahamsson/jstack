@@ -604,7 +604,7 @@ def status(ctx, plan, repo):
     print("every: %ds   effective expiry: %s%s" % (interval, effective,
                                                  _expired_note(ctx, until, spec["state_dir"])))
     if limit != cfg_limit:
-        print("note: expiry differs: heartbeat.json until=%s, wrapper baked expiry wins (stricter)" % until)
+        print("note: expiry differs: heartbeat.json until=%s; the earlier of it and the wrapper's baked expiry applies" % until)
     lines = _read_log_tail(spec["state_dir"])
     if not lines:
         print("last run: none yet\nlast exit: -\nnext fire: within %ds" % interval)
