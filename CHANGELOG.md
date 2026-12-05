@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 - 2026-12-06
+## 1.0.0 - 2026-12-05
 
 First stable release. Claude Code, Codex and Gemini (agy) are supported
 targets.
