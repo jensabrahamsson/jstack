@@ -63,7 +63,8 @@ class Base(unittest.TestCase):
 
     def install(self, **kw):
         args = dict(plan=self.plan, repo=self.repo, every="30m", until=UNTIL, agent="claude",
-                    caffeinate=False, dry_run=False)
+                    caffeinate=False, dry_run=False,
+                    allow_unenforced=False)
         args.update(kw)
         return hb.install(self.ctx, **args)
 
@@ -665,7 +666,7 @@ class PolishTests(Base):
         self.assertNotIn("edits stay uncommitted", text)
 
     def test_codex_finding_appended_to_log(self):
-        self.quiet(self.install, agent="codex")
+        self.quiet(self.install, agent="codex", allow_unenforced=True)
         spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "codex", False)
         self.ctx.runner = lambda cmd, **kw: (0, "noise\n2026-12-05 all quiet\n")
         hb.run(self.ctx, spec["state_dir"])
@@ -711,6 +712,18 @@ class PolishTests(Base):
         with contextlib.redirect_stdout(out):
             self.assertEqual(self.install(dry_run=True), 0)
         self.assertIn("warning: missing sandbox dependencies: socat", out.getvalue())
+
+    def test_codex_refused_without_explicit_opt_in(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError) as cm:
+                self.install(agent="codex")
+        self.assertIn("did not enforce", str(cm.exception))
+        self.assertFalse(os.path.exists(self.ctx.home))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.install(agent="codex", dry_run=True)
+        self.assertIn("warning: codex unattended is refused", out.getvalue())
+        self.assertEqual(self.quiet(self.install, agent="codex", allow_unenforced=True), 0)
 
     def test_deps_not_required_for_macos_or_codex(self):
         self.ctx.which = lambda name: None if name in ("bwrap", "socat") else "/usr/bin/" + name

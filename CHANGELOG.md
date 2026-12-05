@@ -25,3 +25,8 @@
   in 1.0. Sandbox also denies writes to a linked worktree's shared `.git`.
   The manual live probe is rewritten with one `claude -p` per attack and
   positive controls (default dry-run, `--live` to call claude).
+- Heartbeat round 5: codex is read-only (reply appended to the log) and refused
+  without `--allow-unenforced-sandbox` because its sandbox did not enforce in a
+  live probe; `status` shows EXPIRED from the stricter of baked and config
+  expiry; `uninstall --purge`; Linux install checks bubblewrap and socat; the
+  live probe gained `--agent=codex|agy`.

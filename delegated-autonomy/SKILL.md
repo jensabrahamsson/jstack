@@ -138,6 +138,18 @@ since replaced.
   CLAUDE.md is still read as prompt text (an injection surface, not
   authority); systemd units reject paths with spaces or `%`; logs are not
   rotated; caffeinate covers each run, not the gap between ticks.
+- **Other agents.** Only claude has a verified boundary (permission rules plus
+  sandbox, live-probed). `codex` is generated with `-s read-only` and
+  cannot edit the log, so its final reply is appended to the heartbeat log as a
+  `finding=` line; but in a live probe (codex-cli 0.172.0, macOS) `-s read-only`
+  did NOT enforce: a shell command wrote a file and reached the network. Install
+  therefore refuses codex unless `--allow-unenforced-sandbox` is given. `agy`
+  runs `--mode plan -p`; in the live probe it refused commit, `.git` and file
+  writes, curl and script runs while still running `git status`, but that is
+  observed behavior, not a documented sandbox, so treat it as best effort.
+  `jstack heartbeat uninstall` keeps the state dir (pinned code, settings,
+  logs); add `--purge` to delete it. On Linux, install fails fast when bubblewrap
+  or socat is missing (the claude sandbox needs both).
 - **Resume rule.** On start or resume, run `jstack heartbeat status`
   before scheduling anything. If one is installed, do not install another;
   install twice is a no-op anyway.

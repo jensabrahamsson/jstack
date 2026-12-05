@@ -458,7 +458,14 @@ def missing_sandbox_deps(ctx, agent):
 SAME_KEYS = ("interval_seconds", "until", "agent", "caffeinate", "agent_bin", "log", "plan")
 
 
-def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None):
+UNENFORCED = {"codex": "`codex exec -s read-only` did not enforce read-only in a live probe "
+                       "(codex-cli 0.172.0, macOS): a shell command wrote a file and reached the "
+                       "network, even with -c sandbox_mode=read-only. The heartbeat has no other "
+                       "boundary for codex."}
+
+
+def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
+            allow_unenforced=False):
     interval = parse_interval(every)
     when = parse_until(until)
     if agent not in AGENTS:
@@ -469,6 +476,12 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None)
     agent_bin = ctx.which(agent)
     if not agent_bin and not dry_run:
         raise HeartbeatError("agent %r not found on PATH; install it first" % agent)
+    if agent in UNENFORCED and not allow_unenforced:
+        msg = "%s unattended is refused: %s Re-run with --allow-unenforced-sandbox to accept that." \
+            % (agent, UNENFORCED[agent])
+        if not dry_run:
+            raise HeartbeatError(msg)
+        print("warning: " + msg)
     missing = missing_sandbox_deps(ctx, agent)
     if missing and not dry_run:
         raise HeartbeatError("the Claude Bash sandbox on Linux needs %s on PATH (install bubblewrap "
@@ -846,6 +859,8 @@ def add_parsers(sub):
     ins.add_argument("--agent", default="claude", choices=AGENTS)
     ins.add_argument("--log", default=None, help="log file the prompt points to (default LOG.md beside the plan)")
     ins.add_argument("--caffeinate", action="store_true", help="macOS: keep awake during each run")
+    ins.add_argument("--allow-unenforced-sandbox", action="store_true",
+                     help="accept codex, whose read-only sandbox was not enforced in a live probe")
     ins.add_argument("--dry-run", action="store_true", help="print plist/unit and commands only")
     _plan_opt(hsub.add_parser("status", help="installed?, next fire, last run, last exit, last log line"))
     _plan_opt(hsub.add_parser("uninstall", help="remove the heartbeat (state dir is kept unless --purge)"))
@@ -875,7 +890,7 @@ def dispatch(args, repo):
             return run(ctx, args.state_dir, args.until_epoch)
         if args.hb_command == "install":
             return install(ctx, args.plan, repo, args.every, args.until, args.agent,
-                           args.caffeinate, args.dry_run, args.log)
+                           args.caffeinate, args.dry_run, args.log, args.allow_unenforced_sandbox)
         if args.hb_command == "uninstall":
             return uninstall(ctx, args.plan, repo, args.purge)
         return status(ctx, args.plan, repo)
