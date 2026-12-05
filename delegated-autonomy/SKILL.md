@@ -105,14 +105,33 @@ since replaced.
 - A long-running watcher (a loop waiting for a marker or an event) is
   better than polling by hand. Start it once, record its ID, and don't
   start a second one.
+- **Use `jstack heartbeat install`.** It writes a launchd job (macOS) or
+  systemd user timer (Linux) that runs a headless agent with the
+  HEARTBEAT.md prompt, records itself in the plan's `jstack-graph`
+  (`heartbeat` object), logs one line per tick, never overlaps a previous
+  tick or a live coordinator session, and uninstalls itself after
+  `--until` (one final monitor-only tick, no merge/push/deploy):
+  `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--caffeinate] [--dry-run]`.
+  Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`.
+- **Resume rule.** On start or resume, run `jstack heartbeat status`
+  before scheduling anything. If one is installed, do not install another;
+  install twice is a no-op anyway.
+- **Coordinator session lock.** While you work interactively, run
+  `jstack session start` (repeat it to refresh; `jstack session stop` when
+  done) so the heartbeat skips its tick instead of colliding with you. The
+  lock goes stale after its TTL (default 2x the interval) or when `--pid`
+  is dead.
 - **Session-scoped schedules expire.** A schedule that lives in the chat
-  session (typically about 7 days) must never own a heartbeat or a
-  critical check. Move heartbeats and every critical schedule to the OS
-  scheduler (launchd, systemd timers) or to server-side timers, and record
-  where each one lives. Server-side stop rules must not depend on the
-  laptop or the chat session being alive. Stop safety timers during deploy
-  windows, and reset their failure counters after a verified postflight,
-  so a long deploy cannot trip them.
+  session (for example the harness's cron; it dies with the terminal,
+  crash or sleep, fires only while idle, and leaves nothing on disk) is
+  acceptable only for short windows (a few hours) that you are actively
+  supervising. Any window that must survive sleep, crash or terminal close
+  requires durable scheduling: `jstack heartbeat install`, or
+  server-side timers for critical checks. Record where each schedule
+  lives. Server-side stop rules must not depend on the laptop or the chat
+  session being alive. Stop safety timers during deploy windows, and reset
+  their failure counters after a verified postflight, so a long deploy
+  cannot trip them.
 
 Template: `templates/HEARTBEAT.md`.
 

@@ -61,6 +61,8 @@ import sys
 import shutil
 import tempfile
 
+import heartbeat
+
 try:
     import fcntl
 except ImportError:  # Windows: atomic writes still apply, no lock.
@@ -721,6 +723,9 @@ def render_status(graph):
     ready = ready_tasks(graph)
     lines.append("")
     lines.append("Ready (frontier): %s" % (", ".join(ready) if ready else "none"))
+    hb_line = heartbeat.graph_line(graph)
+    if hb_line:
+        lines.append(hb_line)
     return "\n".join(lines)
 
 
@@ -876,7 +881,10 @@ def main(argv=None):
     ra.add_argument("--started-at", default=None); ra.add_argument("--ended-at", default=None)
     st = sub.add_parser("set-tip", help="record a task branch tip SHA")
     st.add_argument("task"); st.add_argument("--sha", required=True)
+    heartbeat.add_parsers(sub)
     args = parser.parse_args(argv)
+    if args.command in ("heartbeat", "session"):
+        return heartbeat.dispatch(args, git_repo_for(args.plan, args.repo) or os.getcwd())
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:

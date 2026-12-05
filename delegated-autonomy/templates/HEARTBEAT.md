@@ -1,12 +1,15 @@
 # Heartbeat prompt
 
-Schedule this as the recurring check-in, for example every 30-60 minutes.
-Keep the mandate and the plan out of it: they live in the plan and the
-log (`PLAN.md`, `LOG.md`, or the files the project maps those roles to),
-so the prompt cannot go stale when the plan changes. Session-scoped
-schedules expire (typically after about 7 days): heartbeats and critical
-checks belong in the OS scheduler or server-side timers, and server-side
-stop rules must not depend on the laptop or this session.
+Install it with `jstack heartbeat install --plan PLAN.md --every 30m
+--until <ISO time with TZ>` (add `--dry-run` to review first). Run
+`jstack heartbeat status` before scheduling anything: never install a
+second one. The installer builds this prompt with the plan and log paths,
+so the prompt cannot go stale when the plan changes; the mandate and the
+plan live in `PLAN.md` / `LOG.md` (or the files the project maps those
+roles to). A session-scoped cron is acceptable only for short supervised
+windows; any window that must survive sleep, crash or terminal close needs
+the durable heartbeat. Hold `jstack session start` while you work
+interactively so ticks skip instead of colliding.
 
 ```
 Heartbeat. Read the current mandate block and the "Now" section of the plan
