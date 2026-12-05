@@ -186,7 +186,9 @@ def agent_command(agent, prompt, expired, cli=None, python=None, plan="PLAN.md",
             cmd += ["--disallowedTools"] + denied
         return cmd
     if agent == "codex":
-        return [binary, "exec", "-s", "read-only" if expired else "workspace-write", prompt]
+        # read-only always: workspace-write allows writing .git and running repo scripts.
+        # Findings come back in the final output, which `run` appends to the heartbeat log.
+        return [binary, "exec", "-s", "read-only", prompt]
     if agent == "agy":
         # plan mode only: agy write mode escaped its sandbox in a probe. -p/--print
         # is its non-interactive mode; without it agy would start a TUI and hang.
@@ -194,19 +196,23 @@ def agent_command(agent, prompt, expired, cli=None, python=None, plan="PLAN.md",
     raise HeartbeatError("unknown agent %r (want one of %s)" % (agent, ", ".join(AGENTS)))
 
 
-def build_prompt(plan, log, expired, jstack="jstack"):
+def build_prompt(plan, log, expired, jstack="jstack", can_write=True):
     """Observe-and-record only (1.0): no network, no builds, no agents, no commits."""
+    if can_write:
+        step3 = ("3. Record findings as one short dated entry in the log or plan; edits stay "
+                 "uncommitted for the next coordinator session to review and commit. ")
+    else:
+        step3 = ("3. You cannot edit files in this mode: put the findings in your final reply "
+                 "as one short dated line; the wrapper appends it to the heartbeat log. ")
     text = ("Heartbeat (observe and record only). Read the current mandate block and the "
             "\"Now\" section of the plan (%s) and the tail of the log (%s); they override "
             "anything older, including this prompt. You have no network, cannot commit, "
             "run tests or start agents, and cannot check production: do not claim to. "
             "1. Read local state only: `%s status`, `git status`, `git log -1`, the plan and "
             "the log. 2. Note what changed or looks stuck (a task past its repair budget, "
-            "an expired or near mandate, uncommitted work). 3. Record findings as one short "
-            "dated entry in the log or plan; edits stay uncommitted for the next coordinator "
-            "session to review and commit. 4. If nothing changed, reply in one line and "
-            "write nothing. Never install or uninstall a heartbeat or start a session; "
-            "never start unplanned work." % (plan, log, jstack))
+            "an expired or near mandate, uncommitted work). %s4. If nothing changed, reply in "
+            "one line and write nothing. Never install or uninstall a heartbeat or start a "
+            "session; never start unplanned work." % (plan, log, jstack, step3))
     if expired:
         text += (" The mandate has expired: read-only. Do not edit any file; report only. "
                  "No merge, push or deploy until the operator renews it.")
@@ -436,9 +442,17 @@ def _print_dry_run(ctx, spec):
 
 def agent_argv(c, expired):
     """Agent argv for a spec or a loaded config dict."""
-    prompt = build_prompt(c["plan"], c["log"], expired, jstack_prefix(c["python"], c["cli"], c["plan"]))
+    prompt = build_prompt(c["plan"], c["log"], expired, jstack_prefix(c["python"], c["cli"], c["plan"]),
+                          can_write=c["agent"] == "claude")
     return agent_command(c["agent"], prompt, expired, c["cli"], c["python"], c["plan"],
                          c["state_dir"], c.get("agent_bin"))
+
+
+def missing_sandbox_deps(ctx, agent):
+    if agent != "claude" or ctx.platform == "darwin":
+        return []
+    return [name for name, probe in (("bubblewrap", "bwrap"), ("socat", "socat"))
+            if not ctx.which(probe)]
 
 
 SAME_KEYS = ("interval_seconds", "until", "agent", "caffeinate", "agent_bin", "log", "plan")
@@ -455,6 +469,12 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None)
     agent_bin = ctx.which(agent)
     if not agent_bin and not dry_run:
         raise HeartbeatError("agent %r not found on PATH; install it first" % agent)
+    missing = missing_sandbox_deps(ctx, agent)
+    if missing and not dry_run:
+        raise HeartbeatError("the Claude Bash sandbox on Linux needs %s on PATH (install bubblewrap "
+                             "and socat); without it every tick would fail closed" % ", ".join(missing))
+    if missing:
+        print("warning: missing sandbox dependencies: %s (install would fail)" % ", ".join(missing))
     spec = build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log, agent_bin)
     rec = graph.get("heartbeat")
     if isinstance(rec, dict) and rec.get("id") not in (None, spec["id"]):
@@ -509,16 +529,29 @@ def _remove_job(ctx, spec):
         ctx.runner(cmd)
 
 
-def uninstall(ctx, plan, repo):
+def uninstall(ctx, plan, repo, purge=False):
     spec = build_spec(ctx, plan, repo, MIN_INTERVAL, "", "claude", False)
     was = _is_installed(ctx, spec)
-    _remove_job(ctx, spec)
+    _remove_job(ctx, spec)  # unload first; only then may the state dir go
     try:
         _update_graph(plan, lambda g: g.pop("heartbeat", None))
     except _jc().PlanError:
         pass
     print("uninstalled %s" % spec["label"] if was else "no heartbeat was installed (%s)" % spec["label"])
+    if purge:
+        _purge_state(spec["state_dir"])
+        print("purged state dir %s" % spec["state_dir"])
+    else:
+        print("kept (use --purge to delete): %s (pinned code, settings, heartbeat.json, "
+              "heartbeat.log, last-run.out, locks)" % spec["state_dir"])
     return 0
+
+
+def _purge_state(state):
+    code = os.path.join(state, "code")
+    if os.path.isdir(code):
+        os.chmod(code, 0o755)  # the pinned dir is read-only
+    _rmtree(state)
 
 
 def _read_log_tail(state):
@@ -550,7 +583,7 @@ def status(ctx, plan, repo):
     print("installed: yes (%s)" % spec["scheduler"])
     rc = ctx.runner(scheduler_status_cmd(ctx, spec))[0]
     print("loaded in scheduler: %s" % ("yes" if rc == 0 else "no"))
-    print("every: %ds   until: %s%s" % (interval, until, _expired_note(ctx, until)))
+    print("every: %ds   until: %s%s" % (interval, until, _expired_note(ctx, until, spec["state_dir"])))
     lines = _read_log_tail(spec["state_dir"])
     if not lines:
         print("last run: none yet\nlast exit: -\nnext fire: within %ds" % interval)
@@ -575,11 +608,28 @@ def scheduler_status_cmd(ctx, spec):
     return ["systemctl", "--user", "is-active", os.path.basename(spec["timer_path"])]
 
 
-def _expired_note(ctx, until):
+def baked_epoch(state):
+    """The expiry epoch baked into the read-only wrapper, or None."""
+    match = re.search(r"-ge (\d+)", _read(os.path.join(state, "wrapper.sh")))
+    return int(match.group(1)) if match else None
+
+
+def effective_limit(cfg_until, state):
+    """Stricter (earlier) of heartbeat.json `until` and the wrapper's baked epoch, as epoch."""
+    limits = []
     try:
-        return "  (EXPIRED)" if parse_until(until) <= ctx.now() else ""
+        limits.append(parse_until(cfg_until).timestamp())
     except HeartbeatError:
-        return ""
+        pass
+    baked = baked_epoch(state)
+    if baked:
+        limits.append(baked)
+    return min(limits) if limits else None
+
+
+def _expired_note(ctx, until, state=None):
+    limit = effective_limit(until, state) if state else effective_limit(until, "")
+    return "  (EXPIRED)" if limit is not None and limit <= ctx.now().timestamp() else ""
 
 
 def graph_line(graph):
@@ -760,6 +810,10 @@ def run(ctx, state, until_epoch=None):
         except OSError:
             pass
         _log(ctx, state, outcome=outcome, exit=rc, sha=_head_sha(ctx, cfg["repo"]), mode=mode)
+        if cfg["agent"] != "claude" and outcome == "ok" and out.strip():
+            # read-only agents cannot edit the log: keep one sanitized line of their reply
+            last = " ".join(out.strip().splitlines()[-1].split())[:300]
+            _log(ctx, state, finding=json.dumps(last))
     finally:
         release_run_lock(state)
     if expired:
@@ -794,7 +848,9 @@ def add_parsers(sub):
     ins.add_argument("--caffeinate", action="store_true", help="macOS: keep awake during each run")
     ins.add_argument("--dry-run", action="store_true", help="print plist/unit and commands only")
     _plan_opt(hsub.add_parser("status", help="installed?, next fire, last run, last exit, last log line"))
-    _plan_opt(hsub.add_parser("uninstall", help="remove the heartbeat"))
+    _plan_opt(hsub.add_parser("uninstall", help="remove the heartbeat (state dir is kept unless --purge)"))
+    un = [a for a in hsub.choices.values()][-1]
+    un.add_argument("--purge", action="store_true", help="also delete the state dir (pinned code, settings, logs)")
     run_p = hsub.add_parser("run", help="one tick (called by the wrapper)")
     run_p.add_argument("--state-dir", required=True)
     run_p.add_argument("--until-epoch", type=int, default=None, help=argparse.SUPPRESS)
@@ -821,7 +877,7 @@ def dispatch(args, repo):
             return install(ctx, args.plan, repo, args.every, args.until, args.agent,
                            args.caffeinate, args.dry_run, args.log)
         if args.hb_command == "uninstall":
-            return uninstall(ctx, args.plan, repo)
+            return uninstall(ctx, args.plan, repo, args.purge)
         return status(ctx, args.plan, repo)
     except (HeartbeatError, _jc().PlanError) as exc:
         print("error: %s" % exc)

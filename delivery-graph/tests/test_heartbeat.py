@@ -109,7 +109,7 @@ class GenerationTests(Base):
         self.assertEqual(cmds["claude"][:3], ["claude", "-p", "P"])
         self.assertIn("--allowedTools", cmds["claude"])
         self.assertNotIn("--dangerously-skip-permissions", cmds["claude"])
-        self.assertEqual(cmds["codex"][:4], ["codex", "exec", "-s", "workspace-write"])
+        self.assertEqual(cmds["codex"][:4], ["codex", "exec", "-s", "read-only"])
         self.assertEqual(cmds["agy"], ["agy", "--mode", "plan", "-p", "P"])
         for expired in (False, True):
             for agent in hb.AGENTS:
@@ -650,6 +650,74 @@ class ObserveOnlyTests(Base):
         deny = hb.claude_settings(wt, "/s/state")["sandbox"]["filesystem"]["denyWrite"]
         self.assertIn(os.path.realpath(os.path.join(self.repo, ".git")), deny)
         self.assertIn(wt + "/.git", deny)
+
+
+class PolishTests(Base):
+    def quiet(self, fn, *a, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fn(*a, **kw)
+
+    def test_codex_always_read_only_and_prompt_says_reply(self):
+        for expired in (False, True):
+            self.assertEqual(hb.agent_command("codex", "P", expired)[2:4], ["-s", "read-only"])
+        text = hb.build_prompt("P", "L", False, "J", can_write=False)
+        self.assertIn("final reply", text)
+        self.assertNotIn("edits stay uncommitted", text)
+
+    def test_codex_finding_appended_to_log(self):
+        self.quiet(self.install, agent="codex")
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "codex", False)
+        self.ctx.runner = lambda cmd, **kw: (0, "noise\n2026-12-05 all quiet\n")
+        hb.run(self.ctx, spec["state_dir"])
+        log = open(os.path.join(spec["state_dir"], "heartbeat.log")).read()
+        self.assertIn('finding="2026-12-05 all quiet"', log)
+
+    def test_status_expired_uses_stricter_of_baked_and_config(self):
+        self.quiet(self.install)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        cfg = json.load(open(spec["config_path"]))
+        cfg["until"] = "2031-01-01T00:00:00+00:00"
+        json.dump(cfg, open(spec["config_path"], "w"))
+        self.now = datetime.datetime(2026, 12, 13, tzinfo=UTC)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hb.status(self.ctx, self.plan, self.repo)
+        self.assertIn("(EXPIRED)", out.getvalue())
+
+    def test_uninstall_keeps_state_without_purge_and_purge_removes_it(self):
+        self.quiet(self.install)
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hb.uninstall(self.ctx, self.plan, self.repo)
+        self.assertTrue(os.path.isdir(spec["state_dir"]))
+        self.assertIn("--purge", out.getvalue())
+        self.quiet(self.install)
+        calls_before = len(self.runner.calls)
+        self.quiet(hb.uninstall, self.ctx, self.plan, self.repo, purge=True)
+        self.assertFalse(os.path.exists(spec["state_dir"]))
+        self.assertIn(["launchctl", "bootout", "gui/501/" + spec["label"]],
+                      self.runner.calls[calls_before - 1:])
+
+    def test_linux_missing_sandbox_deps_fail_fast_and_dry_run_warns(self):
+        self.ctx.platform = "linux"
+        self.ctx.which = lambda name: None if name == "socat" else "/usr/bin/" + name
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError) as cm:
+                self.install()
+        self.assertIn("socat", str(cm.exception))
+        self.assertFalse(os.path.exists(self.ctx.home))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(dry_run=True), 0)
+        self.assertIn("warning: missing sandbox dependencies: socat", out.getvalue())
+
+    def test_deps_not_required_for_macos_or_codex(self):
+        self.ctx.which = lambda name: None if name in ("bwrap", "socat") else "/usr/bin/" + name
+        self.assertEqual(hb.missing_sandbox_deps(self.ctx, "claude"), [])
+        self.ctx.platform = "linux"
+        self.assertEqual(hb.missing_sandbox_deps(self.ctx, "codex"), [])
+        self.assertEqual(hb.missing_sandbox_deps(self.ctx, "claude"), ["bubblewrap", "socat"])
 
 
 if __name__ == "__main__":
