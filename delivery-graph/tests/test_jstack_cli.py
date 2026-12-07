@@ -418,6 +418,30 @@ class Restart(TempDir):
         self.assertTrue(any("moved" in w for w in warns), warns)
 
 
+    def test_integrated_task_with_worktree_still_present_is_flagged(self):
+        repo = self.make_repo()
+        wt = os.path.join(self.dir, "wt-t1")
+        git(repo, "worktree", "add", "-q", "-b", "feat/t1", wt)
+        for status in ("integrated", "verified", "done"):
+            g = graph(task("T1", status=status, branch="feat/t1", worktree=wt))
+            warns = jc.restart_warnings(g, repo)
+            self.assertTrue(any("still holds branch" in w and "remove the worktree" in w for w in warns), warns)
+
+    def test_integrated_task_with_branch_left_is_flagged(self):
+        repo = self.make_repo()
+        git(repo, "branch", "feat/t1")
+        g = graph(task("T1", status="integrated", branch="feat/t1"))
+        warns = jc.restart_warnings(g, repo)
+        self.assertTrue(any("branch feat/t1 still exists" in w for w in warns), warns)
+
+    def test_integrated_task_cleaned_up_is_quiet(self):
+        repo = self.make_repo()
+        g = graph(task("T1", status="integrated", branch="feat/t1",
+                       worktree=os.path.join(self.dir, "gone")))
+        warns = jc.restart_warnings(g, repo)
+        self.assertEqual([w for w in warns if w.startswith("T1")], [], warns)
+
+
 class CliRoundTrip(TempDir):
     def test_validate_ready_status_commands(self):
         plan = write_plan(self.dir, graph(task("T1"),

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `jstack status` and `check` warn when an integrated, verified or done task
+  still has its worktree or branch, so merged worktrees are removed right
+  after landing and never reused for another task.
+
 ## 1.0.0 - 2026-12-05
 
 First stable release. Claude Code, Codex and Gemini (agy) are supported

@@ -578,6 +578,18 @@ def restart_warnings(graph, repo):
                                 "(%s commits beyond %s); "
                                 "do not start a duplicate"
                                 % (tid, status, branch, ahead, base_label))
+        if status in SATISFYING:
+            # Operator feedback: merged worktrees are deleted right after integration, never kept or reused.
+            if branch and branch in wt_by_branch:
+                warnings.append("%s: %s but worktree %s still holds branch %s; "
+                                "remove the worktree and branch now (never reuse it for another task)"
+                                % (tid, status, wt_by_branch[branch], branch))
+            elif task.get("worktree") and os.path.isdir(task["worktree"]):
+                warnings.append("%s: %s but recorded worktree %s still exists; remove it now"
+                                % (tid, status, task["worktree"]))
+            elif branch and repo and branch_head(repo, branch) is not None:
+                warnings.append("%s: %s but branch %s still exists; delete it once the landing "
+                                "commit is in the integration branch" % (tid, status, branch))
         if status in ("review", "in_progress", "repairing") and branch and task.get("tip_sha"):
             head = branch_head(repo, branch) if repo else None
             if head and head != task["tip_sha"]:

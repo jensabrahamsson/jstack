@@ -314,7 +314,9 @@ plan change, not a quiet edit.
 | A canary must roll back | Run its terminal verifier first, then roll back. Tearing the canary down destroys its evidence (§5 of delegated-autonomy) |
 | Resume after a crash | Rebuild the frontier from the plan file and git, not from memory: run `jstack status` (which flags duplicate in-flight branches, missing worktrees and moved tips) and `jstack ready` (which lists the frontier) first, then check which task branches are merged (the `landed` record matches, see [`merged-branch-check.md`](../delegated-autonomy/reference/merged-branch-check.md); a branch that only looks unmerged is kept, never force-deleted), which worktrees hold uncommitted work, which agents are alive. Never start a task the restart checks flag as already in flight |
 
-Clean up task worktrees and branches as §3 says. Delete the integration
+Clean up task worktrees and branches as §3 says, right after each task
+lands; `jstack status` warns while an integrated task's worktree or branch
+is left, and a merged worktree is never reused for another task. Delete the integration
 branch only after main holds it.
 
 ## Example: three tasks

@@ -452,7 +452,10 @@ You coordinate. Builders and reviewers do focused work.
   and say what you regenerated and why.
 - **Clean up worktrees as part of the merge.** Archive `.handoff/`,
   remove the merged worktree and its branch right after the merge, so
-  stale worktrees never pile up. Record
+  stale worktrees never pile up. Never reuse a merged worktree or branch
+  for another task, and never stack a new task on one: every task starts
+  in a fresh worktree from the current base. `jstack status` flags an
+  integrated, verified or done task whose worktree or branch is left. Record
   the branch tip and the landing commit in the plan when you merge, and
   delete only when the tip is unchanged and the landing commit is in
   `main`. Never treat a branch with zero own commits as merged: it may be
