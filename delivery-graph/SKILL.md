@@ -101,8 +101,9 @@ the dependent task starts from, not when its branch looks finished.
 
 Do not track the rules in this section by hand when a plan carries a
 graph. The plan file holds one fenced ` ```jstack-graph ` JSON block
-(optional graph-level `limits`, tasks, `blocked_by`, `scope`, `status`, `review.sha`, `review_rounds`, structured
-`verifications`, `repair` budget and attempts, `landed`); that block is
+(optional graph-level `limits`, tasks, `blocked_by`, `scope`, `status`,
+`review.sha`, `review_rounds`, structured `verifications`, `repair` budget
+and attempts, `landed`); that block is
 the single source of truth. The human task table is generated from it
 between `jstack:status` markers and is never hand-edited. Tool:
 `jstack_cli.py` in this skill (Python 3.10+, standard library only),
@@ -127,6 +128,13 @@ from the repo root).
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
 | `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. See delegated-autonomy, Heartbeats |
 | `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
+
+**Review rounds.** `review_rounds` counts failed reviews cumulatively:
+each `record-review` with `fail` adds one, and a passing review does
+not reset it. It only warns in `status` and never gates a transition,
+whereas `repair.attempts` is the enforced repair budget: `record-attempt`
+appends to it, and entering `repairing` is refused once it reaches
+`repair.max_attempts` or `repair.max_seconds`.
 
 Writes are atomic and locked: each write goes to a temp file in the
 same directory and `os.replace`s it over the plan (a crash mid-write

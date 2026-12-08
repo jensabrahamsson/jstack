@@ -452,8 +452,7 @@ You coordinate. Builders and reviewers do focused work.
   end-of-task step. Real data shows stale derived records, silently
   dropped rows and leaks that synthetic fixtures miss. When defects keep
   surfacing only on real data, the task is too large: split it
-  (`delivery-graph` §1). `jstack status` warns once a task reaches four
-  failed review rounds.
+  (`delivery-graph` §1).
 - **Sweep every output path from the first brief.** When a task touches a
   protection boundary (blinding, tenant or account isolation, secret
   redaction, any gate), the first brief requires a test that sweeps every
