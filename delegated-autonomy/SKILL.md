@@ -443,6 +443,23 @@ You coordinate. Builders and reviewers do focused work.
   whose monitor keeps firing wastes the coordinator's context.
 - **Review with another model or a fresh agent.** Give the reviewer the
   diff, not your conclusion.
+- **Dry-run on real data before the second build round.** A task that
+  changes production data or derived outputs, after its first build
+  round, runs on a copy of the real data and produces a diff report:
+  counts per category, every record added or removed with its reason, and
+  each "cause not established" listed as a finding. Review the report
+  before the next build round; it is a gate in the review loop, not an
+  end-of-task step. Real data shows stale derived records, silently
+  dropped rows and leaks that synthetic fixtures miss. When defects keep
+  surfacing only on real data, the task is too large: split it
+  (`delivery-graph` §1). `jstack status` warns once a task reaches four
+  failed review rounds.
+- **Sweep every output path from the first brief.** When a task touches a
+  protection boundary (blinding, tenant or account isolation, secret
+  redaction, any gate), the first brief requires a test that sweeps every
+  output path (views, exports, downloads, figures, APIs, archives) for the
+  protected identifiers. A new output path joins the sweep in the same
+  change.
 - **Verify the work yourself.** Read the report, check that the branch
   tip hasn't moved, merge it locally, and run the full suite once on that
   merge result. Only a green merge result is pushed (when the mandate

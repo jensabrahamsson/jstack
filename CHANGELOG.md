@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Added
+- `jstack validate` and `status` warn (never error) when a task has more
+  acceptance criteria than `limits.max_acceptance_criteria` (default 5), and
+  `status` warns when a task's `review_rounds` (incremented by each failed
+  `record-review`) reaches `limits.max_review_rounds` (default 4). Both
+  fields are optional; existing plans validate unchanged.
+- Skill guidance from a 14-round review: split tasks above about five
+  criteria or that mix code with production data, dry-run on a copy of the
+  real data after the first build round and review the diff report before
+  the next, and require an every-output-path leak sweep in the first brief
+  of any task on a protection boundary (BUILDER_BRIEF updated).
 - `jstack status` and `check` warn when an integrated, verified or done task
   still has its worktree or branch, so merged worktrees are removed right
   after landing and never reused for another task.

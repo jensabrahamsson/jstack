@@ -442,6 +442,69 @@ class Restart(TempDir):
         self.assertEqual([w for w in warns if w.startswith("T1")], [], warns)
 
 
+class SizeAndReviewSignals(TempDir):
+    SHA = "a" * 40
+
+    def big(self, n, **kw):
+        return task("T1", acceptance_criteria=["AC%d" % i for i in range(n)], **kw)
+
+    def test_default_threshold_warns_above_five_criteria_and_never_errors(self):
+        g = graph(self.big(6))
+        self.assertEqual(jc.validate(g), [])
+        warns = jc.size_warnings(g)
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn("T1", warns[0])
+        self.assertIn("split", warns[0])
+        self.assertEqual(jc.size_warnings(graph(self.big(5))), [])
+
+    def test_threshold_is_configurable_through_limits(self):
+        self.assertEqual(jc.size_warnings(graph(self.big(6), limits={"max_acceptance_criteria": 8})), [])
+        self.assertEqual(len(jc.size_warnings(graph(self.big(3), limits={"max_acceptance_criteria": 2}))), 1)
+
+    def test_malformed_limits_are_errors(self):
+        for bad in ({"max_acceptance_criteria": 0}, {"max_review_rounds": "x"},
+                    {"max_review_rounds": True}, "nope"):
+            self.assertTrue(jc.validate(graph(task("T1"), limits=bad)), bad)
+        self.assertEqual(jc.validate(graph(task("T1"), limits={})), [])
+
+    def test_plans_without_new_fields_validate_unchanged(self):
+        g = graph(task("T1"), task("T2", blocked_by=["T1"], status="blocked"))
+        self.assertEqual(jc.validate(g), [])
+        self.assertEqual(jc.size_warnings(g), [])
+        self.assertEqual(jc.review_round_warnings(g), [])
+
+    def test_validate_command_prints_warning_and_exits_zero(self):
+        plan = write_plan(self.dir, graph(self.big(7)))
+        code, out = run_cli("--plan", plan, "validate")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: T1", out)
+        self.assertIn("valid: 1 tasks", out)
+
+    def test_failed_reviews_are_counted_and_passes_are_not(self):
+        plan = write_plan(self.dir, graph(task("T1")))
+        for verdict in ("fail", "pass", "fail"):
+            self.assertEqual(run_cli("--plan", plan, "record-review", "T1", "--sha", self.SHA,
+                                     "--verdict", verdict, "--reviewer", "r")[0], 0)
+        _, g = jc.load_plan(plan)
+        self.assertEqual(g["tasks"][0]["review_rounds"], 2)
+
+    def test_status_warns_at_four_failed_rounds_by_default(self):
+        plan = write_plan(self.dir, graph(task("T1", review_rounds=3), task("T2", review_rounds=4)))
+        code, out = run_cli("--plan", plan, "status")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: T2", out)
+        self.assertIn("4 failed review rounds", out)
+        self.assertNotIn("warning: T1", out)
+
+    def test_review_round_limit_is_configurable(self):
+        g = graph(task("T1", review_rounds=2), limits={"max_review_rounds": 2})
+        self.assertEqual(len(jc.review_round_warnings(g)), 1)
+
+    def test_bad_review_rounds_value_is_an_error(self):
+        self.assertTrue(jc.validate(graph(task("T1", review_rounds=-1))))
+        self.assertTrue(jc.validate(graph(task("T1", review_rounds="2"))))
+
+
 class CliRoundTrip(TempDir):
     def test_validate_ready_status_commands(self):
         plan = write_plan(self.dir, graph(task("T1"),

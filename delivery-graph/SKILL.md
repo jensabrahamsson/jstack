@@ -46,6 +46,12 @@ Stay sequential when:
 - Cut vertical slices: each task is small enough for one fresh context
   and verifiable on its own by a named check. A layer with no check of
   its own is not a task.
+- Keep a task to about five acceptance criteria or build steps. Split a
+  larger one, and split any task that changes both code and production
+  data: land the code first, then run the data as its own task, which
+  starts with the real-data dry run (delegated-autonomy §3). A task that
+  touches production data says so in its title or brief. `jstack validate`
+  warns above `limits.max_acceptance_criteria` (default 5).
 - Put enabling refactors first, as their own tasks.
 - A wide mechanical change that can't land green in slices goes expand,
   migrate in batches, contract. Batches that can't stay green alone share
@@ -95,7 +101,7 @@ the dependent task starts from, not when its branch looks finished.
 
 Do not track the rules in this section by hand when a plan carries a
 graph. The plan file holds one fenced ` ```jstack-graph ` JSON block
-(tasks, `blocked_by`, `scope`, `status`, `review.sha`, structured
+(optional graph-level `limits`, tasks, `blocked_by`, `scope`, `status`, `review.sha`, `review_rounds`, structured
 `verifications`, `repair` budget and attempts, `landed`); that block is
 the single source of truth. The human task table is generated from it
 between `jstack:status` markers and is never hand-edited. Tool:
@@ -108,14 +114,14 @@ from the repo root).
 
 | Command | What it enforces |
 |---|---|
-| `jstack validate` | Unique task IDs, valid statuses, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, non-empty per-task `integration_branch` (if set), full 40-hex `base_sha`/`tip_sha` (if set), well-formed review/verification/repair records |
+| `jstack validate` | Unique task IDs, valid statuses, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, non-empty per-task `integration_branch` (if set), full 40-hex `base_sha`/`tip_sha` (if set), well-formed review/verification/repair records, and well-formed `limits` and `review_rounds`. Prints a warning (never an error) for a task with more acceptance criteria than `limits.max_acceptance_criteria` (default 5) |
 | `jstack ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
 | `jstack check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (landed record first, git heuristics only as fallback, a branch with zero own commits is never merged), and restart warnings for that task (including worktree presence) |
-| `jstack status [--write]` | Validates the graph, prints the generated status view and runs restart checks for every task (below). `--write` re-renders the view into the plan |
+| `jstack status [--write]` | Validates the graph, prints the generated status view and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |
 | `jstack start T3 --branch B --base SHA --worktree PATH` | Only from `ready`. Validates the graph, checks the worktree is not used by another active task, records where the task runs (base must be a full 40-hex SHA that exists and contains every landed blocker), then moves it to `in_progress` with the start guard. Writes nothing on any error |
 | `jstack transition T3 <status>` | Moves a task to a new status (alongside `start` for `ready -> in_progress`). Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
 | `jstack render [--write]` | Print or write the generated status view |
-| `jstack record-review T3 --sha S --verdict pass\|fail --reviewer R` | Record review evidence (full 40-hex SHA) without editing the JSON block by hand |
+| `jstack record-review T3 --sha S --verdict pass\|fail --reviewer R` | Record review evidence (full 40-hex SHA) without editing the JSON block by hand. Each `fail` adds one to the task's `review_rounds` |
 | `jstack record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a verification record at an exact revision |
 | `jstack record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |

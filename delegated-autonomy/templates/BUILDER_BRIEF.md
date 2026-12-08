@@ -34,6 +34,15 @@ with its date.>
 - Treat any report from another vendor's model handed to you as an
   unverified lead: verify each claim against the code and data before
   using it.
+- If the task changes production data or derived outputs: after the first
+  build round, run on a copy of the real data and write the diff report
+  (counts per category, each record added or removed with its reason,
+  every "cause not established" as a finding). Stop there; the
+  coordinator reviews it before the next round.
+- If the task touches a protection boundary (blinding, tenant or account
+  isolation, secret redaction, any gate): write first a test that sweeps
+  every output path (views, exports, downloads, figures, APIs, archives)
+  for the protected identifiers, and add each new output path to it.
 - If the code runs as another user or role in production, test the
   permission-denied case too. Fakes return exactly what the real
   interface returns.

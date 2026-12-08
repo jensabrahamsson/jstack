@@ -24,6 +24,7 @@ Graph shape (all task fields except id/status optional but validated):
       "integration_branch": "int/<goal>",
       "delivery_branch": "main",
       "candidate_sha": "<full sha>",
+      "limits": {"max_acceptance_criteria": 5, "max_review_rounds": 4},
       "questions": [{"id": "Q1", "answered": true}],
       "tasks": [{
         "id": "T1", "title": "...", "traces_to": ["R1"],
@@ -33,6 +34,7 @@ Graph shape (all task fields except id/status optional but validated):
         "branch": "feat/x", "base_sha": "...", "tip_sha": "...",
         "worktree": "../wt-t1",
         "review": {"sha": "...", "verdict": "pass", "reviewer": "x"},
+        "review_rounds": 0,
         "verifications": [{"command": "pytest -q", "result": "pass",
           "revision": "<sha>", "environment": "local py3.12",
           "criteria": ["AC1"]}],
@@ -230,9 +232,63 @@ def find_cycle(graph):
     return None
 
 
+DEFAULT_LIMITS = {"max_acceptance_criteria": 5, "max_review_rounds": 4}
+
+
+def _limit(graph, name):
+    value = (graph.get("limits") or {}).get(name) if isinstance(graph.get("limits"), dict) else None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return DEFAULT_LIMITS[name]
+
+
+def size_warnings(graph):
+    """Warnings (never errors) for tasks too large to review in few rounds."""
+    limit = _limit(graph, "max_acceptance_criteria")
+    warnings = []
+    for task in graph["tasks"]:
+        if not isinstance(task, dict) or not task.get("id"):
+            continue
+        n = len(task.get("acceptance_criteria") or [])
+        if n > limit:
+            warnings.append("%s: %d acceptance criteria (limit %d); split the task, landing code "
+                            "first and any production-data run as its own task"
+                            % (task["id"], n, limit))
+    return warnings
+
+
+def review_round_warnings(graph):
+    """Warnings for tasks whose failed review rounds reached the limit."""
+    limit = _limit(graph, "max_review_rounds")
+    warnings = []
+    for task in graph["tasks"]:
+        if not isinstance(task, dict) or not task.get("id"):
+            continue
+        rounds = task.get("review_rounds")
+        if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= limit:
+            warnings.append("%s: %d failed review rounds (limit %d); split the task or re-examine "
+                            "its design instead of running more fix rounds"
+                            % (task["id"], rounds, limit))
+    return warnings
+
+
+def print_warnings(warnings):
+    for warn in warnings:
+        print("warning: %s" % warn)
+
+
 def validate(graph):
     """Return a list of error strings; empty means the graph is valid."""
     errors = []
+    limits = graph.get("limits")
+    if limits is not None:
+        if not isinstance(limits, dict):
+            errors.append("limits must be an object")
+        else:
+            for name, value in limits.items():
+                if name in DEFAULT_LIMITS and (not isinstance(value, int)
+                                               or isinstance(value, bool) or value < 1):
+                    errors.append("limits.%s must be a positive integer" % name)
     by_id, seen = {}, set()
     for task in graph["tasks"]:
         if not isinstance(task, dict) or not task.get("id"):
@@ -266,6 +322,10 @@ def validate(graph):
         for field in ("base_sha", "tip_sha"):
             if task.get(field) and not _valid_sha(task[field]):
                 errors.append("%s: %s must be a full 40-hex SHA" % (tid, field))
+        rounds = task.get("review_rounds")
+        if rounds is not None and (not isinstance(rounds, int) or isinstance(rounds, bool)
+                                   or rounds < 0):
+            errors.append("%s: review_rounds must be a non-negative integer" % tid)
         review = task.get("review")
         if review is not None:
             if not isinstance(review, dict) or not review.get("sha"):
@@ -793,6 +853,9 @@ def _record_errors(args):
 def _apply_record(args, task):
     if args.command == "record-review":
         task["review"] = {"sha": args.sha, "verdict": args.verdict, "reviewer": args.reviewer}
+        if args.verdict == "fail":
+            rounds = task.get("review_rounds")
+            task["review_rounds"] = (rounds if isinstance(rounds, int) else 0) + 1
         return "review %s" % args.verdict
     if args.command == "record-verification":
         criteria = [p.strip() for p in args.criteria.split(",") if p.strip()]
@@ -919,7 +982,10 @@ def _run(args):
     repo = git_repo_for(args.plan, args.repo)
 
     if args.command == "validate":
-        return report_errors(validate(graph), "valid: %d tasks" % len(graph["tasks"]))
+        errors = validate(graph)
+        if not errors:
+            print_warnings(size_warnings(graph) + review_round_warnings(graph))
+        return report_errors(errors, "valid: %d tasks" % len(graph["tasks"]))
     if args.command == "ready":
         errors = validate(graph)
         if errors:
@@ -937,6 +1003,7 @@ def _run(args):
     if args.command == "status":
         errors = validate(graph)
         print(render_status(graph))
+        print_warnings(size_warnings(graph) + review_round_warnings(graph))
         warnings = restart_warnings(graph, repo)
         for warn in warnings:
             print("restart-check: %s" % warn)
