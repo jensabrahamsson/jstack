@@ -8,9 +8,10 @@
   - A task landed by fast-forward is also accepted; its branch head equals the target's.
   - The landed record (`landing_sha` is an ancestor of the target) now takes precedence over the "branch not found" and zero-own-commits guards. A moved tip still fails while the branch exists.
 - **Delivery proofs are tied to the task's own commits** (review findings on the first fix):
-  - A landed record must use full SHAs of real commits (`"main"` is refused), and its landing must build on `base_sha`.
+  - A landed record must use full SHAs of real commits, compared case-insensitively (`"main"` is refused). It needs a `tip_sha` that is not the base, and its landing must build on `base_sha` when one is recorded.
   - After branch deletion, the landing must contain the recorded tip. A squash landing needs its branch until `done`.
-  - A reviewed commit counts only if it builds on `base_sha`, differs from it, and equals the recorded tip, so unreviewed commits after the review are not hidden.
+  - A reviewed commit counts only if it builds on a recorded `base_sha`, differs from it, and equals the recorded tip (and the branch head while the branch exists), so unreviewed commits after the review are not hidden.
+  - Malformed records (non-string SHAs, a non-object `landed`) fail closed instead of crashing.
   - A branch with no commits beyond `base_sha` is never merged by the git heuristics.
   - `verified -> done` refuses without a git repository.
   - `check` refuses a `done` task without a landed record.

@@ -174,8 +174,11 @@ needs a `landed` record that git proves is in the delivery branch
 (graph field `delivery_branch`, default `main`) via the merged-branch
 check. In order:
 
-1. **A landed record.** It must name full SHAs of real commits. The landing commit builds on `base_sha` and is an ancestor of the target. While the branch exists, its tip must equal `landed.tip_sha`. Once the branch is deleted, the recorded tip must be contained in the landing commit, so a squash landing needs its branch until `done`.
-2. **Without a record, the reviewed commit.** It counts when it builds on `base_sha`, differs from it, equals the recorded tip (or the branch head), and is in the target.
+1. **A landed record.**
+   - `landing_sha` and `tip_sha` must be full SHAs of real commits, compared case-insensitively. `tip_sha` must not be the base.
+   - The landing commit must be an ancestor of the target, and must build on `base_sha` when one is recorded.
+   - While the branch exists, its head must equal `tip_sha`. Once the branch is deleted, `tip_sha` must be contained in the landing commit, so a squash landing needs its branch until `done`.
+2. **Without a record, the reviewed commit.** It counts when it is in the target and builds on a recorded `base_sha` without being that commit. It must also equal `tip_sha` when one is recorded, and the branch head while the branch exists.
 3. **The git heuristics.** These are the last fallback. A branch with no commits beyond `base_sha`, or one equal to the target's head, is never merged by them.
 
 Proofs 1 and 2 survive branch deletion and fast-forward. `verified -> done` also needs a git repository. Pushing

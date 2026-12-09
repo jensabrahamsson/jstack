@@ -553,6 +553,11 @@ def _is_commit(repo, sha):
     return bool(got and got[0] == 0)
 
 
+def _norm(sha):
+    """SHAs compare case-insensitively (git accepts both); non-strings stay as they are and fail later."""
+    return sha.lower() if isinstance(sha, str) else sha
+
+
 def _ancestor(repo, older, newer):
     got = run_git(repo, "merge-base", "--is-ancestor", older, newer)
     return bool(got and got[0] == 0)
@@ -568,16 +573,18 @@ def is_merged(task, repo, target="main"):
     branch = task.get("branch")
     if not repo or not branch:
         return False, "no git repo or no branch recorded"
-    head = branch_head(repo, branch)
-    base = task.get("base_sha")
-    landed = task.get("landed") or {}
+    head = _norm(branch_head(repo, branch))
+    base = _norm(task.get("base_sha"))
+    landed = task.get("landed") if isinstance(task.get("landed"), dict) else {}
     if landed.get("landing_sha"):
         # The landed record is primary and must outlive cleanup (the CLI asks to delete the branch
         # right after integration) and fast-forward (head equals the target's). It is hand-written,
         # so it must name real commits tied to this task's branch.
-        landing, tip = landed["landing_sha"], landed.get("tip_sha")
+        landing, tip = _norm(landed["landing_sha"]), _norm(landed.get("tip_sha"))
         if not _is_commit(repo, landing):
-            return False, "landing_sha %r is not a full SHA of a commit in this repository" % landing
+            return False, "landing_sha %r is not a full SHA of a commit in this repository" % (landing,)
+        if not _is_commit(repo, tip) or tip == base:
+            return False, "landed.tip_sha %r must be a commit of the task's own work" % (tip,)
         if base and (landing == base or not _ancestor(repo, base, landing)):
             return False, "landing commit %s does not build on base %s" % (landing, base)
         if head is not None:
@@ -586,8 +593,6 @@ def is_merged(task, repo, target="main"):
         else:
             # Branch gone: the recorded tip is the only link to the task's work. It must be a real
             # commit inside the landing (merge, fast-forward). A squash landing fails closed here.
-            if not _is_commit(repo, tip):
-                return False, "branch %s removed and landed.tip_sha %r is not a commit" % (branch, tip)
             if not _ancestor(repo, tip, landing):
                 return False, ("branch %s removed and tip %s is not contained in landing %s "
                                "(squash landings need the branch until done)" % (branch, tip, landing))
@@ -598,8 +603,8 @@ def is_merged(task, repo, target="main"):
     # Without a record, the proof the integrated transition accepts: the reviewed commit is in the
     # target. It survives branch deletion and fast-forward, but only when it is this task's work:
     # it builds on base, differs from it, and is the recorded tip (no unreviewed commits after it).
-    review_sha = (task.get("review") or {}).get("sha")
-    tip = task.get("tip_sha")
+    review = task.get("review") if isinstance(task.get("review"), dict) else {}
+    review_sha, tip = _norm(review.get("sha")), _norm(task.get("tip_sha"))
     if (_is_commit(repo, review_sha) and _is_commit(repo, base) and review_sha != base
             and _ancestor(repo, base, review_sha) and (not tip or tip == review_sha)
             and (head is None or head == review_sha)):
@@ -870,7 +875,7 @@ RECORD_COMMANDS = ("record-review", "record-verification", "record-attempt", "se
 
 
 def _valid_sha(value):
-    return bool(value and SHA_RE.match(value))
+    return bool(isinstance(value, str) and value and SHA_RE.match(value))
 
 
 def _record_errors(args):

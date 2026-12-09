@@ -514,6 +514,37 @@ class GitChecks(TempDir):
         self.assertEqual(code, 1, out)
         self.assertIn("no landed record", out)
 
+    def test_uppercase_shas_cannot_bypass_the_base_guards(self):
+        # Final review finding: SHA comparisons must ignore case (git accepts both).
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "feat/t1")
+        self._advance_main(repo, "e.txt")
+        git(repo, "branch", "-D", "feat/t1")
+        up = base.upper()
+        by_review = task("T1", status="integrated", branch="feat/t1", base_sha=base, tip_sha=up,
+                         review={"sha": up, "verdict": "pass"})
+        self.assertFalse(jc.is_merged(by_review, repo)[0])
+        by_record = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                         landed={"tip_sha": up, "landing_sha": up})
+        self.assertFalse(jc.is_merged(by_record, repo)[0])
+
+    def test_landed_record_needs_a_tip_of_own_work(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "feat/t1")
+        later = self._advance_main(repo, "g.txt")
+        for tip in (None, base):
+            t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                     landed={"tip_sha": tip, "landing_sha": later})
+            self.assertFalse(jc.is_merged(t, repo)[0], tip)
+
+    def test_malformed_records_fail_closed(self):
+        repo = self.make_repo()
+        git(repo, "branch", "feat/t1")
+        for landed in ({"tip_sha": 1, "landing_sha": 123}, "str"):
+            self.assertFalse(jc.is_merged(task("T1", branch="feat/t1", landed=landed), repo)[0])
+
     def test_fast_forward_landing_counts_as_merged(self):
         # After a fast-forward the branch head equals main; the landed record must win over the
         # zero-own-commits guard, which exists for fresh builder branches without a landing.
