@@ -7,6 +7,14 @@
   - `done` and `check` no longer reject a landed task after its branch has been deleted. The CLI asks for that deletion right after integration.
   - A task landed by fast-forward is also accepted; its branch head equals the target's.
   - The landed record (`landing_sha` is an ancestor of the target) now takes precedence over the "branch not found" and zero-own-commits guards. A moved tip still fails while the branch exists.
+- **Delivery proofs are tied to the task's own commits** (review findings on the first fix):
+  - A landed record must use full SHAs of real commits (`"main"` is refused), and its landing must build on `base_sha`.
+  - After branch deletion, the landing must contain the recorded tip. A squash landing needs its branch until `done`.
+  - A reviewed commit counts only if it builds on `base_sha`, differs from it, and equals the recorded tip, so unreviewed commits after the review are not hidden.
+  - A branch with no commits beyond `base_sha` is never merged by the git heuristics.
+  - `verified -> done` refuses without a git repository.
+  - `check` refuses a `done` task without a landed record.
+  - `validate` requires a full 40-hex review SHA.
 - **`check` no longer prints `ok` for an unmerged task.** It exits 1 when an integrated, verified or done task is not merged into its target, and also when no git repository is available to prove it. A task with no landed record counts as merged when its reviewed commit is in the target. This is the proof the `integrated` transition already accepts, and it survives branch cleanup and fast-forward.
 
 ### Added

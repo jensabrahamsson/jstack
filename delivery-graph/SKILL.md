@@ -117,7 +117,7 @@ from the repo root).
 |---|---|
 | `jstack validate` | Unique task IDs, valid statuses, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, non-empty per-task `integration_branch` (if set), full 40-hex `base_sha`/`tip_sha` (if set), well-formed review/verification/repair records, and well-formed `limits` and `review_rounds`. Prints a warning (never an error) for a task with more acceptance criteria than `limits.max_acceptance_criteria` (default 5) |
 | `jstack ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
-| `jstack check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (landed record first, git heuristics only as fallback, a branch with zero own commits is never merged), and restart warnings for that task (including worktree presence) |
+| `jstack check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (below), and restart warnings for that task (including worktree presence). Exits 1 when such a task is not proven merged into its target, when no git repository is available, or when a `done` task has no landed record. Earlier statuses need no merge proof |
 | `jstack status [--write]` | Validates the graph, prints the generated status view and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |
 | `jstack start T3 --branch B --base SHA --worktree PATH` | Only from `ready`. Validates the graph, checks the worktree is not used by another active task, records where the task runs (base must be a full 40-hex SHA that exists and contains every landed blocker), then moves it to `in_progress` with the start guard. Writes nothing on any error |
 | `jstack transition T3 <status>` | Moves a task to a new status (alongside `start` for `ready -> in_progress`). Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
@@ -172,9 +172,13 @@ without merging first is refused; `integrated -> verified` needs the
 same coverage at the recorded `candidate_sha`, which must contain the task's reviewed SHA; `verified -> done`
 needs a `landed` record that git proves is in the delivery branch
 (graph field `delivery_branch`, default `main`) via the merged-branch
-check (`landed.landing_sha` is an ancestor of `delivery_branch`, and
-while the branch still exists its tip matches `landed.tip_sha`; the
-record stays valid after the branch is deleted or fast-forwarded). Pushing
+check. In order:
+
+1. **A landed record.** It must name full SHAs of real commits. The landing commit builds on `base_sha` and is an ancestor of the target. While the branch exists, its tip must equal `landed.tip_sha`. Once the branch is deleted, the recorded tip must be contained in the landing commit, so a squash landing needs its branch until `done`.
+2. **Without a record, the reviewed commit.** It counts when it builds on `base_sha`, differs from it, equals the recorded tip (or the branch head), and is in the target.
+3. **The git heuristics.** These are the last fallback. A branch with no commits beyond `base_sha`, or one equal to the target's head, is never merged by them.
+
+Proofs 1 and 2 survive branch deletion and fast-forward. `verified -> done` also needs a git repository. Pushing
 or deploying past the delivery branch remains an operator step, never something the CLI does. A green result on
 old code, or one covering only part of the requirement, is therefore
 detected, not trusted.

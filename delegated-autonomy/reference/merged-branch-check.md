@@ -46,7 +46,10 @@ What this shows:
    commits since), the landing commit is an ancestor of `main`, and the
    worktree has no uncommitted changes. A branch with zero own commits
    is never treated as merged: it may be a fresh builder worktree that
-   just started.
+   just started. After deletion the record remains the proof. It must
+   name full commit SHAs, the landing must build on the task's base and
+   contain the recorded tip (merge or fast-forward). For a squash landing,
+   which does not contain the tip, keep the branch until the task is done.
 3. **Without a record,** the git signals are a fallback heuristic, not
    proof. Delete only when `git merge-base --is-ancestor
    <branch> main` holds, or `git cherry main <branch>` prints no `+`

@@ -420,6 +420,100 @@ class GitChecks(TempDir):
         t = task("T1", branch="feat/fresh", base_sha=base, review={"sha": base, "verdict": "pass"})
         self.assertFalse(jc.is_merged(t, repo)[0])
 
+    # Review findings 2026-12-09 (Haiku and Sonnet): proofs must be tied to the task's own branch.
+    def _advance_main(self, repo, name):
+        with open(os.path.join(repo, name), "w") as handle:
+            handle.write(name)
+        git(repo, "add", name)
+        git(repo, "commit", "-q", "-m", name)
+        return git(repo, "rev-parse", "HEAD")
+
+    def test_review_that_predates_base_is_no_proof(self):
+        repo = self.make_repo()
+        old = git(repo, "rev-parse", "HEAD")
+        base = self._advance_main(repo, "b.txt")
+        self.branch_with_commit(repo, "feat/t1")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="integrated", branch="feat/t1", base_sha=base,
+                 review={"sha": old, "verdict": "pass"})
+        self.assertFalse(jc.is_merged(t, repo)[0])
+
+    def test_review_proof_needs_a_base(self):
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--ff-only", "feat/t1")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="integrated", branch="feat/t1", base_sha=None,
+                 review={"sha": head, "verdict": "pass"})
+        self.assertFalse(jc.is_merged(t, repo)[0])
+
+    def test_unreviewed_commits_after_the_review_are_not_merged(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        h1 = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--ff-only", "feat/t1")
+        git(repo, "checkout", "-q", "feat/t1")
+        with open(os.path.join(repo, "f.txt"), "w") as handle:
+            handle.write("more\n")
+        git(repo, "commit", "-q", "-am", "h2")
+        h2 = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base, tip_sha=h2,
+                 review={"sha": h1, "verdict": "pass"})
+        self.assertFalse(jc.is_merged(t, repo)[0])
+
+    def test_landing_sha_must_be_a_commit_sha_not_a_ref(self):
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1",
+                 landed={"tip_sha": head, "landing_sha": "main"})
+        merged, reason = jc.is_merged(t, repo)
+        self.assertFalse(merged)
+        self.assertIn("not a full SHA", reason)
+
+    def test_landing_on_the_base_or_without_the_tip_is_no_proof(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "branch", "-D", "feat/t1")
+        later = self._advance_main(repo, "c.txt")
+        on_base = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                       landed={"tip_sha": head, "landing_sha": base})
+        self.assertFalse(jc.is_merged(on_base, repo)[0])
+        unrelated = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                         landed={"tip_sha": head, "landing_sha": later})
+        merged, reason = jc.is_merged(unrelated, repo)
+        self.assertFalse(merged)
+        self.assertIn("not contained in landing", reason)
+
+    def test_fresh_branch_at_base_with_main_advanced_is_not_merged(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "feat/fresh")
+        self._advance_main(repo, "d.txt")
+        merged, reason = jc.is_merged(task("T1", branch="feat/fresh", base_sha=base), repo)
+        self.assertFalse(merged)
+        self.assertIn("zero own commits", reason)
+
+    def test_done_needs_a_repository(self):
+        t = task("T1", status="verified", branch="feat/t1",
+                 landed={"tip_sha": "a" * 40, "landing_sha": "b" * 40})
+        errs = jc.transition_errors(graph(t), t, "done", None)
+        self.assertTrue(any("needs a git repository" in e for e in errs), errs)
+
+    def test_check_refuses_done_without_landed_record(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--ff-only", "feat/t1")
+        t = task("T1", status="done", branch="feat/t1", base_sha=base, tip_sha=head,
+                 review={"sha": head, "verdict": "pass"})
+        code, out = run_cli("--plan", write_plan(self.dir, graph(t)), "--repo", repo, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("no landed record", out)
+
     def test_fast_forward_landing_counts_as_merged(self):
         # After a fast-forward the branch head equals main; the landed record must win over the
         # zero-own-commits guard, which exists for fresh builder branches without a landing.

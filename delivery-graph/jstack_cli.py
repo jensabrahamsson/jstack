@@ -330,6 +330,8 @@ def validate(graph):
         if review is not None:
             if not isinstance(review, dict) or not review.get("sha"):
                 errors.append("%s: review record needs a sha" % tid)
+            elif not _valid_sha(review["sha"]):
+                errors.append("%s: review sha must be a full 40-hex SHA" % tid)
             elif review.get("verdict") not in ("pass", "fail", None):
                 errors.append("%s: review verdict must be pass or fail" % tid)
         for i, ver in enumerate(task.get("verifications") or []):
@@ -543,6 +545,19 @@ def worktrees(repo):
     return out
 
 
+def _is_commit(repo, sha):
+    """A full 40-hex SHA that names a commit in repo (never a ref name)."""
+    if not _valid_sha(sha):
+        return False
+    got = run_git(repo, "cat-file", "-e", "%s^{commit}" % sha)
+    return bool(got and got[0] == 0)
+
+
+def _ancestor(repo, older, newer):
+    got = run_git(repo, "merge-base", "--is-ancestor", older, newer)
+    return bool(got and got[0] == 0)
+
+
 def is_merged(task, repo, target="main"):
     """Merged-ness per delegated-autonomy/reference/merged-branch-check.md.
 
@@ -554,30 +569,51 @@ def is_merged(task, repo, target="main"):
     if not repo or not branch:
         return False, "no git repo or no branch recorded"
     head = branch_head(repo, branch)
+    base = task.get("base_sha")
     landed = task.get("landed") or {}
     if landed.get("landing_sha"):
-        # The landed record is primary and must outlive cleanup: the branch may already be deleted
-        # (the CLI asks for that right after integration), and after a fast-forward its head equals
-        # the target's, which the zero-own-commits guard below would otherwise reject.
-        if head is not None and landed.get("tip_sha") and landed["tip_sha"] != head:
-            return False, "branch tip moved after landing (%s != %s)" % (head, landed["tip_sha"])
-        anc = run_git(repo, "merge-base", "--is-ancestor", landed["landing_sha"], target)
-        if anc and anc[0] == 0:
+        # The landed record is primary and must outlive cleanup (the CLI asks to delete the branch
+        # right after integration) and fast-forward (head equals the target's). It is hand-written,
+        # so it must name real commits tied to this task's branch.
+        landing, tip = landed["landing_sha"], landed.get("tip_sha")
+        if not _is_commit(repo, landing):
+            return False, "landing_sha %r is not a full SHA of a commit in this repository" % landing
+        if base and (landing == base or not _ancestor(repo, base, landing)):
+            return False, "landing commit %s does not build on base %s" % (landing, base)
+        if head is not None:
+            if tip and tip != head:
+                return False, "branch tip moved after landing (%s != %s)" % (head, tip)
+        else:
+            # Branch gone: the recorded tip is the only link to the task's work. It must be a real
+            # commit inside the landing (merge, fast-forward). A squash landing fails closed here.
+            if not _is_commit(repo, tip):
+                return False, "branch %s removed and landed.tip_sha %r is not a commit" % (branch, tip)
+            if not _ancestor(repo, tip, landing):
+                return False, ("branch %s removed and tip %s is not contained in landing %s "
+                               "(squash landings need the branch until done)" % (branch, tip, landing))
+        if _ancestor(repo, landing, target):
             note = "" if head is not None else " (branch %s already removed)" % branch
-            return True, "landed record: %s is in %s%s" % (landed["landing_sha"], target, note)
-        return False, "landing commit %s is not an ancestor of %s" % (landed["landing_sha"], target)
-    # Same proof the integrated transition accepts: the reviewed commit is in the target. It also
-    # survives branch deletion and fast-forward. A review of the base commit itself proves nothing.
+            return True, "landed record: %s is in %s%s" % (landing, target, note)
+        return False, "landing commit %s is not an ancestor of %s" % (landing, target)
+    # Without a record, the proof the integrated transition accepts: the reviewed commit is in the
+    # target. It survives branch deletion and fast-forward, but only when it is this task's work:
+    # it builds on base, differs from it, and is the recorded tip (no unreviewed commits after it).
     review_sha = (task.get("review") or {}).get("sha")
-    if review_sha and review_sha != task.get("base_sha"):
-        anc = run_git(repo, "merge-base", "--is-ancestor", review_sha, target)
-        if anc and anc[0] == 0:
+    tip = task.get("tip_sha")
+    if (_is_commit(repo, review_sha) and _is_commit(repo, base) and review_sha != base
+            and _ancestor(repo, base, review_sha) and (not tip or tip == review_sha)
+            and (head is None or head == review_sha)):
+        if _ancestor(repo, review_sha, target):
             return True, "reviewed commit %s is in %s" % (review_sha, target)
     if head is None:
         return False, "branch %s not found" % branch
     target_head = branch_head(repo, target)
     if target_head and head == target_head:
         return False, "branch has zero own commits; never treated as merged"
+    if _is_commit(repo, base):
+        count = run_git(repo, "rev-list", "--count", "%s..%s" % (base, head))
+        if count and count[0] == 0 and count[1].strip() == "0":
+            return False, "branch has zero own commits beyond base %s; never treated as merged" % base
     anc = run_git(repo, "merge-base", "--is-ancestor", branch, target)
     if anc and anc[0] == 0:
         return True, "git heuristic: branch is an ancestor of %s" % target
@@ -773,7 +809,9 @@ def transition_errors(graph, task, new_status, repo):
         if not landed.get("landing_sha"):
             errors.append("%s: verified -> done needs a landed record "
                           "(tip_sha and landing_sha)" % tid)
-        elif repo:
+        elif not repo:
+            errors.append("%s: verified -> done needs a git repository to prove the landing" % tid)
+        else:
             merged, reason = is_merged(task, repo, delivery_branch(graph))
             if not merged:
                 errors.append("%s: not landed: %s" % (tid, reason))
@@ -1040,6 +1078,8 @@ def _run(args):
             if not merged:
                 errors.append("%s: status %s but not merged into %s: %s"
                               % (task["id"], task.get("status"), target, reason))
+            if task.get("status") == "done" and not (task.get("landed") or {}).get("landing_sha"):
+                errors.append("%s: status done but no landed record" % task["id"])
         for warn in restart_warnings(graph, repo):
             if warn_mentions_task(warn, task["id"]):
                 print("restart-check: %s" % warn)
