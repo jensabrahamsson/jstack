@@ -172,8 +172,9 @@ without merging first is refused; `integrated -> verified` needs the
 same coverage at the recorded `candidate_sha`, which must contain the task's reviewed SHA; `verified -> done`
 needs a `landed` record that git proves is in the delivery branch
 (graph field `delivery_branch`, default `main`) via the merged-branch
-check (branch exists with own commits, tip matches `landed.tip_sha`,
-and `landed.landing_sha` is an ancestor of `delivery_branch`). Pushing
+check (`landed.landing_sha` is an ancestor of `delivery_branch`, and
+while the branch still exists its tip matches `landed.tip_sha`; the
+record stays valid after the branch is deleted or fast-forwarded). Pushing
 or deploying past the delivery branch remains an operator step, never something the CLI does. A green result on
 old code, or one covering only part of the requirement, is therefore
 detected, not trusted.

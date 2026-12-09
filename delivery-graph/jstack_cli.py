@@ -566,6 +566,13 @@ def is_merged(task, repo, target="main"):
             note = "" if head is not None else " (branch %s already removed)" % branch
             return True, "landed record: %s is in %s%s" % (landed["landing_sha"], target, note)
         return False, "landing commit %s is not an ancestor of %s" % (landed["landing_sha"], target)
+    # Same proof the integrated transition accepts: the reviewed commit is in the target. It also
+    # survives branch deletion and fast-forward. A review of the base commit itself proves nothing.
+    review_sha = (task.get("review") or {}).get("sha")
+    if review_sha and review_sha != task.get("base_sha"):
+        anc = run_git(repo, "merge-base", "--is-ancestor", review_sha, target)
+        if anc and anc[0] == 0:
+            return True, "reviewed commit %s is in %s" % (review_sha, target)
     if head is None:
         return False, "branch %s not found" % branch
     target_head = branch_head(repo, target)
@@ -1030,7 +1037,7 @@ def _run(args):
             target = integration_branch(graph, task) if task.get("status") != "done" else delivery_branch(graph)
             merged, reason = is_merged(task, repo, target)
             print("%s: merged into %s: %s (%s)" % (task["id"], target, merged, reason))
-            if repo and not merged:
+            if not merged:
                 errors.append("%s: status %s but not merged into %s: %s"
                               % (task["id"], task.get("status"), target, reason))
         for warn in restart_warnings(graph, repo):

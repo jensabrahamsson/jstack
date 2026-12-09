@@ -393,6 +393,33 @@ class GitChecks(TempDir):
         self.assertEqual(code, 1, out)
         self.assertNotIn(": ok", out)
 
+    def test_check_integrated_task_without_landed_record_after_cleanup_and_fast_forward(self):
+        # Review finding: integrated tasks carry no landed record; the reviewed commit is the proof.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "branch", "int/goal", "main")
+        git(repo, "checkout", "-q", "int/goal")
+        git(repo, "merge", "-q", "--ff-only", "feat/t1")
+        git(repo, "checkout", "-q", "main")
+        t = task("T1", status="integrated", branch="feat/t1", base_sha=base, tip_sha=head,
+                 review={"sha": head, "verdict": "pass"})
+        g = graph(t, integration_branch="int/goal")
+        plan = write_plan(self.dir, g)
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)  # fast-forward, branch still present
+        git(repo, "branch", "-D", "feat/t1")
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)  # branch deleted as the CLI asks
+        self.assertIn("reviewed commit", out)
+
+    def test_review_of_the_base_commit_proves_nothing(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "feat/fresh")
+        t = task("T1", branch="feat/fresh", base_sha=base, review={"sha": base, "verdict": "pass"})
+        self.assertFalse(jc.is_merged(t, repo)[0])
+
     def test_fast_forward_landing_counts_as_merged(self):
         # After a fast-forward the branch head equals main; the landed record must win over the
         # zero-own-commits guard, which exists for fresh builder branches without a landing.
@@ -561,6 +588,13 @@ class SizeAndReviewSignals(TempDir):
 
 
 class CliRoundTrip(TempDir):
+    def test_check_without_repo_does_not_print_ok_for_a_done_task(self):
+        plan = write_plan(self.dir, graph(task("T1", status="done", branch="feat/t1",
+                                               landed={"tip_sha": "a" * 40, "landing_sha": "b" * 40})))
+        code, out = run_cli("--plan", plan, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(": ok", out)
+
     def test_validate_ready_status_commands(self):
         plan = write_plan(self.dir, graph(task("T1"),
                                           task("T2", blocked_by=["T1"], status="blocked")))

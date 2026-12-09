@@ -7,7 +7,7 @@
   - `done` and `check` no longer reject a landed task after its branch has been deleted. The CLI asks for that deletion right after integration.
   - A task landed by fast-forward is also accepted; its branch head equals the target's.
   - The landed record (`landing_sha` is an ancestor of the target) now takes precedence over the "branch not found" and zero-own-commits guards. A moved tip still fails while the branch exists.
-- **`check` no longer prints `ok` for an unmerged task.** It exits 1 when an integrated, verified or done task is not merged into its target.
+- **`check` no longer prints `ok` for an unmerged task.** It exits 1 when an integrated, verified or done task is not merged into its target, and also when no git repository is available to prove it. A task with no landed record counts as merged when its reviewed commit is in the target. This is the proof the `integrated` transition already accepts, and it survives branch cleanup and fast-forward.
 
 ### Added
 - `jstack validate` and `status` warn (never error) when a task has more
