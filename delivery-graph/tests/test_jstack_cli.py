@@ -349,6 +349,61 @@ class GitChecks(TempDir):
         t2 = task("T1", status="verified", branch="feat/t1", landed=None)
         self.assertTrue(jc.transition_errors(graph(t2), t2, "done", repo))
 
+    def test_landed_record_survives_branch_cleanup_before_done(self):
+        # Feedback 2026-12-09: the CLI tells you to remove the worktree and branch right after
+        # integration; done must still accept the landed record once the branch is gone.
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "merge t1")
+        landing = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1",
+                 landed={"tip_sha": head, "landing_sha": landing})
+        merged, reason = jc.is_merged(t, repo)
+        self.assertTrue(merged, reason)
+        self.assertEqual(jc.transition_errors(graph(t), t, "done", repo), [])
+
+    def test_deleted_branch_with_landing_outside_target_is_not_merged(self):
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1",
+                 landed={"tip_sha": head, "landing_sha": head})
+        merged, reason = jc.is_merged(t, repo)
+        self.assertFalse(merged)
+        self.assertIn("not an ancestor", reason)
+
+    def test_check_after_cleanup_reports_merged_and_fails_when_not(self):
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "merge t1")
+        landing = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "-D", "feat/t1")
+        done = task("T1", status="done", branch="feat/t1", tip_sha=head,
+                    landed={"tip_sha": head, "landing_sha": landing})
+        plan = write_plan(self.dir, graph(done))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("merged into main: True", out)
+        stray = self.branch_with_commit(repo, "feat/stray", content="stray\n")
+        git(repo, "branch", "-D", "feat/stray")
+        done["landed"]["landing_sha"] = stray  # a commit that never reached main
+        plan = write_plan(self.dir, graph(done))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(": ok", out)
+
+    def test_fast_forward_landing_counts_as_merged(self):
+        # After a fast-forward the branch head equals main; the landed record must win over the
+        # zero-own-commits guard, which exists for fresh builder branches without a landing.
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--ff-only", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1",
+                 landed={"tip_sha": head, "landing_sha": head})
+        merged, reason = jc.is_merged(t, repo)
+        self.assertTrue(merged, reason)
+
 
 class Restart(TempDir):
     def test_duplicate_inflight_branch_flagged(self):

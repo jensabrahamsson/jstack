@@ -554,19 +554,23 @@ def is_merged(task, repo, target="main"):
     if not repo or not branch:
         return False, "no git repo or no branch recorded"
     head = branch_head(repo, branch)
+    landed = task.get("landed") or {}
+    if landed.get("landing_sha"):
+        # The landed record is primary and must outlive cleanup: the branch may already be deleted
+        # (the CLI asks for that right after integration), and after a fast-forward its head equals
+        # the target's, which the zero-own-commits guard below would otherwise reject.
+        if head is not None and landed.get("tip_sha") and landed["tip_sha"] != head:
+            return False, "branch tip moved after landing (%s != %s)" % (head, landed["tip_sha"])
+        anc = run_git(repo, "merge-base", "--is-ancestor", landed["landing_sha"], target)
+        if anc and anc[0] == 0:
+            note = "" if head is not None else " (branch %s already removed)" % branch
+            return True, "landed record: %s is in %s%s" % (landed["landing_sha"], target, note)
+        return False, "landing commit %s is not an ancestor of %s" % (landed["landing_sha"], target)
     if head is None:
         return False, "branch %s not found" % branch
     target_head = branch_head(repo, target)
     if target_head and head == target_head:
         return False, "branch has zero own commits; never treated as merged"
-    landed = task.get("landed") or {}
-    if landed.get("landing_sha"):
-        if landed.get("tip_sha") and landed["tip_sha"] != head:
-            return False, "branch tip moved after landing (%s != %s)" % (head, landed["tip_sha"])
-        anc = run_git(repo, "merge-base", "--is-ancestor", landed["landing_sha"], target)
-        if anc and anc[0] == 0:
-            return True, "landed record: %s is in %s" % (landed["landing_sha"], target)
-        return False, "landing commit %s is not an ancestor of %s" % (landed["landing_sha"], target)
     anc = run_git(repo, "merge-base", "--is-ancestor", branch, target)
     if anc and anc[0] == 0:
         return True, "git heuristic: branch is an ancestor of %s" % target
@@ -1026,6 +1030,9 @@ def _run(args):
             target = integration_branch(graph, task) if task.get("status") != "done" else delivery_branch(graph)
             merged, reason = is_merged(task, repo, target)
             print("%s: merged into %s: %s (%s)" % (task["id"], target, merged, reason))
+            if repo and not merged:
+                errors.append("%s: status %s but not merged into %s: %s"
+                              % (task["id"], task.get("status"), target, reason))
         for warn in restart_warnings(graph, repo):
             if warn_mentions_task(warn, task["id"]):
                 print("restart-check: %s" % warn)

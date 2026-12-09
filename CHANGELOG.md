@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+- **The delivery record now survives cleanup.**
+  - `done` and `check` no longer reject a landed task after its branch has been deleted. The CLI asks for that deletion right after integration.
+  - A task landed by fast-forward is also accepted; its branch head equals the target's.
+  - The landed record (`landing_sha` is an ancestor of the target) now takes precedence over the "branch not found" and zero-own-commits guards. A moved tip still fails while the branch exists.
+- **`check` no longer prints `ok` for an unmerged task.** It exits 1 when an integrated, verified or done task is not merged into its target.
+
 ### Added
 - `jstack validate` and `status` warn (never error) when a task has more
   acceptance criteria than `limits.max_acceptance_criteria` (default 5), and
