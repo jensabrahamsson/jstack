@@ -41,7 +41,10 @@ except ImportError:  # pragma: no cover - run as a script by path
     import jstack_cli
 
 SERVER_NAME = "jstack"
-SERVER_VERSION = "1.0.0"
+# Single source for the release version (T20): the core version in
+# jstack_cli, so the CLI, `jstack version` and this serverInfo can
+# never drift apart.
+SERVER_VERSION = jstack_cli.CORE_VERSION
 DEFAULT_PROTOCOL = "2024-11-05"
 # The only protocol version this server speaks. ``initialize`` returns
 # it unless the client asked for a version in this set (negotiation
