@@ -1014,10 +1014,54 @@ def main(argv=None):
     ra.add_argument("--started-at", default=None); ra.add_argument("--ended-at", default=None)
     st = sub.add_parser("set-tip", help="record a task branch tip SHA")
     st.add_argument("task"); st.add_argument("--sha", required=True)
+    # Run registry (runs.py): parser registration only here. The module is
+    # imported lazily in the dispatch branch below, so a pinned copy holding
+    # only jstack_cli.py and heartbeat.py keeps working without runs.py.
+    run_p = sub.add_parser("run", help="agent run registry (claims, never proof; never touches the plan)")
+    run_sub = run_p.add_subparsers(dest="run_command", required=True)
+    reg_p = run_sub.add_parser("register", help="create a run record (before the agent starts)")
+    reg_p.add_argument("--task", required=True); reg_p.add_argument("--role", required=True)
+    reg_p.add_argument("--vendor", required=True); reg_p.add_argument("--model", required=True)
+    reg_p.add_argument("--effort", default=None); reg_p.add_argument("--attempt", type=int, default=1)
+    reg_p.add_argument("--worktree", default=None); reg_p.add_argument("--branch", default=None)
+    reg_p.add_argument("--base", default=None, help="full 40-hex base SHA (default: the task's recorded base)")
+    reg_p.add_argument("--brief", default=None, help="brief file to hash for the record")
+    reg_p.add_argument("--skill", action="append", default=[], help="declared skill name (repeatable)")
+    reg_p.add_argument("--context-file", action="append", default=[],
+                       help="declared context file to hash (repeatable)")
+    reg_p.add_argument("--pid", type=int, default=None); reg_p.add_argument("--profile", default=None)
+    reg_p.add_argument("--model-observed", default=None); reg_p.add_argument("--argv0", default=None)
+    reg_p.add_argument("--parent-run", default=None); reg_p.add_argument("--vendor-session-id", default=None)
+    reg_p.add_argument("--runs-dir", default=None, help="registry directory (default: <git-common-dir>/jstack/runs)")
+    bind_p = run_sub.add_parser("bind", help="record the vendor session id of a run")
+    bind_p.add_argument("run_id"); bind_p.add_argument("--vendor-session-id", required=True)
+    bind_p.add_argument("--runs-dir", default=None)
+    touch_p = run_sub.add_parser("touch", help="refresh a run's last_seen_at claim")
+    touch_p.add_argument("run_id"); touch_p.add_argument("--runs-dir", default=None)
+    fin_p = run_sub.add_parser("finish", help="mark a run finished (idempotent for the same values)")
+    fin_p.add_argument("run_id"); fin_p.add_argument("--exit-code", type=int, required=True)
+    fin_p.add_argument("--report", default=None); fin_p.add_argument("--runs-dir", default=None)
+    list_p = run_sub.add_parser("list", help="list registered runs")
+    list_p.add_argument("--task", default=None); list_p.add_argument("--live", action="store_true")
+    list_p.add_argument("--json", action="store_true"); list_p.add_argument("--runs-dir", default=None)
+    show_p = run_sub.add_parser("show", help="show one registered run")
+    show_p.add_argument("run_id"); show_p.add_argument("--json", action="store_true")
+    show_p.add_argument("--runs-dir", default=None)
+    attr_p = run_sub.add_parser("attribution", help="write attribution in openai-usage form")
+    attr_p.add_argument("--goal", required=True); attr_p.add_argument("--out", default=None)
+    attr_p.add_argument("--runs-dir", default=None)
     heartbeat.add_parsers(sub)
     args = parser.parse_args(argv)
     if args.command in ("heartbeat", "session"):
         return heartbeat.dispatch(args, git_repo_for(args.plan, args.repo) or os.getcwd())
+    if args.command == "run":
+        import runs  # lazy: pinned copies without runs.py never reach this branch
+        try:
+            _text, graph = load_plan(args.plan)
+        except PlanError as exc:
+            print("error: %s" % exc)
+            return 1
+        return runs.dispatch_run(args, graph, git_repo_for(args.plan, args.repo), args.plan)
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:
