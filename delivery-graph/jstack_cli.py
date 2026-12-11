@@ -15,7 +15,10 @@ atomically (temp file in the same directory + `os.replace`, so a crash
 mid-write leaves the old file intact) and is serialized across
 processes with an advisory lock (`fcntl.flock` on the sibling
 `<plan>.jstack.lock` file). On platforms without `fcntl` (Windows)
-the write is still atomic but falls back to no lock.
+the write is still atomic and the lock falls back to an
+`O_CREAT|O_EXCL` lockfile with identity-based stale detection (T25);
+the fallback is also forceable for tests (`JSTACK_FORCE_FALLBACK_LOCK=1`
+or the `_FORCE_FALLBACK_LOCK` seam).
 
 Graph shape (all task fields except id/status optional but validated):
 
@@ -77,6 +80,8 @@ import sys
 import shutil
 import tempfile
 import threading
+import time
+import uuid
 
 import heartbeat
 
@@ -208,20 +213,211 @@ def lock_path_for(plan_path):
     return "%s.jstack.lock" % plan_path
 
 
+# --- Fallback plan lock (T25), used when fcntl is unavailable -------------
+# Test seam: set _FORCE_FALLBACK_LOCK = True, or JSTACK_FORCE_FALLBACK_LOCK=1
+# in the environment, to take this path even where fcntl exists.
+_FORCE_FALLBACK_LOCK = False
+# Bounded wait for a live fallback holder; patchable in tests.
+PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS = 60.0
+_PLAN_LOCK_POLL_SECONDS = 0.01
+
+
+def _fallback_lock_forced():
+    return bool(_FORCE_FALLBACK_LOCK or os.environ.get("JSTACK_FORCE_FALLBACK_LOCK"))
+
+
+def _process_start_time(pid):
+    """Best-effort process start time, as in machinelock._process_start_time.
+
+    Only equality with a later probe of the same pid matters. Returns None
+    when the start time cannot be observed (for example on Windows).
+    """
+    try:
+        with open("/proc/%d/stat" % int(pid), encoding="utf-8") as handle:
+            text = handle.read()
+        fields = text[text.rindex(")") + 2:].split()
+        return fields[19]
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))],
+                             capture_output=True, text=True, timeout=1,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    value = out.stdout.strip()
+    return value or None
+
+
+def _fallback_pid_alive(pid):
+    if os.name == "nt":
+        return True  # os.kill signal semantics are unsafe there; fail closed
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, OverflowError):
+        return True if not isinstance(pid, str) or pid.isdigit() else False
+    except OSError:
+        return False
+    return True
+
+
+def _fallback_lock_record_bytes():
+    record = {
+        "pid": os.getpid(),
+        "pid_start": _process_start_time(os.getpid()),
+        "token": uuid.uuid4().hex,
+        "acquired_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    return (json.dumps(record) + "\n").encode("utf-8"), record["token"]
+
+
+def _fallback_lock_is_stale(record):
+    """True only when the holder is provably gone, by identity not pid alone.
+
+    Provably stale means: the pid is dead and `acquired_at` is a parseable
+    past timestamp, or the pid is alive but its current process start time
+    provably differs from the recorded one (pid reuse). Anything unknown
+    (no pid, unparseable record, unobservable start time) is not stale.
+    """
+    if not isinstance(record, dict):
+        return False
+    pid = record.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
+        return False
+    if not _fallback_pid_alive(pid):
+        try:
+            acquired = datetime.datetime.fromisoformat(record.get("acquired_at") or "")
+        except ValueError:
+            return False
+        return acquired.tzinfo is not None and acquired <= \
+            datetime.datetime.now(datetime.timezone.utc)
+    recorded_start = record.get("pid_start")
+    if recorded_start:
+        current_start = _process_start_time(pid)
+        if current_start and str(current_start) != str(recorded_start):
+            return True
+    return False
+
+
+def _fallback_lock_read(path):
+    """(record or None, identity) of the lock file; identity is None if gone."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(65536)
+        st = os.stat(path)
+    except OSError:
+        return None, None
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        record = None
+    return record, (st.st_dev, st.st_ino, st.st_mtime_ns, raw)
+
+
+def _fallback_lock_recover(path):
+    """Remove a stale fallback lock by compare-and-swap. True if removed.
+
+    The lock is renamed to a unique grave; the grave is deleted only if it
+    still has the exact identity judged stale. If the rename took a newer
+    lock, it is put back (when the path is free again) and never deleted.
+    """
+    record, judged = _fallback_lock_read(path)
+    if judged is None or not _fallback_lock_is_stale(record):
+        return False
+    grave = "%s.stale.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:12])
+    try:
+        os.rename(path, grave)  # only one recoverer wins the rename
+    except OSError:
+        return False
+    _, grave_identity = _fallback_lock_read(grave)
+    if grave_identity != judged:
+        try:
+            os.rename(grave, path)  # not what was judged stale: restore it
+        except OSError:
+            pass  # leave the grave rather than delete a possibly live lock
+        return False
+    try:
+        os.unlink(grave)
+    except OSError:
+        pass
+    return True
+
+
+@contextlib.contextmanager
+def _fallback_plan_lock(plan_path):
+    """Exclusive lock via an O_CREAT|O_EXCL lockfile, with a bounded wait."""
+    path = lock_path_for(plan_path)
+    data, token = _fallback_lock_record_bytes()
+    try:
+        timeout = float(PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS)
+    except (TypeError, ValueError):
+        timeout = 60.0
+    if not math.isfinite(timeout) or timeout < 0:
+        timeout = 60.0
+    deadline = time.monotonic() + timeout
+    last_recover = 0.0
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            # Probing liveness/start time can spawn `ps`; do it at most
+            # every 0.25s, not on every poll of a live holder.
+            now = time.monotonic()
+            if now - last_recover >= 0.25:
+                last_recover = now
+                if _fallback_lock_recover(path):
+                    continue
+            if time.monotonic() >= deadline:
+                raise PlanError(
+                    "timed out after %ss waiting for the plan lock %s "
+                    "(fallback lock held by a live holder)" % (timeout, path))
+            time.sleep(_PLAN_LOCK_POLL_SECONDS)
+            continue
+        except FileNotFoundError:
+            directory = os.path.dirname(os.path.abspath(path))
+            os.makedirs(directory, exist_ok=True)
+            continue
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        break
+    try:
+        yield
+    finally:
+        record, _identity = _fallback_lock_read(path)
+        if isinstance(record, dict) and record.get("token") == token:
+            try:
+                os.unlink(path)  # only ever remove our own lock
+            except OSError:
+                pass
+
+
 @contextlib.contextmanager
 def plan_lock(plan_path):
     """Advisory cross-process lock on `<plan>.jstack.lock` (POSIX).
 
     Re-entrant within one process for the same plan. On platforms
-    without `fcntl` (Windows) this is a no-op: writes remain atomic
-    via `save_plan`, but concurrent writers are not serialized.
+    without `fcntl` (Windows), and when the fallback is forced for
+    tests, an `O_CREAT|O_EXCL` lockfile serializes writers instead:
+    the holder records pid, process start time, a random token and
+    `acquired_at`, and a lock is recovered only when that identity
+    proves the holder gone (never by pid alone). The wait is bounded
+    by PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS.
     """
-    if fcntl is None:
-        yield
-        return
     key = os.path.abspath(plan_path)
     if key in _held_locks:
         yield
+        return
+    if fcntl is None or _fallback_lock_forced():
+        with _fallback_plan_lock(plan_path):
+            _held_locks.add(key)
+            try:
+                yield
+            finally:
+                _held_locks.discard(key)
         return
     handle = open(lock_path_for(plan_path), "a+", encoding="utf-8")
     try:

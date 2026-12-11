@@ -50,6 +50,13 @@ AGENTS = ("claude", "codex", "agy")
 LABEL_PREFIX = "com.jstack.heartbeat."
 MIN_INTERVAL = 60
 
+# Heartbeat log rotation (T25): heartbeat.log is capped at
+# HEARTBEAT_LOG_MAX_BYTES; older content moves to heartbeat.log.1, .2, ...
+# and at most HEARTBEAT_LOG_GENERATIONS rotated files are kept. Tests patch
+# these two constants to a small cap instead of sleeping or writing megabytes.
+HEARTBEAT_LOG_MAX_BYTES = 1024 * 1024
+HEARTBEAT_LOG_GENERATIONS = 3
+
 
 class HeartbeatError(Exception):
     pass
@@ -558,6 +565,10 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
     if missing:
         print("warning: missing sandbox dependencies: %s (install would fail)" % ", ".join(missing))
     spec = build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log, agent_bin)
+    # T25-AC3: render (or refuse) the systemd unit before any write, so a
+    # refusal writes nothing: no config, pinned code, wrapper or old job
+    # removal. The refusal text is render_systemd's, unchanged.
+    systemd_units = render_systemd(spec) if ctx.scheduler != "launchd" else None
     rec = graph.get("heartbeat")
     if isinstance(rec, dict) and rec.get("id") not in (None, spec["id"]):
         raise HeartbeatError("the plan already records heartbeat %s; run `heartbeat uninstall` "
@@ -590,7 +601,7 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
     if ctx.scheduler == "launchd":
         _write(spec["plist_path"], render_plist(spec))
     else:
-        service, timer = render_systemd(spec)
+        service, timer = systemd_units
         _write(spec["service_path"], service)
         _write(spec["timer_path"], timer)
     install_cmds, _ = scheduler_commands(spec)
@@ -906,10 +917,49 @@ def session_status(ctx, plan, repo):
 # The tick (what the wrapper execs)
 # --------------------------------------------------------------------------
 
+def _rotate_log(path, incoming_bytes):
+    """Rotate `path` aside if appending `incoming_bytes` would pass the cap.
+
+    Keeps at most HEARTBEAT_LOG_GENERATIONS rotated files (`.1` newest).
+    A single line larger than the cap is still written after rotation, so
+    the active file can exceed the cap by that one line; the next append
+    rotates it away again. Caller holds `_run_mutex(state)` across the
+    size check, the rotation and the append.
+    """
+    max_bytes = HEARTBEAT_LOG_MAX_BYTES
+    generations = HEARTBEAT_LOG_GENERATIONS
+    if max_bytes <= 0:
+        return
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return
+    if size == 0 or size + incoming_bytes <= max_bytes:
+        return
+    if generations <= 0:
+        os.unlink(path)
+        return
+    oldest = "%s.%d" % (path, generations)
+    try:
+        os.unlink(oldest)
+    except OSError:
+        pass
+    for number in range(generations - 1, 0, -1):
+        try:
+            os.rename("%s.%d" % (path, number), "%s.%d" % (path, number + 1))
+        except OSError:
+            pass
+    os.rename(path, "%s.1" % path)
+
+
 def _log(ctx, state, **fields):
     line = " ".join(["%s" % ctx.now().isoformat()] + ["%s=%s" % kv for kv in fields.items()])
-    with open(os.path.join(state, "heartbeat.log"), "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    data = (line + "\n").encode("utf-8")
+    os.makedirs(state, exist_ok=True)
+    with _run_mutex(state):
+        _rotate_log(os.path.join(state, "heartbeat.log"), len(data))
+        with open(os.path.join(state, "heartbeat.log"), "ab") as fh:
+            fh.write(data)
 
 
 def _head_sha(ctx, repo):
