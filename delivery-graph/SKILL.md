@@ -348,8 +348,10 @@ or `.git`), and `build` (write only inside the own worktree; tests
 allowed). Every profile declares network off in T7, with one gap
 stated next to the claim: **agy network-off is not enforced** — no
 agy flag in `agy --help` expresses a network limit, so agy pairs
-carry `network_enforced: false` and a warning (muse expresses it
+carry `network_expressed: false` and a warning (muse expresses it
 with `--sandbox-network restricted` plus `--disable-web-tools`).
+`network_expressed` says only that a flag asks for the limit; nothing
+is proven enforced until the T8 probes.
 `build` writes
 the shared `.git` (commit on the own branch) only with an explicit
 `--allow-commit`, and the compiled output then says so in words
@@ -365,13 +367,24 @@ refuses for them. No profile ever compiles a permission-bypass flag
 audited against the banned list for every profile. A prompt starting
 with `-` is refused for every vendor (no vendor `--help` proves a
 `--` separator), as is a codex prompt starting with a codex
-subcommand word. A caller `--settings` is refused for `read`,
-`review` and `build`, and for every non-claude vendor (as are
-`--log`/`--state-dir` there); for claude `observe` it is read and
-must equal or strictly strengthen the heartbeat sandbox settings.
+subcommand word. A caller `--settings` is refused for every profile
+and every vendor, in file form and inline form alike (as are
+`--log`/`--state-dir` for non-claude vendors): jstack generates the
+Claude sandbox settings itself and embeds them inline as validated
+JSON, never as a path to a file that can change after compilation.
+The only settings path a compiled argv may carry is the
+heartbeat-proven claude `observe` form's
+`<state-dir>/settings.json`, and only after that file has been read
+and verified equal to `heartbeat.claude_settings(worktree, state)`.
 Named test commands are allowlist-validated (no `)`, `,`, `:` or `*`
 can appear), and git-mutating verbs are detected by basename with
-global options skipped. The vendor binary
+global options skipped, including behind `env`, leading assignments
+and `sh -c`. That git-verb check is a convenience, not a boundary:
+the Claude sandbox `.git` deny in the generated settings is the
+boundary. Rule-metacharacter checks cover the plan, log, state and
+worktree paths, the resolved absolute forms of the former three, and
+`jstack_python`/`jstack_cli`; a relative `--state-dir` anchors at the
+cwd, while relative plan/log paths anchor at the worktree. The vendor binary
 must be an absolute `--binary`; it is required, never resolved from
 PATH, so argv[0] is never a bare PATH lookup. `--json` also returns
 the registry note (`profile`, `argv0`, `argv_origin`): `profile` and
@@ -382,9 +395,14 @@ T13 gap**, so the note is returned for T13, not recorded today.
 pair is labelled `unproven` in code and in this text, and
 `live_probed` is false throughout, except claude `observe` compiled
 through `heartbeat.agent_command` with an explicit state dir outside
-the worktree and no model or caller-settings override, which is
+the worktree, no model override, and a `<state-dir>/settings.json`
+read back and verified JSON-equal to
+`heartbeat.claude_settings(worktree, state_dir)`, which is
 byte-identical to the heartbeat argv for the same inputs — still not
-a live probe of the profile. T8 adds the
+a live probe of the profile. A missing or weakened settings file
+makes the row `unproven` and replaces the file path with generated
+inline JSON; the `profiles` matrix, whose placeholder state file
+does not exist, therefore never prints `heartbeat-proven`. T8 adds the
 live probes; until a pair passes them, call it a request, not a
 boundary. A profile governs what a process may do while it runs; it
 never makes a transition valid — scope, review and verification gates

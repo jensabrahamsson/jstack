@@ -35,6 +35,17 @@
     `--disable-web-tools`, agy is marked network-unenforced,
     `--binary` must be absolute (no PATH lookup), and codex always
     gets `-C` with the caller-set working directory documented.
+  - Round 3 hardening (fail closed): caller `--settings` is refused
+    for every profile and vendor (file or inline), the validator gone;
+    jstack embeds generated settings inline, except the verified
+    heartbeat-proven claude `observe` form whose
+    `<state-dir>/settings.json` is read back and checked equal to
+    `heartbeat.claude_settings` before the label is granted (missing
+    or weakened file: `unproven`, inline JSON). Wrapper git test
+    commands (`env`, assignments, `sh -c`) refuse, with the sandbox
+    `.git` deny documented as the boundary; rule-metacharacter checks
+    cover `jstack_python`/`jstack_cli` and resolved paths; the limits
+    field is now `network_expressed`, not `network_enforced`.
 - **Machine-readable mandate and mandate lamp (T6).**
   - A graph may carry an optional top-level `mandate` object (`until`
     with timezone, optional `delivery_boundary`, optional
