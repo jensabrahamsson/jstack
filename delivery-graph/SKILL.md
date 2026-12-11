@@ -130,6 +130,7 @@ from the repo root).
 | `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
 | `jstack msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
+| `jstack agent argv\|profiles` | Agent profiles (below): compile one profile+vendor pair to its exact argv, or refuse it with exit 1. Writes nothing, never touches the plan, starts no agent |
 | `jstack cockpit [--port 7654] [--runs-dir DIR]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and writes nothing |
 | `jstack cockpit --all [--registry FILE] [--port 7654]` | Machine-wide cockpit: one server on the one port for every project in the registry — air-traffic-control overview at `/` (worst lamp per project), one cockpit per project at `/p/<registry-id>/` with a project switcher, shared account quota fetched once, git serialised across projects. `--html FILE` with `--all` exports the overview page. `--registry FILE` alone also enters machine-wide mode (it implies `--all`) |
 | `jstack project register [PLAN] [--name NAME]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
@@ -323,6 +324,47 @@ when absent or invalid, green when valid, amber within 24 hours of
 the end, red when expired. The mandate end and the heartbeat expiry
 are shown separately, in text and in value, never filled from each
 other.
+
+**Agent profiles.** `jstack agent argv --profile P --vendor V
+[--binary ABS] [--prompt T] [--worktree DIR] [--model M]
+[--allow-commit] [--test-command C ...] [--json]` compiles one
+(profile, vendor) pair to the exact headless argv in `agents.py`, or
+refuses it (exit 1, reason named, nothing written) when the pair's
+limits cannot be expressed with flags that vendor's CLI actually
+offers. `jstack agent profiles` prints the whole matrix. A worktree
+is not a sandbox: a linked worktree shares the common `.git` and the
+process runs as the same OS user, so only the vendor argv below is a
+boundary, and only where it is proven. Profiles are fixed in code:
+`observe` (the heartbeat's watch-and-report boundary; writes nothing
+the gates rely on), `read` (read the worktree, never write files),
+`review` (read, plus the named test commands only; never write code
+or `.git`), and `build` (write only inside the own worktree; tests
+allowed). Every profile declares network off in T7. `build` writes
+the shared `.git` (commit on the own branch) only with an explicit
+`--allow-commit`, and the compiled output then says so in words
+(`commit: explicitly allowed`); codex, muse and agy cannot deny
+`.git` writes separately, so a no-commit `build` for them is refused
+rather than quietly committing. Named test commands under `review`
+compile only for claude (a per-command Bash allow rule); the other
+vendors have no named-command flag, so `review` with test commands
+refuses for them. No profile ever compiles a permission-bypass flag
+(`--dangerously-*`, `--yolo`, `--disable-sandbox`,
+`--disable-approval`, `danger-full-access`, `bypassPermissions`):
+`read` and `observe` can never produce one, and the finished argv is
+audited against the banned list for every profile. The vendor binary
+must be an absolute path (`--binary`, or resolved once to an absolute
+path); argv[0] is never a bare PATH lookup. `--json` also returns the
+registry note (`profile`, `argv0`, `argv_origin`) for `jstack run
+register --profile/--argv0`. **Enforcement is unproven in T7**: every
+pair is labelled `unproven` in code and in this text, and
+`live_probed` is false throughout, except claude `observe`, whose
+construction (dontAsk, heartbeat tool rules, sandbox settings with no
+network and `.git` writes denied) is copied from the heartbeat that
+already runs it — still not a live probe of the profile. T8 adds the
+live probes; until a pair passes them, call it a request, not a
+boundary. A profile governs what a process may do while it runs; it
+never makes a transition valid — scope, review and verification gates
+still decide what counts.
 
 **Projects registry and machine-wide cockpit.** `jstack project
 register|list|unregister` maintains `~/.local/share/jstack/projects.json`

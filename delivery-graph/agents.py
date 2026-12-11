@@ -341,6 +341,7 @@ def _compile_claude(profile, binary, prompt, worktree, allow_commit,
             writable = []
         elif profile == "review":
             allowed = ["Read(./**)"] + ["Bash(%s:*)" % c for c in test_commands]
+            denied += ["Edit", "Write", "NotebookEdit"]
             writable = []
         else:  # build
             allowed = ["Read(./**)"]

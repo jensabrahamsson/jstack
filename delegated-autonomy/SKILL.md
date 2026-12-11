@@ -161,6 +161,22 @@ since replaced.
   `jstack heartbeat uninstall` keeps the state dir (pinned code, settings,
   logs); add `--purge` to delete it. On Linux, install fails fast when bubblewrap
   or socat is missing (the claude sandbox needs both).
+- **Agent profiles: compile the argv, or refuse the run.** Before
+  starting any agent CLI headlessly, compile its profile with
+  `jstack agent argv --profile observe|read|review|build --vendor
+  claude|codex|muse|agy --binary <absolute path>` (see delivery-graph,
+  Agent profiles). Each pair either prints the exact argv to run or
+  refuses with a reason and exit 1; a refusal writes nothing and the
+  run does not start. A worktree is not a sandbox — a linked worktree
+  shares the common `.git` and the agent runs as your OS user — so
+  brief discipline ("stay in your worktree") is a convention, not a
+  boundary. `read` and `observe` never compile a permission-bypass
+  flag; `build` commits only with an explicit `--allow-commit`, which
+  the output then states in words. Every profile pair is labelled
+  unproven until the T8 live probes pass (claude `observe` reuses the
+  heartbeat construction above); never describe an unproven pair as
+  sandboxed, enforced or isolated. Profiles govern the process while
+  it runs; they never satisfy a gate.
 - **Resume rule.** On start or resume, run `jstack heartbeat status`
   before scheduling anything. If one is installed, do not install another;
   reinstalling is idempotent and updates the existing job in place.
@@ -643,7 +659,11 @@ trust:
 - Know each CLI's sandbox limits before you brief it. Some cannot commit
   inside linked worktrees: then the builder leaves its changes
   uncommitted and the coordinator inspects and commits them. Record the
-  limit in the plan so the next brief already accounts for it.
+  limit in the plan so the next brief already accounts for it. Compile
+  the profile first (`jstack agent argv`, above): if the vendor cannot
+  express the boundary you need — for example a no-commit build, or
+  review limited to named test commands — the compile refuses, and
+  that refusal is the limit to record, not a warning to run past.
 - Record each CLI's quota alongside the AI routing, and queue work when
   it runs out instead of rerouting to a model the operator banned.
 - Keep every report they produce as an unverified lead until you have

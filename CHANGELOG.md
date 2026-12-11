@@ -3,6 +3,28 @@
 ## Unreleased
 
 ### Added
+- **Agent profiles compiled to vendor argv (T7).**
+  - `delivery-graph/agents.py` compiles each (`observe`, `read`,
+    `review`, `build`) x (`claude`, `codex`, `muse`, `agy`) pair to an
+    exact headless argv from flags verified against the installed
+    CLIs' `--help`, or refuses it with a named reason (exit 1, writes
+    nothing). `local` refuses for every profile: it is a registry
+    label, not a CLI.
+  - `jstack agent argv|profiles` exposes the compiler. The vendor
+    binary must be an absolute path, and the finished argv is audited
+    so no profile — `read` and `observe` above all — ever carries a
+    permission-bypass flag (`--dangerously-*`, `--yolo`,
+    `--disable-sandbox`, `danger-full-access`, ...).
+  - `build` may write the shared `.git` only with an explicit
+    `--allow-commit`, and the output then says `commit: explicitly
+    allowed`. Vendors that cannot deny `.git` writes separately
+    (codex, muse, agy) refuse a no-commit build; `review` with named
+    test commands compiles only for claude, the others having no
+    named-command flag.
+  - Nothing is live-probed in T7: every pair is labelled `unproven`
+    (`live_probed: false`) except claude `observe`, which reuses the
+    heartbeat's proven construction. T8 adds the probes. The skill
+    texts no longer imply that a worktree is a sandbox.
 - **Machine-readable mandate and mandate lamp (T6).**
   - A graph may carry an optional top-level `mandate` object (`until`
     with timezone, optional `delivery_boundary`, optional
