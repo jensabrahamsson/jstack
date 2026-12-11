@@ -1067,15 +1067,24 @@ def _project_task(task, git_info):
     for ver in _as_list(task.get("verifications")):
         if not isinstance(ver, dict):
             continue
-        cli_run = ver.get("kind") == "cli-run" or ver.get("attested") is False
+        # A record is shown as CLI-run only when it passes full
+        # cli-run validation in jstack_cli; a claimed cli-run record
+        # that fails validation is shown as invalid, never CLI-run.
+        cli_mod = _cli()
+        if cli_mod is not None:
+            kind_label = cli_mod.verification_kind_label(ver)
+        elif ver.get("kind") == "cli-run" or ver.get("attested") is False:
+            kind_label = "cli-run"
+        else:
+            kind_label = "attested"
         verifications.append({
             "command": _clean_str(ver.get("command")),
             "result": _clean_str(ver.get("result")),
             "revision": _clean_str(ver.get("revision")),
             "environment": _clean_str(ver.get("environment")),
             "criteria": [c for c in _as_list(ver.get("criteria")) if isinstance(c, str)],
-            "attested": not cli_run,
-            "kind": "cli-run" if cli_run else "attested",
+            "attested": kind_label == "attested",
+            "kind": kind_label,
             "exit_code": ver.get("exit_code")
             if isinstance(ver.get("exit_code"), int)
             and not isinstance(ver.get("exit_code"), bool) else None,
@@ -2535,7 +2544,7 @@ function panelEvidence(p){
   const ev = p.tasks.filter(t=>t.review||(t.verifications||[]).length||t.landed||t.repair).map(t=>{
     const bits=[];
     if(t.review) bits.push("Review: "+t.review.verdict+" på "+t.review.sha+" av "+t.review.reviewer+(t.real_tip&&t.review.sha!==t.real_tip?" — INAKTUELL, spetsen är "+t.real_tip:""));
-    (t.verifications||[]).forEach(v=>bits.push((v.attested===false?"Verifiering (CLI-körd): ":"Verifiering (intygad): ")+v.command+" → "+v.result+" på "+v.revision+" · kriterier "+(v.criteria||[]).join(", ")+" · "+(v.environment||"")+(v.exit_code!=null?" · exitkod "+v.exit_code:"")+(v.output_sha256?" · sha256 "+String(v.output_sha256).slice(0,12)+"…":"")));
+    (t.verifications||[]).forEach(v=>bits.push((v.kind==="invalid"?"Verifiering (ogiltig): ":v.attested===false?"Verifiering (CLI-körd): ":"Verifiering (intygad): ")+v.command+" → "+v.result+" på "+v.revision+" · kriterier "+(v.criteria||[]).join(", ")+" · "+(v.environment||"")+(v.exit_code!=null?" · exitkod "+v.exit_code:"")+(v.output_sha256?" · sha256 "+String(v.output_sha256).slice(0,12)+"…":"")));
     if(t.landed) bits.push("Landad: "+t.landed.tip_sha+" → "+t.landed.landing_sha);
     if(t.repair) bits.push("Reparation: försök "+(t.repair.attempts||[]).map(a=>a.n+"="+a.result).join(", ")+" av max "+t.repair.max_attempts);
     return '<tr class="clickable" data-task="'+esc(t.id)+'"><td><strong>'+esc(t.id)+"</strong></td><td>"+bits.map(esc).join("<br>")+"</td></tr>";
@@ -2639,7 +2648,7 @@ function drawerTask(id){
      (stale?'<div class="notice warn mt8">◆ Reviewn är inaktuell: den gäller '+esc(t.review.sha)+" men branchens verkliga spets är "+esc(t.real_tip)+". Beviset täcker inte den kod som skulle landa.</div>":"")
      : '<div class="notice">□ Ingen review registrerad.</div>')+"</section>" +
    '<section><h3>Verifieringar <span class="faint">(intygade eller CLI-körda; cockpiten kör aldrig själv)</span></h3>'+((t.verifications||[]).length?
-     t.verifications.map(v=>'<code class="cmd">'+esc(v.command||"")+"</code><dl class='kv'><dt>Källa</dt><dd>"+esc(v.attested===false?"CLI-körd verification":"intygad (attested)")+"</dd><dt>Resultat</dt><dd>"+esc(v.result||"okänt")+"</dd><dt>Revision</dt><dd class='mono'>"+esc(v.revision||"—")+"</dd><dt>Miljö</dt><dd>"+esc(v.environment||"okänt")+"</dd><dt>Täckta kriterier</dt><dd>"+esc((v.criteria||[]).join(", "))+"</dd>"+(v.exit_code!=null?"<dt>Exitkod</dt><dd>"+esc(String(v.exit_code))+"</dd>":"")+(v.output_sha256?"<dt>Utdata-SHA256</dt><dd class='mono'>"+esc(v.output_sha256)+"</dd>":"")+"</dl>").join("")
+     t.verifications.map(v=>'<code class="cmd">'+esc(v.command||"")+"</code><dl class='kv'><dt>Källa</dt><dd>"+esc(v.kind==="invalid"?"ogiltig (invalid) verification":v.attested===false?"CLI-körd verification":"intygad (attested)")+"</dd><dt>Resultat</dt><dd>"+esc(v.result||"okänt")+"</dd><dt>Revision</dt><dd class='mono'>"+esc(v.revision||"—")+"</dd><dt>Miljö</dt><dd>"+esc(v.environment||"okänt")+"</dd><dt>Täckta kriterier</dt><dd>"+esc((v.criteria||[]).join(", "))+"</dd>"+(v.exit_code!=null?"<dt>Exitkod</dt><dd>"+esc(String(v.exit_code))+"</dd>":"")+(v.output_sha256?"<dt>Utdata-SHA256</dt><dd class='mono'>"+esc(v.output_sha256)+"</dd>":"")+"</dl>").join("")
      :'<div class="notice">□ Inga verifieringar registrerade.</div>')+"</section>" +
    (t.repair?'<section><h3>Reparation</h3><p class="muted">Max '+esc(String(t.repair.max_attempts??"okänt"))+" försök: "+(t.repair.attempts||[]).map(a=>"försök "+esc(String(a.n??"?"))+" = "+esc(a.result||"okänt")).join(", ")+".</p></section>":"") +
    (t.landed?'<section><h3>Landning</h3><dl class="kv"><dt>Uppgiftsspets</dt><dd class="mono">'+esc(t.landed.tip_sha||"—")+"</dd><dt>Landnings-SHA</dt><dd class='mono'>"+esc(t.landed.landing_sha||"—")+"</dd></dl></section>":"") +

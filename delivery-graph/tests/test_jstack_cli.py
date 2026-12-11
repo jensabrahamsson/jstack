@@ -1228,6 +1228,226 @@ class RunVerification(TempDir):
         self.assertNotIn("<b>check</b>", page)
         self.assertNotIn("style=", proj["verifications"][0]["command"])
 
+    def test_command_editing_tracked_file_during_run_never_passes(self):
+        # Round 2 major: a command that edits a tracked file during
+        # the run must not produce a pass at the pre-run HEAD.
+        code, out = self.run_verification(
+            sys.executable, "-c",
+            "open('f.txt', 'a').write('edited during run\\n'); print('edited')")
+        self.assertEqual(code, 1, out)
+        self.assertIn("worktree changed during run", out)
+        recs = self.records()
+        self.assertTrue(recs)
+        self.assertEqual(recs[-1]["result"], "fail")
+        self.assertNotIn("pass", [r["result"] for r in recs])
+
+    def test_command_committing_during_run_never_passes(self):
+        # Round 2 major: a command that commits during the run moves
+        # HEAD, so the run must record a failure, never a pass.
+        code, out = self.run_verification(
+            sys.executable, "-c",
+            "import subprocess; open('f.txt', 'a').write('committed during run\\n');"
+            " subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@t',"
+            " 'commit', '-q', '-am', 'during'], check=True); print('committed')")
+        self.assertEqual(code, 1, out)
+        self.assertIn("worktree changed during run", out)
+        recs = self.records()
+        self.assertEqual(recs[-1]["result"], "fail")
+        self.assertNotIn("pass", [r["result"] for r in recs])
+
+    def test_exec_failure_is_clean_refusal_not_traceback(self):
+        # Round 2 minor 1: an executable whose interpreter is missing
+        # raises FileNotFoundError at exec; that is a clean refusal.
+        badinterp = os.path.join(self.dir, "badinterp.sh")
+        with open(badinterp, "w") as handle:
+            handle.write("#!/nonexistent-jstack-interpreter\nprint(1)\n")
+        os.chmod(badinterp, 0o755)
+        before = self.plan_bytes()
+        code, out = self.run_verification(badinterp)
+        self.assertEqual(code, 1, out)
+        self.assertIn("error:", out)
+        self.assertEqual(self.plan_bytes(), before)
+
+    def test_huge_timeout_is_clean_refusal_not_traceback(self):
+        # Round 2 minor 1: --timeout 1e308 overflows subprocess
+        # timeout handling; validation must refuse it cleanly.
+        before = self.plan_bytes()
+        code, out = self.run_verification(sys.executable, "-c", "print(1)",
+                                          timeout="1e308")
+        self.assertEqual(code, 1, out)
+        self.assertIn("error:", out)
+        self.assertEqual(self.plan_bytes(), before)
+
+    def test_validate_requires_every_cli_run_field_and_time_order(self):
+        # Round 2 minor 2: validate requires every field the CLI
+        # writes for a cli-run record, and ended_at >= started_at.
+        code, _ = self.run_verification(sys.executable, "-c", "print(1)")
+        self.assertEqual(code, 0)
+        (rec,) = self.records()
+        for field in ("argv", "output_tail", "output_bytes",
+                      "timeout_seconds", "timed_out", "exit_code",
+                      "started_at", "ended_at"):
+            bad = dict(rec)
+            del bad[field]
+            errs = jc.validate(graph(task("T1", verifications=[bad])))
+            self.assertTrue(any(field in e and "missing" in e for e in errs),
+                            (field, errs))
+        started = jc._parse_iso(rec["started_at"])
+        import datetime as _dt
+        bad = dict(rec, ended_at=(started - _dt.timedelta(days=1)).isoformat())
+        errs = jc.validate(graph(task("T1", verifications=[bad])))
+        self.assertTrue(any("ended_at" in e and "started_at" in e for e in errs), errs)
+
+    def test_invalid_cli_run_shown_as_invalid_not_cli_run(self):
+        # Round 2 minor 3: a hand-flipped cli-run record that fails
+        # full validation is shown as invalid, not CLI-run, in both
+        # render and the cockpit.
+        import cockpit
+        code, _ = self.run_verification(sys.executable, "-c", "print(1)")
+        self.assertEqual(code, 0)
+        (rec,) = self.records()
+        bad = dict(rec)
+        del bad["argv"]
+        g = graph(task("T1", verifications=[bad]))
+        rendered = jc.render_status(g)
+        self.assertIn("(invalid)", rendered)
+        self.assertNotIn("(cli-run)", rendered)
+        proj = cockpit._project_task(g["tasks"][0], {})
+        self.assertEqual(proj["verifications"][0]["kind"], "invalid")
+        snap = {"tasks": [proj], "project": {"name": "t"}, "timeline": [],
+                "generated_at": "2026-12-11T00:00:00+00:00", "mode": "single",
+                "poll_seconds": 10, "sources": {}, "warnings": {},
+                "validation_errors": [], "errors": []}
+        page = cockpit.render_html(snap, static=True)
+        self.assertIn("Verifiering (ogiltig): ", page)
+        self.assertIn("ogiltig (invalid)", page)
+
+    def test_refuses_worktree_from_other_repo(self):
+        # Round 2 minor 4: the recorded worktree must belong to the
+        # --repo repository (same git common dir).
+        other = os.path.join(self.dir, "other-repo")
+        os.makedirs(other)
+        git(other, "init", "-q", "-b", "main")
+        with open(os.path.join(other, "g.txt"), "w") as handle:
+            handle.write("other\n")
+        git(other, "add", ".")
+        git(other, "commit", "-q", "-m", "other")
+        before = self.plan_bytes()
+        code, out = run_cli("--plan", self.plan, "--repo", other,
+                            "run-verification", "T1", "--criteria", "AC1",
+                            "--lock-dir", self.lock_dir, "--",
+                            sys.executable, "-c", "print(1)")
+        self.assertEqual(code, 1, out)
+        self.assertIn("error:", out)
+        self.assertEqual(self.plan_bytes(), before)
+
+    def test_refuses_when_git_status_fails(self):
+        # Round 2 minor 4: a failing git status refuses (fail closed).
+        before = self.plan_bytes()
+        orig = jc.run_git
+
+        def fake(repo, *a):
+            if a and a[0] == "status":
+                return (1, "")
+            return orig(repo, *a)
+
+        with unittest.mock.patch.object(jc, "run_git", fake):
+            code, out = self.run_verification(sys.executable, "-c", "print(1)")
+        self.assertEqual(code, 1, out)
+        self.assertIn("git status", out)
+        self.assertEqual(self.plan_bytes(), before)
+
+    def test_machine_lock_refuses_different_project_run(self):
+        # Round 2 minor 5 / T10-AC3: two different projects (two
+        # plans, two repos) sharing one lock directory never run at
+        # the same time.
+        import subprocess as sp
+        import time as _time
+        repo2 = os.path.join(self.dir, "repo2")
+        os.makedirs(repo2)
+        git(repo2, "init", "-q", "-b", "main")
+        with open(os.path.join(repo2, "f2.txt"), "w") as handle:
+            handle.write("base2\n")
+        git(repo2, "add", ".")
+        git(repo2, "commit", "-q", "-m", "base2")
+        head2 = git(repo2, "rev-parse", "HEAD")
+        proj2_dir = os.path.join(self.dir, "proj2")
+        os.makedirs(proj2_dir)
+        t2 = task("T2", status="in_progress", branch="main",
+                  base_sha=head2, tip_sha=head2, worktree=repo2)
+        plan2 = write_plan(proj2_dir, graph(t2))
+        script = os.path.join(SKILL, "jstack_cli.py")
+        env = dict(os.environ)
+        env["HOME"] = self.dir
+        marker = os.path.join(self.dir, "second-project-ran")
+        first = sp.Popen(
+            [sys.executable, script, "--plan", self.plan, "--repo", self.repo,
+             "run-verification", "T1", "--criteria", "AC1",
+             "--lock-dir", self.lock_dir, "--",
+             sys.executable, "-c", "import time; time.sleep(2); print('first')"],
+            stdout=sp.PIPE, stderr=sp.STDOUT, text=True, env=env)
+        try:
+            holder = os.path.join(self.lock_dir, "heavy-lock.json")
+            deadline = _time.time() + 10
+            while not os.path.exists(holder) and _time.time() < deadline:
+                _time.sleep(0.05)
+            self.assertTrue(os.path.exists(holder), "first run never took the lock")
+            with open(plan2, "rb") as handle:
+                before2 = handle.read()
+            code, out = run_cli(
+                "--plan", plan2, "--repo", repo2, "run-verification", "T2",
+                "--criteria", "AC1", "--lock-dir", self.lock_dir,
+                "--lock-timeout", "0", "--",
+                sys.executable, "-c", "open(%r, 'w').write('ran')" % marker)
+            self.assertEqual(code, 1, out)
+            self.assertIn("heavy-work lock", out)
+            self.assertFalse(os.path.exists(marker))
+            with open(plan2, "rb") as handle:
+                self.assertEqual(handle.read(), before2)
+        finally:
+            out, _ = first.communicate(timeout=30)
+        self.assertEqual(first.returncode, 0, out)
+
+    def test_signal_killed_command_records_fail(self):
+        code, out = self.run_verification(
+            sys.executable, "-c",
+            "import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
+        self.assertEqual(code, 1, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["result"], "fail")
+        self.assertEqual(rec["exit_code"], -9)
+
+    def test_lock_released_after_timeout(self):
+        code, _ = self.run_verification(
+            sys.executable, "-c", "import time; time.sleep(5)", timeout=1)
+        self.assertEqual(code, 1)
+        holder = os.path.join(self.lock_dir, "heavy-lock.json")
+        self.assertFalse(os.path.exists(holder))
+        code, out = self.run_verification(sys.executable, "-c", "print(2)")
+        self.assertEqual(code, 0, out)
+
+    def test_large_output_hash_tail_bounded(self):
+        # Round 2 minor 7: streaming still hashes the full output
+        # while only the bounded tail is kept.
+        import hashlib
+        code, out = self.run_verification(
+            sys.executable, "-c", "print('x' * 300000)")
+        self.assertEqual(code, 0, out)
+        (rec,) = self.records()
+        expected = ("x" * 300000 + "\n").encode()
+        self.assertEqual(rec["output_sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertEqual(rec["output_bytes"], len(expected))
+        self.assertLessEqual(len(rec["output_tail"]), 1024)
+
+    def test_subcommand_finder_anchors_on_subcommand_position(self):
+        # Round 2 nit: the run-verification token scan keys on the
+        # subcommand position, not any token in argv.
+        self.assertEqual(
+            jc._subcommand_index(["--plan", "run-verification", "validate"]), 2)
+        self.assertEqual(
+            jc._subcommand_index(["--plan", "p", "--repo=r", "run-verification", "T1"]), 3)
+        self.assertIsNone(jc._subcommand_index(["--plan", "p"]))
+
 
 class RepairSeconds(unittest.TestCase):
     def timed(self, seconds, max_seconds=60):

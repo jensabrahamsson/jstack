@@ -74,6 +74,7 @@ import subprocess
 import sys
 import shutil
 import tempfile
+import threading
 
 import heartbeat
 
@@ -528,6 +529,17 @@ def scopes_overlap(a, b):
 
 OUTPUT_TAIL_LIMIT = 1024
 RUN_VERIFICATION_DEFAULT_TIMEOUT = 600.0
+# Sane upper bound for --timeout / --lock-timeout (one day). Values
+# such as 1e308 are finite but overflow subprocess timeout handling;
+# they refuse in _run_verification_errors before anything runs.
+RUN_VERIFICATION_MAX_TIMEOUT = 86400.0
+# Fields the CLI itself writes for every cli-run record. validate
+# requires all of them (presence, not truthiness: exit_code may be
+# null, output_tail may be empty) on any record claiming cli-run.
+CLI_RUN_FIELDS = ("command", "argv", "result", "revision", "environment",
+                  "criteria", "attested", "kind", "exit_code", "started_at",
+                  "ended_at", "timeout_seconds", "timed_out",
+                  "output_sha256", "output_bytes", "output_tail")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # The only parent variables a CLI-run verification inherits. Everything
@@ -546,8 +558,18 @@ def is_cli_run_verification(ver):
     return ver.get("kind") == "cli-run" or ver.get("attested") is False
 
 
+def is_valid_cli_run_verification(ver):
+    """True only for a claimed cli-run record passing full cli-run
+    validation (every builder field present and consistent). Display
+    uses this so a hand-flipped record is never shown as CLI-run."""
+    return (is_cli_run_verification(ver)
+            and not _verification_kind_errors("task", 0, ver))
+
+
 def verification_kind_label(ver):
-    return "cli-run" if is_cli_run_verification(ver) else "attested"
+    if not is_cli_run_verification(ver):
+        return "attested"
+    return "cli-run" if is_valid_cli_run_verification(ver) else "invalid"
 
 
 def _verification_kind_errors(tid, i, ver):
@@ -560,13 +582,14 @@ def _verification_kind_errors(tid, i, ver):
     if attested is not None and not isinstance(attested, bool):
         errors.append("%s attested must be a boolean" % prefix)
     if is_cli_run_verification(ver):
+        for field in CLI_RUN_FIELDS:
+            if field not in ver:
+                errors.append("%s cli-run record missing %s" % (prefix, field))
         if attested is True:
             errors.append("%s is cli-run but attested is true" % prefix)
         if kind == "attested" and attested is False:
             errors.append("%s kind attested contradicts attested false" % prefix)
-        if "exit_code" not in ver:
-            errors.append("%s cli-run record missing exit_code" % prefix)
-        else:
+        if "exit_code" in ver:
             code = ver.get("exit_code")
             if code is not None and (not isinstance(code, int) or isinstance(code, bool)):
                 errors.append("%s exit_code must be an integer or null" % prefix)
@@ -578,27 +601,48 @@ def _verification_kind_errors(tid, i, ver):
                               % (prefix, code))
         if ver.get("timed_out") and ver.get("result") == "pass":
             errors.append("%s cli-run pass cannot be a timed-out run" % prefix)
+        if ver.get("timed_out") is True and ver.get("exit_code") is not None \
+                and "exit_code" in ver:
+            errors.append("%s timed-out cli-run record must have a null exit_code"
+                          % prefix)
         if "timed_out" in ver and not isinstance(ver.get("timed_out"), bool):
             errors.append("%s timed_out must be a boolean" % prefix)
         digest = ver.get("output_sha256")
-        if not digest:
+        if "output_sha256" in ver and not digest:
             errors.append("%s cli-run record missing output_sha256" % prefix)
-        elif not isinstance(digest, str) or not SHA256_RE.match(digest):
+        elif digest and (not isinstance(digest, str) or not SHA256_RE.match(digest)):
             errors.append("%s output_sha256 must be 64 hex characters" % prefix)
+        parsed_times = {}
         for field in ("started_at", "ended_at"):
+            if field not in ver:
+                continue
             if not ver.get(field):
                 errors.append("%s cli-run record missing %s" % (prefix, field))
             elif _parse_iso(ver[field]) is None:
                 errors.append("%s %s is not an ISO timestamp" % (prefix, field))
-        argv = ver.get("argv")
-        if argv is not None and (not isinstance(argv, list) or not argv
-                                 or not all(isinstance(a, str) and a for a in argv)):
-            errors.append("%s argv must be a non-empty list of strings" % prefix)
-        tail = ver.get("output_tail")
-        if tail is not None and not isinstance(tail, str):
+            else:
+                parsed_times[field] = _parse_iso(ver[field])
+        if ("started_at" in parsed_times and "ended_at" in parsed_times
+                and parsed_times["ended_at"] < parsed_times["started_at"]):
+            errors.append("%s ended_at is before started_at" % prefix)
+        if "argv" in ver:
+            argv = ver.get("argv")
+            if not isinstance(argv, list) or not argv \
+                    or not all(isinstance(a, str) and a for a in argv):
+                errors.append("%s argv must be a non-empty list of strings" % prefix)
+        if "output_tail" in ver and not isinstance(ver.get("output_tail"), str):
             errors.append("%s output_tail must be a string" % prefix)
-    elif kind == "cli-run":
-        errors.append("%s kind is cli-run but attested is not false" % prefix)
+        if "output_bytes" in ver:
+            size = ver.get("output_bytes")
+            if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                errors.append("%s output_bytes must be a non-negative integer" % prefix)
+        if "timeout_seconds" in ver:
+            limit = ver.get("timeout_seconds")
+            if not isinstance(limit, (int, float)) or isinstance(limit, bool) \
+                    or not math.isfinite(limit) or limit <= 0 \
+                    or limit > RUN_VERIFICATION_MAX_TIMEOUT:
+                errors.append("%s timeout_seconds must be a positive finite number "
+                              "not exceeding %s" % (prefix, RUN_VERIFICATION_MAX_TIMEOUT))
     return errors
 
 
@@ -644,26 +688,100 @@ def _worktree_head(worktree):
     return head if _valid_sha(head) else None
 
 
+def _git_common_dir(path):
+    """Realpath of `git rev-parse --git-common-dir` for path, or None."""
+    got = run_git(path, "rev-parse", "--git-common-dir")
+    if not got or got[0] != 0 or not got[1].strip():
+        return None
+    common = got[1].strip()
+    if not os.path.isabs(common):
+        common = os.path.join(path, common)
+    return os.path.realpath(common)
+
+
+def _worktree_changed_reason(worktree, expected_head):
+    """Post-run recheck: a reason string when HEAD moved, the tree is
+    dirty, or either check could not be made; None when the worktree
+    still is exactly the clean tree at expected_head."""
+    head_now = _worktree_head(worktree)
+    if not head_now:
+        return ("worktree changed during run: HEAD is no longer readable "
+                "(was %s)" % expected_head)
+    if head_now != expected_head:
+        return ("worktree changed during run: HEAD moved from %s to %s"
+                % (expected_head, head_now))
+    status = run_git(worktree, "status", "--porcelain")
+    if not status or status[0] != 0:
+        return "worktree changed during run: git status failed after the run"
+    if status[1].strip():
+        return ("worktree changed during run: worktree is dirty "
+                "(uncommitted changes after the run)")
+    return None
+
+
 def _run_verification_record(args, task, worktree, head, env, secrets):
-    """Run the argv in the worktree and build the record (no writes)."""
+    """Run the argv in the worktree and build the record (no writes).
+
+    Output is streamed chunk by chunk into the SHA-256 and a bounded
+    tail buffer, so memory use does not grow with output size while
+    both locks are held. Exec failures (OSError such as
+    FileNotFoundError/PermissionError, OverflowError from a huge
+    timeout, ValueError) propagate to the caller, which refuses
+    cleanly and writes nothing.
+    """
     argv = list(args.cmd)
+    timeout_value = float(args.timeout)
     started = datetime.datetime.now(datetime.timezone.utc)
+    hasher = hashlib.sha256()
+    tail_bytes = bytearray()
+    total = [0]
+
+    def drain(stream):
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total[0] += len(chunk)
+            tail_bytes.extend(chunk)
+            if len(tail_bytes) > 16384:
+                del tail_bytes[:-16384]
+
+    proc = subprocess.Popen(
+        argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False)
+    reader = threading.Thread(target=drain, args=(proc.stdout,),
+                              daemon=True)
+    reader.start()
     timed_out = False
     try:
-        proc = subprocess.run(
-            argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=float(args.timeout), shell=False)
-        raw = proc.stdout or b""
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired as exc:
-        raw = exc.output or b""
-        exit_code = None
+        exit_code = proc.wait(timeout=timeout_value)
+    except subprocess.TimeoutExpired:
         timed_out = True
+        exit_code = None
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    reader.join(timeout=5)
+    if reader.is_alive():
+        try:
+            proc.stdout.close()
+        except (OSError, ValueError):
+            pass
+        reader.join(timeout=5)
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except (OSError, ValueError):
+            pass
     ended = datetime.datetime.now(datetime.timezone.utc)
-    text = raw.decode("utf-8", errors="replace")
+    text = bytes(tail_bytes).decode("utf-8", errors="replace")
     tail = _scrub_secrets(text[-OUTPUT_TAIL_LIMIT:], secrets)
-    timeout_value = float(args.timeout)
     record = {
         "command": shlex.join(argv),
         "argv": argv,
@@ -679,8 +797,8 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
         "ended_at": ended.isoformat(),
         "timeout_seconds": timeout_value,
         "timed_out": timed_out,
-        "output_sha256": hashlib.sha256(raw).hexdigest(),
-        "output_bytes": len(raw),
+        "output_sha256": hasher.hexdigest(),
+        "output_bytes": total[0],
         "output_tail": tail,
     }
     return record
@@ -1265,9 +1383,12 @@ def _run_verification_errors(args, task, repo):
         except (TypeError, ValueError, OverflowError):
             number = None
         if number is None or isinstance(value, bool) or not math.isfinite(number) \
+                or number > RUN_VERIFICATION_MAX_TIMEOUT \
                 or (number < 0 if allow_zero else number <= 0):
-            errors.append("%s: --%s must be a %sfinite number of seconds, not %r"
-                          % (tid, label, "non-negative " if allow_zero else "positive ", value))
+            errors.append("%s: --%s must be a %sfinite number of seconds not "
+                          "exceeding %s, not %r"
+                          % (tid, label, "non-negative " if allow_zero else "positive ",
+                             RUN_VERIFICATION_MAX_TIMEOUT, value))
     env, secrets, env_errors = _clean_run_env(getattr(args, "env", None))
     errors.extend("%s: %s" % (tid, e) for e in env_errors)
     if errors:
@@ -1287,12 +1408,24 @@ def _run_verification_errors(args, task, repo):
         errors.append("%s: recorded worktree %s is not the top of its git worktree"
                       % (tid, raw_worktree))
         return errors, None, None, env, secrets
+    repo_common = _git_common_dir(repo)
+    worktree_common = _git_common_dir(worktree)
+    if not repo_common or not worktree_common or repo_common != worktree_common:
+        errors.append("%s: recorded worktree %s does not belong to repo %s "
+                      "(git common directories differ or are unreadable)"
+                      % (tid, raw_worktree, repo))
+        return errors, None, None, env, secrets
     head = _worktree_head(worktree)
     if not head:
         errors.append("%s: worktree %s has no HEAD commit to verify" % (tid, raw_worktree))
         return errors, None, None, env, secrets
     status = run_git(worktree, "status", "--porcelain")
-    if status and status[0] == 0 and status[1].strip():
+    if not status or status[0] != 0:
+        errors.append("%s: could not check git status in worktree %s "
+                      "(git status failed); refusing to run"
+                      % (tid, raw_worktree))
+        return errors, None, None, env, secrets
+    if status[1].strip():
         errors.append("%s: worktree %s is dirty (uncommitted changes); a verification "
                       "recorded at HEAD %s would not describe the code actually run"
                       % (tid, raw_worktree, head))
@@ -1324,7 +1457,23 @@ def _run_run_verification(args, text, graph, task, repo):
     errors, worktree, head, env, secrets = _run_verification_errors(args, task, repo)
     if errors:
         return report_errors(errors)
-    record = _run_verification_record(args, task, worktree, head, env, secrets)
+    try:
+        record = _run_verification_record(args, task, worktree, head, env, secrets)
+    except (OSError, OverflowError, ValueError) as exc:
+        # FileNotFoundError, PermissionError, other OSError and
+        # OverflowError (huge timeouts) are clean refusals: an
+        # `error:` line, exit 1, nothing written.
+        print("error: %s: could not execute command %r: %s"
+              % (task["id"], list(getattr(args, "cmd", None) or []), exc))
+        return 1
+    # Re-check HEAD and cleanliness after the run, still inside both
+    # locks: a pass may only bind code that was HEAD and clean for
+    # the whole run. A moved HEAD or dirty tree records a failure
+    # (never a pass) with the reason.
+    changed_reason = _worktree_changed_reason(worktree, head)
+    if changed_reason:
+        record["result"] = "fail"
+        record["failure_reason"] = changed_reason
     verifications = task.get("verifications")
     if not isinstance(verifications, list):
         verifications = task["verifications"] = []
@@ -1334,6 +1483,9 @@ def _run_run_verification(args, text, graph, task, repo):
           % (task["id"], record["result"], record["revision"],
              record["exit_code"] if record["exit_code"] is not None else "timeout",
              record["output_sha256"]))
+    if changed_reason:
+        print("error: %s: %s; verification recorded as fail, never pass"
+              % (task["id"], changed_reason))
     return 0 if record["result"] == "pass" else 1
 
 
@@ -1588,6 +1740,31 @@ def _rollback_created_worktree(repo, branch, resolved_worktree,
         if _branch_ref_head(repo, branch) is not None:
             failures.append("branch %s remains" % branch)
     return failures
+
+
+def _subcommand_index(argv):
+    """Index of the subcommand token in argv, or None.
+
+    Global options come first: --plan/--repo take a separate value,
+    `--opt=value` forms stand alone, and any other dash token is a
+    flag. The first positional token is the subcommand. This anchors
+    the run-verification token scan to the subcommand position so a
+    `run-verification` word elsewhere (an option value, a task id,
+    a command argument) is never mistaken for the subcommand.
+    """
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return None
+        if token in ("--plan", "--repo"):
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return index
+    return None
 
 
 def _join_dash_float_values(argv):
@@ -1853,10 +2030,10 @@ def main(argv=None):
     heartbeat.add_parsers(sub)
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     run_verification_cmd = None
-    if "run-verification" in raw_argv:
-        after = raw_argv.index("run-verification")
-        if "--" in raw_argv[after + 1:]:
-            sep = raw_argv.index("--", after + 1)
+    sub_index = _subcommand_index(raw_argv)
+    if sub_index is not None and raw_argv[sub_index] == "run-verification":
+        if "--" in raw_argv[sub_index + 1:]:
+            sep = raw_argv.index("--", sub_index + 1)
             run_verification_cmd = raw_argv[sep + 1:]
             raw_argv = raw_argv[:sep]
     args = parser.parse_args(_join_dash_float_values(raw_argv))
