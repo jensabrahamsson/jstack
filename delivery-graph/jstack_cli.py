@@ -1334,7 +1334,7 @@ def main(argv=None):
     argv_p.add_argument("--test-command", action="append", default=[], help="named test command for review/build (repeatable)")
     argv_p.add_argument("--state-dir", default=None, help="claude only: heartbeat state dir for the sandbox deny list; must be outside the worktree, never defaults to it")
     argv_p.add_argument("--log", default=None, help="claude observe only: heartbeat log path (the one file it may edit)")
-    argv_p.add_argument("--settings", default=None, help="claude observe only: settings file or inline JSON; must equal or strictly strengthen the heartbeat sandbox settings, refused everywhere else")
+    argv_p.add_argument("--settings", default=None, help="refused for every profile and vendor: jstack generates the Claude sandbox settings itself and embeds them inline")
     argv_p.add_argument("--json", action="store_true", dest="as_json")
     agent_sub.add_parser("profiles", help="list every profile+vendor pair as compiled argv or a refusal reason")
     heartbeat.add_parsers(sub)

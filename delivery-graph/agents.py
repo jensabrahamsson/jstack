@@ -13,8 +13,10 @@ written) is refused, never silently widened.
 Nothing here is live-probed: T8 adds the probes.  Every compiled pair
 is therefore labelled ``unproven`` except Claude ``observe`` compiled
 through ``heartbeat.agent_command`` itself, with an explicit state dir
-outside the worktree and no model or caller-settings override, which
-is byte-identical to the heartbeat argv for the same inputs.
+outside the worktree, no model override, and a verified
+``<state_dir>/settings.json`` file whose JSON equals
+``heartbeat.claude_settings(worktree, state_dir)``; that one form is
+byte-identical to the heartbeat argv for the same inputs.
 ``live_probed`` is False for every pair in T7, that one included.
 Unproven is not a warning to ignore: it means the argv asks the vendor
 for a boundary jstack has not yet attacked and verified.
@@ -36,16 +38,28 @@ Hard rules baked in here:
   writes while allowing worktree writes (codex, muse, agy) refuse a
   no-commit build instead of quietly permitting commits.
 - Compilation writes nothing: refusals and successes alike leave the
-  filesystem untouched (Claude sandbox settings travel inline as a
-  ``--settings`` JSON string).  A caller-supplied ``--settings`` is
-  refused for ``read``, ``review`` and ``build``; for Claude
-  ``observe`` it is read and must equal or strictly strengthen the
-  heartbeat sandbox settings, or the compile is refused.
+  filesystem untouched.  A caller-supplied ``--settings`` is refused
+  for every profile and every vendor, in file form and inline form
+  alike: jstack generates the Claude sandbox settings itself and
+  embeds them inline as validated JSON, never as a path to a file
+  that can change after compilation.  The one exception is the
+  heartbeat-proven Claude ``observe`` form, which keeps the exact
+  heartbeat argv pointing at ``<state_dir>/settings.json`` only after
+  that file has been read and verified against
+  ``heartbeat.claude_settings`` (see M2 in the module history); every
+  other state-dir observe form replaces that path with the generated
+  JSON inline and is labelled ``unproven``.
 - The prompt is never placed where the vendor CLI can parse it as a
   flag: a prompt starting with ``-`` is refused for every vendor (no
   vendor ``--help`` here proves a ``--`` separator), and a codex
   prompt whose first word is a codex subcommand (``review``,
   ``resume``, ``fork``, ``help``) is refused as well.
+- The git-verb check on named test commands is a convenience, not a
+  boundary: it refuses plain and wrapper (``env``, leading
+  assignment, ``sh -c``) git mutations so an obvious commit cannot be
+  named as a test, but a determined wrapper can evade any name check.
+  The boundary is the Claude sandbox ``.git`` deny in the generated
+  settings, not this check.
 - ``state_dir`` never defaults to the worktree (that would deny
   writes to the whole worktree); for non-heartbeat profiles no state
   dir is passed unless the caller names one outside the worktree.
@@ -238,10 +252,49 @@ class CompiledAgent:
         return shlex.join(self.argv)
 
 
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_WRAPPERS = ("sh", "bash", "zsh")
+
+
+def _unwrap_command(words):
+    """Strip simple wrappers (leading ``VAR=x`` assignments, ``env``,
+    and a shell ``-c``) so the wrapped command is visible.  This is a
+    convenience scan, not a boundary: only these plain forms are
+    unwrapped, and the Claude sandbox ``.git`` deny is the boundary."""
+    words = list(words)
+    while words:
+        head = words[0]
+        if _ASSIGNMENT.match(head):
+            words = words[1:]
+            continue
+        base = os.path.basename(head)
+        if base == "env":
+            words = words[1:]
+            # Skip env's own flags and assignments (``env -i FOO=x``,
+            # ``env -u NAME git ...``); a flag taking a separate value
+            # word (``-u``, ``--unset``, ``-C``) skips that word too.
+            while words and (_ASSIGNMENT.match(words[0])
+                             or words[0].startswith("-")):
+                flag = words[0]
+                words = words[1:]
+                if "=" not in flag and flag in ("-u", "--unset", "-C"):
+                    words = words[1:]
+            continue
+        if base in _SHELL_WRAPPERS and len(words) > 1 \
+                and words[1] == "-c":
+            words = words[2:]
+            continue
+        break
+    return words
+
+
 def _git_verb(words):
     """The git verb in a command, or None.  Detected by basename of the
     first word (``/usr/bin/git`` counts) with git global options
-    skipped (``git -C . commit``, ``git --git-dir=x commit``)."""
+    skipped (``git -C . commit``, ``git --git-dir=x commit``), after
+    unwrapping ``env``, leading assignments and ``sh -c``.  A
+    convenience check only, not a boundary (see module docstring)."""
+    words = _unwrap_command(words)
     if not words or os.path.basename(words[0]) != "git":
         return None
     index = 1
@@ -271,7 +324,9 @@ def _check_test_commands(profile, test_commands):
         if verb in _TEST_GIT_BANNED:
             raise AgentProfileError(
                 "refused: test command %r is a git %s; the %s profile "
-                "never writes .git" % (command, verb, profile))
+                "never writes .git (this name check is a convenience, "
+                "not a boundary; the Claude sandbox .git deny is)"
+                % (command, verb, profile))
         commands.append(stripped)
     return commands
 
@@ -350,67 +405,39 @@ def _heartbeat_settings(worktree, state_dir):
     return settings
 
 
-def _settings_equal_or_strengthen(expected, candidate, where):
-    """Validate caller ``--settings`` for Claude observe: the candidate
-    must equal the heartbeat sandbox settings or strictly strengthen
-    them (sandbox on, fail closed, no unsandboxed commands, no network
-    domains, denyWrite a superset, writes outside workdirs blocked).
-    Anything weaker, missing or unparsable is refused."""
-    if not isinstance(candidate, dict):
+def _refuse_caller_settings(settings_path):
+    """Refuse any caller-supplied ``--settings`` (file or inline), for
+    every profile and vendor.  There is no merge or strengthen route:
+    jstack generates the settings itself and embeds them inline."""
+    if settings_path:
         raise AgentProfileError(
-            "refused: caller --settings from %s is not a JSON object; "
-            "only settings equal to or stronger than the heartbeat "
-            "sandbox settings are accepted" % where)
-    if candidate == expected:
-        return
-    try:
-        sandbox = candidate["sandbox"]
-        wanted = expected["sandbox"]
-        ok = (sandbox.get("enabled") is True
-              and sandbox.get("allowUnsandboxedCommands") is False
-              and sandbox.get("failIfUnavailable") is True
-              and sandbox.get("network", {}).get("allowedDomains") == []
-              and set(wanted["filesystem"]["denyWrite"])
-              <= set(sandbox.get("filesystem", {}).get("denyWrite") or ())
-              and candidate.get("permissions", {}).get(
-                  "blockWritesOutsideWorkingDirectories") is True)
-    except (KeyError, TypeError, AttributeError):
-        ok = False
-    if not ok:
-        raise AgentProfileError(
-            "refused: caller --settings from %s weakens or differs "
-            "from the heartbeat sandbox settings (sandbox must stay "
-            "enabled, fail closed, with allowedDomains [] and the "
-            "heartbeat denyWrite list intact); a caller settings "
-            "value can never turn the sandbox off" % where)
+            "refused: caller-supplied --settings %r; jstack generates "
+            "the Claude sandbox settings itself and embeds them inline "
+            "as validated JSON, so no caller settings value (file or "
+            "inline) is accepted for any profile" % (settings_path,))
 
 
-def _load_caller_settings(settings_path, expected):
-    """Read (file form) or parse (inline JSON form) caller settings
-    and validate them against ``expected``.  Returns the replacement
-    ``--settings`` argv value (the path for a file, the JSON string
-    for inline input)."""
-    text = settings_path.strip() if isinstance(settings_path, str) else ""
-    if text.startswith("{"):
-        try:
-            candidate = json.loads(text)
-        except ValueError:
-            raise AgentProfileError(
-                "refused: caller --settings is not valid JSON and not "
-                "a readable settings file")
-        _settings_equal_or_strengthen(expected, candidate, "inline --settings")
-        return text
+def _heartbeat_file_verified(worktree, state):
+    """True only when ``<state>/settings.json`` exists, parses as JSON
+    and is JSON-equal to ``heartbeat.claude_settings(worktree, state)``.
+    Returns (verified, reason).  A missing, unreadable, unparsable or
+    weakened file is never verified."""
+    path = os.path.join(state, "settings.json")
+    expected = heartbeat.claude_settings(worktree, state)
     try:
-        with open(settings_path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
             candidate = json.load(handle)
-    except (OSError, ValueError) as exc:
-        raise AgentProfileError(
-            "refused: caller --settings file %r cannot be read as "
-            "JSON (%s); only the heartbeat settings or a strictly "
-            "stronger file are accepted" % (settings_path, exc))
-    _settings_equal_or_strengthen(expected, candidate,
-                                  "settings file %r" % settings_path)
-    return settings_path
+    except OSError as exc:
+        return False, ("settings file %s cannot be read (%s)"
+                       % (path, exc))
+    except ValueError as exc:
+        return False, ("settings file %s is not valid JSON (%s)"
+                       % (path, exc))
+    if candidate != expected:
+        return False, ("settings file %s differs from "
+                       "heartbeat.claude_settings(worktree, state_dir)"
+                       % path)
+    return True, "verified"
 
 
 def _claude_settings(worktree, state_dir, profile, allow_commit):
@@ -455,13 +482,18 @@ def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
                             plan, log, jstack_python, jstack_cli,
                             settings_path):
     """Claude ``observe`` by calling ``heartbeat.agent_command``
-    directly, so the argv is byte-identical to the heartbeat argv for
-    the same inputs.  ``heartbeat-proven`` is granted only when that
+    directly.  ``heartbeat-proven`` is granted only when that exact
     construction is returned unchanged: an explicit state dir outside
-    the worktree, no model and no caller-settings override.  A model
-    or a validated caller ``--settings`` (equal or strictly stronger
-    than the heartbeat settings) still compiles, labelled unproven.
-    Relative plan/log paths anchor at the worktree, not the cwd."""
+    the worktree, no model override, and ``<state_dir>/settings.json``
+    read back and verified JSON-equal to
+    ``heartbeat.claude_settings(worktree, state_dir)``.  Every other
+    form is ``unproven`` and, when a state dir makes the heartbeat argv
+    point at a settings file path, that path is replaced with the
+    generated settings embedded inline as JSON, so no unverified file
+    can widen the run.  Any caller ``--settings`` refuses outright.
+    Relative plan/log paths anchor at the worktree, not the cwd; a
+    relative ``state_dir`` anchors at the cwd (``os.path.abspath``)."""
+    _refuse_caller_settings(settings_path)
     warnings = []
     state = os.path.abspath(state_dir) if state_dir else ""
     plan_arg = plan or "PLAN.md"
@@ -470,6 +502,13 @@ def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
     log_arg = None
     if log:
         log_arg = log if os.path.isabs(log) else os.path.join(worktree, log)
+    # Every path that lands inside a heartbeat Bash/tool rule is
+    # metacharacter-checked on its resolved form (m2).
+    _check_rule_path("plan", os.path.abspath(plan_arg))
+    _check_rule_path("log", os.path.abspath(log_arg) if log_arg else None)
+    _check_rule_path("state_dir", state or None)
+    _check_rule_path("jstack_python", jstack_python)
+    _check_rule_path("jstack_cli", jstack_cli)
     argv = heartbeat.agent_command(
         "claude", prompt, False,
         cli=jstack_cli or os.path.join(
@@ -477,32 +516,40 @@ def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
         python=jstack_python or sys.executable,
         plan=plan_arg, state_dir=state, agent_bin=binary, log=log_arg)
     writable = [os.path.abspath(log_arg)] if log_arg else []
-    proven = bool(state) and not model and not settings_path
+    verified, verify_reason = (False, "no state dir given")
+    if state and model:
+        verify_reason = "model override present"
+    if state and not model:
+        verified, verify_reason = _heartbeat_file_verified(worktree, state)
+    proven = bool(state) and not model and verified
     if model:
         at = argv.index("--allowedTools")
         argv = argv[:at] + ["--model", model] + argv[at:]
-    if settings_path:
-        expected = _heartbeat_settings(worktree, state or "")
-        value = _load_caller_settings(settings_path, expected)
-        if "--settings" in argv:
-            argv[argv.index("--settings") + 1] = value
-        else:
-            at = argv.index("--allowedTools")
-            argv = argv[:at] + ["--settings", value] + argv[at:]
+    if state and not proven and "--settings" in argv:
+        # Fail closed: never leave the argv pointing at a settings file
+        # jstack has not verified (missing, weakened, differing, or a
+        # model override changing the construction).  Embed the
+        # generated settings inline instead.
+        argv[argv.index("--settings") + 1] = json.dumps(
+            _heartbeat_settings(worktree, state))
     if proven:
         return argv, writable, "heartbeat-proven", "heartbeat", warnings
     warnings.append(UNPROVEN_NOTE)
     warnings.append(
-        "claude observe here is not the exact heartbeat construction "
-        "(explicit state dir outside the worktree, no model and no "
-        "caller --settings override required), so it is labelled "
-        "unproven, not heartbeat-proven.")
+        "claude observe here is not the verified heartbeat construction "
+        "(explicit state dir outside the worktree, no model override, "
+        "and <state_dir>/settings.json verified equal to "
+        "heartbeat.claude_settings required; here: %s), so it is "
+        "labelled unproven, not heartbeat-proven, and any settings file "
+        "path is replaced with generated inline JSON."
+        % verify_reason)
     return argv, writable, "unproven", "heartbeat-model", warnings
 
 
 def _compile_claude(profile, binary, prompt, worktree, allow_commit,
                     test_commands, model, state_dir, plan, log,
                     jstack_python, jstack_cli, settings_path):
+    _refuse_caller_settings(settings_path)
     warnings = []
     if profile == "observe":
         return _compile_claude_observe(
@@ -620,7 +667,7 @@ def _compile_agy(profile, binary, prompt, worktree, allow_commit, model):
                 "agy network-off is NOT enforced: no flag in "
                 "`agy --help` expresses a network limit, so the "
                 "declared network=False limit is unenforced for agy "
-                "pairs (see limits.network_enforced=False).",
+                "pairs (see limits.network_expressed=False).",
                 "agy has no worktree flag: the caller must run this "
                 "argv with its working directory inside the worktree."]
     argv = [binary]
@@ -658,11 +705,13 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
     flag), and a codex prompt whose first word is a codex subcommand
     is refused.  ``allow_commit`` is meaningful only for ``build`` and
     must be passed explicitly: it is what permits shared-.git writes.
-    Vendor-irrelevant options (``--settings``/``--log``/``--state-dir``
-    for non-Claude vendors, ``--log`` outside Claude ``observe`` and
-    ``--settings`` outside Claude ``observe``) are refused, never
-    silently ignored.  ``state_dir`` must, when given, be outside the
-    worktree; it never defaults to the worktree.
+    A caller-supplied ``--settings`` (file or inline JSON) is refused
+    for every profile and vendor.  Vendor-irrelevant options
+    (``--log``/``--state-dir`` for non-Claude vendors, ``--log``
+    outside Claude ``observe``) are refused, never silently ignored.
+    ``state_dir`` must, when given, be outside the worktree; it never
+    defaults to the worktree.  A relative ``state_dir`` anchors at the
+    cwd, while relative plan/log paths anchor at the worktree.
     """
     if not isinstance(prompt, str) or "\x00" in prompt:
         raise AgentProfileError("prompt must be a string without NUL bytes")
@@ -677,9 +726,10 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
             "refused: prompt %r starts with the codex subcommand %r; "
             "codex would run that subcommand instead of taking the "
             "prompt" % (prompt, prompt.split()[0]))
+    # B1 (fail closed): no caller settings value, for any pair.
+    _refuse_caller_settings(settings_path)
     if vendor != "claude":
-        for label, value in (("--settings", settings_path),
-                             ("--log", log),
+        for label, value in (("--log", log),
                              ("--state-dir", state_dir),
                              ("jstack_python", jstack_python),
                              ("jstack_cli", jstack_cli)):
@@ -689,12 +739,6 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
                     "irrelevant to vendor %s; refusing it instead of "
                     "silently ignoring it" % (label, vendor))
     elif profile != "observe":
-        if settings_path:
-            raise AgentProfileError(
-                "refused: caller --settings on profile %s; only "
-                "Claude observe accepts a caller settings value, and "
-                "only when it equals or strictly strengthens the "
-                "heartbeat sandbox settings" % profile)
         if log:
             raise AgentProfileError(
                 "refused: --log on profile %s; only Claude observe "
@@ -731,6 +775,22 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
         _check_rule_path("log", log)
         _check_rule_path("state_dir", state_dir)
         _check_rule_path("worktree", worktree)
+        # m2: jstack_python/jstack_cli flow into heartbeat Bash rules,
+        # and the resolved absolute plan/log/state paths are what the
+        # rules actually carry, so every one is checked too.  Relative
+        # plan/log anchor at the worktree; a relative state_dir anchors
+        # at the cwd.
+        _check_rule_path("jstack_python", jstack_python)
+        _check_rule_path("jstack_cli", jstack_cli)
+        resolved_plan = plan if (plan and os.path.isabs(plan)) \
+            else os.path.join(worktree, plan or "PLAN.md")
+        _check_rule_path("plan", os.path.abspath(resolved_plan))
+        if log:
+            resolved_log = log if os.path.isabs(log) \
+                else os.path.join(worktree, log)
+            _check_rule_path("log", os.path.abspath(resolved_log))
+        if state_dir:
+            _check_rule_path("state_dir", os.path.abspath(state_dir))
         argv, writable, enforcement, provenance, warnings = _compile_claude(
             profile, binary, prompt, worktree, allow_commit, test_commands,
             model, state_dir, plan, log, jstack_python, jstack_cli,
@@ -746,23 +806,25 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
             profile, binary, prompt, worktree, allow_commit, model)
     audit_argv(argv, profile)
     limits = _base_limits(profile, allow_commit, test_commands, writable)
+    # m3: network_expressed says only that a flag asks for the limit;
+    # nothing in T7 is live-probed as enforced until T8.
     if vendor == "muse":
         limits["network"] = False
         limits["network_mode"] = ("restricted (--sandbox-network), "
                                   "web tools disabled (--disable-web-tools)")
-        limits["network_enforced"] = True
+        limits["network_expressed"] = True
     elif vendor == "claude":
         limits["network_mode"] = "none (sandbox allowedDomains [])"
-        limits["network_enforced"] = True
+        limits["network_expressed"] = True
     elif vendor == "codex":
         limits["network_mode"] = "sandbox policy of -s mode (unprobed)"
-        limits["network_enforced"] = None  # expressed by -s, unprobed
+        limits["network_expressed"] = True  # expressed by -s, unprobed
     else:
         # Declared network=False, but no agy flag expresses it: the
         # claim next to the limit is that it is NOT enforced.
         limits["network_mode"] = ("NOT enforced for agy: no agy flag "
                                   "expresses network-off in T7 (unprobed)")
-        limits["network_enforced"] = False
+        limits["network_expressed"] = False
     return CompiledAgent(profile, vendor, binary, argv, limits,
                          enforcement, provenance, warnings,
                          working_directory=worktree)
@@ -786,7 +848,9 @@ def matrix(binary_for=None):
                     allow_commit=(profile == "build"),
                     # Canonical Claude observe: the heartbeat form with
                     # an explicit state dir outside the (default cwd)
-                    # worktree, so the row is the proven construction.
+                    # worktree.  The placeholder state file does not
+                    # exist, so this row is unproven (never proven for
+                    # a placeholder path) and its settings are inline.
                     state_dir=("/path/to/claude-state"
                                if (profile, vendor) == ("observe", "claude")
                                else None))
