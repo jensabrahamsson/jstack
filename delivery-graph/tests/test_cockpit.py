@@ -465,6 +465,18 @@ class TestUnknownStates(CockpitCase):
         for lamp_id in ("restart", "review", "worktrees", "questions"):
             self.assertEqual(lamp(snap, lamp_id)["level"], "unknown", lamp_id)
 
+    def test_agents_lamp_unknown_when_plan_fails_with_live_run(self):
+        """Minor 3: a live run cannot make agents green when the
+        plan (and so task truth) failed to load."""
+        plan = os.path.join(self.tmp, "BROKEN.md")
+        with open(plan, "w", encoding="utf-8") as fh:
+            fh.write("# Broken plan\n\nno jstack-graph block here\n")
+        runs.write_run(self.runs_dir, run_record())
+        snap = self.collector(plan, pid_alive=lambda pid: True).snapshot()
+        self.assertTrue(snap["plan_error"])
+        self.assertEqual(snap["runs"][0]["liveness"], "live")
+        self.assertEqual(lamp(snap, "agents")["level"], "unknown")
+
     def test_missing_git_lamps_unknown(self):
         self.runner.git_head_rc = 1
         graph = make_graph(task(
@@ -581,6 +593,22 @@ class TestNoLeaks(CockpitCase):
             "2026-12-11T09:30:00+00:00 outcome=ok exit=0 sha=%s mode=active" % HEAD_SHA,
             '2026-12-11T09:31:00+00:00 finding="%s"' % SECRET])
         return self.collector(plan, pid_alive=lambda pid: True).snapshot()
+
+    def test_page_has_no_inline_style_attributes(self):
+        """Minor 1: a CSP nonce permits a style element, never a
+        style attribute, so all page styling lives in classes in
+        the nonce'd stylesheet (dynamic values included)."""
+        snap = self._leak_snapshot()
+        page = cockpit.render_html(snap)
+        for blob in (page, cockpit._PAGE_JS, cockpit._PAGE_CSS):
+            self.assertNotIn('style="', blob)
+            self.assertNotIn("style='", blob)
+            self.assertNotIn("setAttribute('style'", blob)
+            self.assertNotIn('setAttribute("style"', blob)
+        # The dynamic tick heights and timeline colours survive as
+        # classes in the nonce'd stylesheet.
+        self.assertIn(".sched .tick.bad{height:26px", cockpit._PAGE_CSS)
+        self.assertIn("dot-'+(e.kind===", cockpit._PAGE_JS)
 
     def test_html_escapes_plan_text(self):
         snap = self._leak_snapshot()
