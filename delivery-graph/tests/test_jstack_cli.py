@@ -577,15 +577,22 @@ class GitChecks(TempDir):
         merged, reason = jc.is_merged(t, repo)
         self.assertTrue(merged, reason)
         self.assertIn("squash", reason)
-        for candidate in (head, landing):
-            merged, reason = jc.is_merged(t, repo, candidate_sha=candidate)
-            self.assertTrue(merged, reason)
-            g = graph(t, candidate_sha=candidate)
-            self.assertEqual(jc.transition_errors(g, t, "done", repo), [], candidate)
+        # A tied candidate (the tip itself) keeps the done gate green.
+        g = graph(t, candidate_sha=head)
+        self.assertEqual(jc.transition_errors(g, t, "done", repo), [])
+        # Round 2 (B1): candidate = landing is untied, so the done gate
+        # refuses it even though tip-tree equality alone proves the
+        # landing. A candidate can never substitute for tip containment.
+        g = graph(t, candidate_sha=landing)
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("untied candidate" in e for e in errs), errs)
 
-    def test_squash_tree_equals_candidate_after_main_advances(self):
-        # The landing tree differs from the tip tree because main moved,
-        # but equals an integration candidate carrying the same tree.
+    def test_squash_tree_equals_untied_candidate_refused(self):
+        # Round 2 (B1): the landing tree differs from the tip tree
+        # because main moved, and the cherry-pick candidate carries
+        # only a copy of the tip, so the tip is not an ancestor of the
+        # candidate. The candidate is untied and, with no candidate
+        # fallback in is_merged, cannot prove the landing.
         repo = self.make_repo()
         base = git(repo, "rev-parse", "HEAD")
         head = self.branch_with_commit(repo, "feat/t1")
@@ -601,11 +608,15 @@ class GitChecks(TempDir):
         git(repo, "branch", "-D", "feat/t1")
         t = task("T1", status="verified", branch="feat/t1", base_sha=base,
                  landed={"tip_sha": head, "landing_sha": landing})
-        self.assertFalse(jc.is_merged(t, repo)[0])
-        merged, reason = jc.is_merged(t, repo, candidate_sha=candidate)
-        self.assertTrue(merged, reason)
+        merged, reason = jc.is_merged(t, repo)
+        self.assertFalse(merged, reason)
+        self.assertIn("tree differs from the tip tree", reason)
+        self.assertNotIn("candidate", reason)
         g = graph(t, candidate_sha=candidate)
-        self.assertEqual(jc.transition_errors(g, t, "done", repo), [])
+        self.assertTrue(any("untied candidate" in e
+                            for e in jc.done_landing_tree_errors(g, t, repo)))
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("not landed" in e for e in errs), errs)
 
     def test_deleted_branch_squash_with_differing_tree_fails_closed(self):
         # T11-AC1 (deleted-branch half): no tree equality and no tip
@@ -625,7 +636,7 @@ class GitChecks(TempDir):
         t = task("T1", status="verified", branch="feat/t1", base_sha=base,
                  verifications=[ver],
                  landed={"tip_sha": head, "landing_sha": landing})
-        merged, reason = jc.is_merged(t, repo, candidate_sha=head)
+        merged, reason = jc.is_merged(t, repo)
         self.assertFalse(merged)
         self.assertIn("not contained in landing", reason)
         self.assertIn("tree differs", reason)
@@ -717,6 +728,134 @@ class GitChecks(TempDir):
         # Uppercase candidate spelling is the same commit.
         g = graph(t, candidate_sha=head.upper())
         self.assertEqual(jc.transition_errors(g, t, "done", repo), [])
+
+    def test_unrelated_landing_as_candidate_refused(self):
+        # Round 2 (B1) scenario 1: the tip adds t1.txt, the landing is
+        # an unrelated main commit that lacks it, the branch is
+        # deleted, and the candidate is set to the landing itself.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "-b", "feat/t1")
+        with open(os.path.join(repo, "t1.txt"), "w") as handle:
+            handle.write("t1\n")
+        git(repo, "add", "t1.txt")
+        git(repo, "commit", "-q", "-m", "t1")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        landing = self._advance_main(repo, "other.txt")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 landed={"tip_sha": head, "landing_sha": landing})
+        g = graph(t, candidate_sha=landing)
+        self.assertTrue(any("untied candidate" in e
+                            for e in jc.done_landing_tree_errors(g, t, repo)))
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("not landed" in e for e in errs), errs)
+        self.assertFalse(jc.is_merged(t, repo)[0])
+
+    def test_candidate_with_only_other_task_refused(self):
+        # Round 2 (B1) scenario 2: the candidate contains only T2 and
+        # the landing is a squash of that candidate, so T1's file is
+        # absent from the landing. T1 must not ride on T2's candidate.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "-b", "feat/t1")
+        with open(os.path.join(repo, "t1.txt"), "w") as handle:
+            handle.write("t1\n")
+        git(repo, "add", "t1.txt")
+        git(repo, "commit", "-q", "-m", "t1")
+        h1 = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "checkout", "-q", "-b", "feat/t2")
+        with open(os.path.join(repo, "t2.txt"), "w") as handle:
+            handle.write("t2\n")
+        git(repo, "add", "t2.txt")
+        git(repo, "commit", "-q", "-m", "t2")
+        candidate = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        landing = self.squash(repo, "feat/t2", "land t2")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 landed={"tip_sha": h1, "landing_sha": landing})
+        g = graph(t, candidate_sha=candidate)
+        self.assertTrue(any("untied candidate" in e
+                            for e in jc.done_landing_tree_errors(g, t, repo)))
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("not landed" in e for e in errs), errs)
+        self.assertFalse(jc.is_merged(t, repo)[0])
+
+    def test_differing_tree_squash_candidate_equals_landing_refused(self):
+        # Round 2 (B1) scenario 3: a differing-tree squash must stay
+        # refused even when the candidate is set to the landing.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--squash", "feat/t1")
+        with open(os.path.join(repo, "extra.txt"), "w") as handle:
+            handle.write("not in tip\n")
+        git(repo, "add", "extra.txt")
+        git(repo, "commit", "-q", "-m", "squash plus extra")
+        landing = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 landed={"tip_sha": head, "landing_sha": landing})
+        g = graph(t, candidate_sha=landing)
+        self.assertTrue(any("untied candidate" in e
+                            for e in jc.done_landing_tree_errors(g, t, repo)))
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("not landed" in e for e in errs), errs)
+        merged, reason = jc.is_merged(t, repo)
+        self.assertFalse(merged, reason)
+        self.assertIn("tree differs from the tip tree", reason)
+        self.assertNotIn("candidate", reason)
+
+    def test_candidate_not_building_on_recorded_base_refused(self):
+        # Round 2 (B1): containing the tip is not enough; the
+        # candidate must also build on the recorded base.
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        recorded_base = self._advance_main(repo, "main.txt")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "merge t1")
+        landing = git(repo, "rev-parse", "HEAD")
+        t = task("T1", status="verified", branch="feat/t1",
+                 base_sha=recorded_base, tip_sha=head,
+                 verifications=[{"command": "pytest", "result": "pass",
+                                 "revision": landing, "environment": "local",
+                                 "criteria": ["AC1"]}],
+                 landed={"tip_sha": head, "landing_sha": landing})
+        g = graph(t, candidate_sha=head)
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("untied candidate" in e for e in errs), errs)
+        self.assertTrue(any("does not build on recorded base" in e
+                            for e in errs), errs)
+
+    def test_empty_tip_tree_equals_base_refused_on_squash_path(self):
+        # Round 2 (M2): an empty tip (tree equal to the base tree) must
+        # not match an empty landing by tree equality.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "-b", "feat/t1")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "empty")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "commit", "-q", "--allow-empty", "-m", "empty landing")
+        landing = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 landed={"tip_sha": head, "landing_sha": landing})
+        merged, reason = jc.is_merged(t, repo)
+        self.assertFalse(merged, reason)
+        self.assertIn("tip tree equals the base tree", reason)
+        self.assertNotIn("candidate", reason)
+
+    def test_commit_tree_rejects_tree_object_sha(self):
+        # Round 2 (N1): a tree object's own SHA must not resolve to a
+        # tree through _commit_tree; only commits do.
+        repo = self.make_repo()
+        head = git(repo, "rev-parse", "HEAD")
+        tree = git(repo, "rev-parse", "%s^{tree}" % head)
+        self.assertEqual(jc._commit_tree(repo, head), tree)
+        self.assertIsNone(jc._commit_tree(repo, tree))
 
     def test_done_refusal_writes_nothing_and_landing_run_verification_covers(self):
         # CLI level: a differing-tree done refusal writes nothing, and a

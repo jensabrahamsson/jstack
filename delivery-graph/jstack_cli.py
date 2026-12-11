@@ -993,7 +993,13 @@ def _commit_tree(repo, sha):
     """
     if not _valid_sha(sha):
         return None
-    got = run_git(repo, "rev-parse", "--verify", "%s^{tree}" % sha.lower())
+    got = run_git(repo, "rev-parse", "--verify", "%s^{commit}" % sha.lower())
+    if not got or got[0] != 0:
+        return None
+    commit = got[1].strip().lower()
+    if not _valid_sha(commit):
+        return None
+    got = run_git(repo, "rev-parse", "--verify", "%s^{tree}" % commit)
     if not got or got[0] != 0:
         return None
     tree = got[1].strip().lower()
@@ -1012,16 +1018,16 @@ def _trees_equal(repo, left_sha, right_sha):
     return left_tree == right_tree
 
 
-def is_merged(task, repo, target="main", candidate_sha=None):
+def is_merged(task, repo, target="main"):
     """Merged-ness per delegated-autonomy/reference/merged-branch-check.md.
 
     Returns (merged, reason). The landed record is primary evidence; git
     signals are a fallback heuristic. A branch with zero own commits is
-    never merged (it may be a fresh builder worktree). `candidate_sha`
-    (the graph candidate, when the caller has one) is a second tree
-    reference for a deleted-branch squash landing: the landing counts
-    when its tree equals the candidate's tree even if it differs from
-    the tip's tree. It never weakens the other landed-record guards.
+    never merged (it may be a fresh builder worktree). After the branch
+    is deleted, a squash landing counts only through tip-tree equality:
+    the tip's tree equals the landing's tree. No candidate tree may
+    substitute for tip containment here; the candidate tie is proved in
+    the done gate instead.
     """
     branch = task.get("branch")
     if not repo or not branch:
@@ -1047,17 +1053,23 @@ def is_merged(task, repo, target="main", candidate_sha=None):
         elif not _ancestor(repo, tip, landing):
             # Branch gone: the recorded tip is the only link to the task's work. A merge or
             # fast-forward landing contains it. A squash landing does not, so it counts only
-            # when its tree is exactly the tip's tree (or, when a candidate is supplied, the
-            # candidate's tree); any other landing fails closed here.
-            squash = _trees_equal(repo, tip, landing) is True
-            if not squash and candidate_sha is not None:
-                candidate = _norm(candidate_sha)
-                if _is_commit(repo, candidate):
-                    squash = _trees_equal(repo, candidate, landing) is True
+            # when its tree is exactly the tip's tree; any other landing fails closed here.
+            equal = _trees_equal(repo, tip, landing)
+            if equal is None:
+                return False, ("branch %s removed and tip %s is not contained in landing %s "
+                               "(cannot read the tip or landing tree; not contained "
+                               "in landing)" % (branch, tip, landing))
+            if equal:
+                if base and _trees_equal(repo, tip, base) is True:
+                    return False, ("branch %s removed and tip %s is not contained in landing %s "
+                                   "(tip tree equals the base tree, so the task has no "
+                                   "own changes; not contained in landing)"
+                                   % (branch, tip, landing))
+                squash = True
             if not squash:
                 return False, ("branch %s removed and tip %s is not contained in landing %s "
-                               "(squash landing tree differs from the tip tree and the "
-                               "candidate tree; not contained in landing)" % (branch, tip, landing))
+                               "(squash landing tree differs from the tip tree; "
+                               "not contained in landing)" % (branch, tip, landing))
         if _ancestor(repo, landing, target):
             if squash:
                 note = " (squash landing with the same tree; branch %s already removed)" % branch
@@ -1221,13 +1233,46 @@ def start_guard_errors(graph, task):
     return errors
 
 
+def _candidate_tie_error(repo, task, candidate):
+    """Why candidate is not tied to this task, or None when it is tied.
+
+    A candidate is tied only when it contains the recorded tip or the
+    reviewed SHA as an ancestor and builds on the recorded base. An
+    untied candidate can never substitute for tip containment or carry
+    verification to the landing.
+    """
+    landed = task.get("landed") if isinstance(task.get("landed"), dict) else {}
+    review = task.get("review") if isinstance(task.get("review"), dict) else {}
+    anchors = []
+    tip = _norm(landed.get("tip_sha") or task.get("tip_sha"))
+    if tip and _is_commit(repo, tip):
+        anchors.append(("recorded tip %s" % tip, tip))
+    reviewed = _norm(review.get("sha"))
+    if reviewed and reviewed != tip and _is_commit(repo, reviewed):
+        anchors.append(("reviewed SHA %s" % reviewed, reviewed))
+    if not anchors:
+        return ("no recorded tip or reviewed SHA in this repository "
+                "ties the candidate to this task")
+    if not any(_ancestor(repo, sha, candidate) for _label, sha in anchors):
+        return ("candidate does not contain %s as an ancestor"
+                % " or ".join(label for label, _sha in anchors))
+    base = _norm(task.get("base_sha"))
+    if base:
+        if not _is_commit(repo, base):
+            return "recorded base %r is not a commit in this repository" % (base,)
+        if not _ancestor(repo, base, candidate):
+            return "candidate does not build on recorded base %s" % base
+    return None
+
+
 def done_landing_tree_errors(graph, task, repo):
     """Candidate-tree proof for `verified -> done` (T11).
 
     The candidate's verifications carry to the landing only when the
-    landing tree is exactly the candidate tree. When the trees differ
-    the landing carries a different diff, so done needs passing
-    verifications at the landing revision itself (which
+    candidate is tied to this task and the landing tree is exactly the
+    candidate tree. An untied candidate is refused outright. When the
+    trees differ the landing carries a different diff, so done needs
+    passing verifications at the landing revision itself (which
     `run-verification` or `record-verification` can record). A plan
     with no candidate recorded keeps the pre-T11 behavior: no tree
     comparison is invented. A recorded candidate that is not a real
@@ -1243,6 +1288,12 @@ def done_landing_tree_errors(graph, task, repo):
     if not _is_commit(repo, candidate):
         return ["%s: verified -> done cannot compare trees: candidate_sha %r "
                 "is not a full SHA of a commit in this repository" % (tid, candidate_raw)]
+    tie_error = _candidate_tie_error(repo, task, candidate)
+    if tie_error:
+        return ["%s: verified -> done refuses untied candidate %s: %s; "
+                "a candidate is tied only when it contains the recorded "
+                "tip or reviewed SHA and builds on the recorded base"
+                % (tid, candidate, tie_error)]
     equal = _trees_equal(repo, candidate, landing)
     if equal is None:
         return ["%s: verified -> done cannot compare trees: candidate %s or "
@@ -1323,8 +1374,7 @@ def transition_errors(graph, task, new_status, repo):
         elif not repo:
             errors.append("%s: verified -> done needs a git repository to prove the landing" % tid)
         else:
-            merged, reason = is_merged(task, repo, delivery_branch(graph),
-                                       candidate_sha=graph.get("candidate_sha"))
+            merged, reason = is_merged(task, repo, delivery_branch(graph))
             if not merged:
                 errors.append("%s: not landed: %s" % (tid, reason))
             else:
@@ -2257,8 +2307,7 @@ def _run(args):
                           % (task["id"], review["sha"], head))
         if task.get("status") in ("integrated", "verified", "done"):
             target = integration_branch(graph, task) if task.get("status") != "done" else delivery_branch(graph)
-            merged, reason = is_merged(task, repo, target,
-                                       candidate_sha=graph.get("candidate_sha"))
+            merged, reason = is_merged(task, repo, target)
             print("%s: merged into %s: %s (%s)" % (task["id"], target, merged, reason))
             if not merged:
                 errors.append("%s: status %s but not merged into %s: %s"
