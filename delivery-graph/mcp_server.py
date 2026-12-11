@@ -178,3 +178,273 @@ TOOLS = [
 ]
 
 TOOLS_BY_NAME = {tool["name"]: tool for tool in TOOLS}
+
+
+def validate_arguments(tool, arguments):
+    """Return an error string, or None when arguments fit the tool."""
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return "arguments must be an object"
+    allowed = set(tool["args"])
+    for key in arguments:
+        if key not in allowed:
+            return "unknown argument %r for tool %s" % (key, tool["name"])
+    required_args = set(tool["inputSchema"].get("required") or ())
+    for key in tool["args"]:
+        kind = ARG_SPECS[key][0]
+        required = key in required_args
+        if key not in arguments or arguments[key] is None:
+            if required:
+                return "missing required argument %r for tool %s" % (key, tool["name"])
+            continue
+        value = arguments[key]
+        if kind == "boolean":
+            if not isinstance(value, bool):
+                return "argument %r for tool %s must be a boolean" % (key, tool["name"])
+        else:
+            if not isinstance(value, str) or not value:
+                return "argument %r for tool %s must be a non-empty string" % (
+                    key, tool["name"])
+            if value.startswith("-"):
+                return "argument %r for tool %s must not start with '-'" % (
+                    key, tool["name"])
+            if len(value) > 4096:
+                return "argument %r for tool %s is too long" % (key, tool["name"])
+    return None
+
+
+def build_cli_argv(tool_name, arguments, plan_path, repo):
+    """The exact CLI argv for one validated read tool call."""
+    argv = ["--plan", plan_path]
+    if repo:
+        argv += ["--repo", repo]
+    args = arguments or {}
+    if tool_name == "jstack_validate":
+        argv += ["validate"]
+    elif tool_name == "jstack_ready":
+        argv += ["ready"]
+    elif tool_name == "jstack_status":
+        argv += ["status"]
+    elif tool_name == "jstack_check":
+        argv += ["check", args["task"]]
+    elif tool_name == "jstack_run_list":
+        argv += ["run", "list"]
+        if args.get("task"):
+            argv += ["--task", args["task"]]
+        if args.get("live"):
+            argv += ["--live"]
+        if args.get("json"):
+            argv += ["--json"]
+        if args.get("runs_dir"):
+            argv += ["--runs-dir", args["runs_dir"]]
+    elif tool_name == "jstack_run_show":
+        argv += ["run", "show", args["run_id"]]
+        if args.get("json"):
+            argv += ["--json"]
+        if args.get("runs_dir"):
+            argv += ["--runs-dir", args["runs_dir"]]
+    elif tool_name == "jstack_project_list":
+        argv += ["project", "list"]
+        if args.get("json"):
+            argv += ["--json"]
+        if args.get("registry"):
+            argv += ["--registry", args["registry"]]
+    elif tool_name == "jstack_msg_list":
+        argv += ["msg", "list"]
+        if args.get("to"):
+            argv += ["--to", args["to"]]
+        if args.get("task"):
+            argv += ["--task", args["task"]]
+        if args.get("unacked"):
+            argv += ["--unacked"]
+        if args.get("json"):
+            argv += ["--json"]
+        if args.get("msg_dir"):
+            argv += ["--msg-dir", args["msg_dir"]]
+    elif tool_name == "jstack_msg_show":
+        argv += ["msg", "show", args["msg_id"]]
+        if args.get("json"):
+            argv += ["--json"]
+        if args.get("msg_dir"):
+            argv += ["--msg-dir", args["msg_dir"]]
+    return argv
+
+
+def run_cli(argv):
+    """Run the CLI in-process; return (exit code, combined text).
+
+    Capturing ``jstack_cli.main`` is the sharing mechanism: the MCP
+    text is the CLI text, byte for byte, including its error lines.
+    """
+    out = io.StringIO()
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = jstack_cli.main(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    text = out.getvalue()
+    extra = err.getvalue()
+    if extra:
+        text = text + extra if text else extra
+    return (code if isinstance(code, int) else 0), text
+
+
+def _result(request_id, result):
+    return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+
+def _error(request_id, code, message):
+    return {"jsonrpc": "2.0", "id": request_id,
+            "error": {"code": code, "message": message}}
+
+
+def handle_request(request, plan_path, repo, role):
+    """Handle one parsed JSON-RPC message; None means no response."""
+    if not isinstance(request, dict):
+        return _error(None, -32600, "invalid request: message must be an object")
+    if request.get("jsonrpc") != "2.0":
+        return _error(request.get("id"), -32600,
+                      "invalid request: jsonrpc must be \"2.0\"")
+    method = request.get("method")
+    if not isinstance(method, str) or not method:
+        return _error(request.get("id"), -32600,
+                      "invalid request: method must be a non-empty string")
+    if "id" not in request:
+        return None  # notification: never answered, whatever the method
+    request_id = request.get("id")
+    params = request.get("params")
+    if method == "initialize":
+        protocol = DEFAULT_PROTOCOL
+        if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str) \
+                and params["protocolVersion"]:
+            protocol = params["protocolVersion"]
+        return _result(request_id, {
+            "protocolVersion": protocol,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            "instructions": "Read-only jstack server (role %s). "
+                            "No write tools exist at any role." % role,
+        })
+    if method == "ping":
+        return _result(request_id, {})
+    if method == "tools/list":
+        tools = [{"name": t["name"], "description": t["description"],
+                  "inputSchema": t["inputSchema"]} for t in TOOLS]
+        return _result(request_id, {"tools": tools})
+    if method == "tools/call":
+        return _call_tool(request_id, params, plan_path, repo)
+    return _error(request_id, -32601, "method not found: %s" % method)
+
+
+def _call_tool(request_id, params, plan_path, repo):
+    if not isinstance(params, dict):
+        return _error(request_id, -32602, "invalid params: tools/call needs an object")
+    name = params.get("name")
+    if not isinstance(name, str) or not name:
+        return _error(request_id, -32602, "invalid params: tool name must be a string")
+    # The server-start role is never read from a tool call: a "role"
+    # argument is simply an unknown argument and is refused below for
+    # every tool, and unknown tools (every write tool among them) are
+    # refused here without touching the plan.
+    tool = TOOLS_BY_NAME.get(name)
+    if tool is None:
+        return _error(request_id, -32602, "unknown tool: %s" % name)
+    arguments = params.get("arguments")
+    problem = validate_arguments(tool, arguments)
+    if problem:
+        return _error(request_id, -32602, "invalid params: %s" % problem)
+    try:
+        code, text = run_cli(build_cli_argv(name, arguments or {}, plan_path, repo))
+    except Exception:
+        return _error(request_id, -32603, "internal error running tool %s" % name)
+    result = {
+        "content": [{"type": "text", "text": text}],
+        "isError": code != 0,
+    }
+    return _result(request_id, result)
+
+
+def _write_response(outstream, response):
+    line = json.dumps(response, ensure_ascii=False) + "\n"
+    try:
+        outstream.write(line.encode("utf-8"))
+    except TypeError:
+        outstream.write(line)
+    outstream.flush()
+
+
+def serve(plan_path="PLAN.md", repo=None, role=None, instream=None, outstream=None):
+    """Serve newline-delimited JSON-RPC on stdin/stdout until EOF.
+
+    The input line size is bounded by MAX_LINE_BYTES. An oversized
+    line is drained to its newline and answered with one structured
+    error, so the next line is read cleanly. Returns 0 at EOF.
+    """
+    role = normalize_role(role)
+    if instream is None:
+        instream = getattr(sys.stdin, "buffer", sys.stdin)
+    if outstream is None:
+        outstream = getattr(sys.stdout, "buffer", sys.stdout)
+    while True:
+        chunk = instream.readline(MAX_LINE_BYTES + 1)
+        if not chunk:
+            return 0
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        oversized = len(chunk) > MAX_LINE_BYTES
+        line = chunk.rstrip(b"\r\n")
+        if oversized or not chunk.endswith(b"\n"):
+            # A chunk without a newline is either a final line at EOF
+            # (short enough to process) or one piece of an oversized
+            # line (drain the rest before answering).
+            while not chunk.endswith(b"\n"):
+                more = instream.readline(MAX_LINE_BYTES + 1)
+                if not more:
+                    break
+                if isinstance(more, str):
+                    more = more.encode("utf-8")
+                chunk = more
+                if len(more) > MAX_LINE_BYTES:
+                    oversized = True
+            if oversized:
+                _write_response(outstream, _error(
+                    None, -32600, "invalid request: line too large"))
+                continue
+            line = chunk.rstrip(b"\r\n")
+        if not line.strip():
+            continue
+        try:
+            text = line.decode("utf-8")
+        except UnicodeDecodeError:
+            _write_response(outstream, _error(None, -32700, "parse error"))
+            continue
+        try:
+            request = json.loads(text)
+        except ValueError:
+            _write_response(outstream, _error(None, -32700, "parse error"))
+            continue
+        response = handle_request(request, plan_path, repo, role)
+        if response is not None:
+            _write_response(outstream, response)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="jstack-mcp",
+        description="read-only jstack MCP server over stdio (no write tools)")
+    parser.add_argument("--plan", default="PLAN.md",
+                        help="plan file holding the jstack-graph block")
+    parser.add_argument("--repo", default=None,
+                        help="git repo (default: repo containing the plan)")
+    parser.add_argument("--role", default=None,
+                        help="server-start role (never set by tool calls; "
+                             "unknown gives the read role)")
+    args = parser.parse_args(argv)
+    return serve(plan_path=args.plan, repo=args.repo, role=args.role)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

@@ -2405,6 +2405,13 @@ def main(argv=None):
     argv_p.add_argument("--settings", default=None, help="refused for every profile and vendor: jstack generates the Claude sandbox settings itself and embeds them inline")
     argv_p.add_argument("--json", action="store_true", dest="as_json")
     agent_sub.add_parser("profiles", help="list every profile+vendor pair as compiled argv or a refusal reason")
+    # Read-only MCP server (mcp_server.py, T19): parser registration only
+    # here, imported lazily in the dispatch branch below, like run/msg.
+    # It serves read tools over stdio itself; no write tool exists at
+    # any role, and the heartbeat never uses it.
+    mcp_p = sub.add_parser("mcp", help="read-only MCP server over stdio (no write tools, no network)")
+    mcp_p.add_argument("--role", default=None,
+                       help="server-start role (never set by tool calls; unknown gives the read role)")
     heartbeat.add_parsers(sub)
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     run_verification_cmd = None
@@ -2451,6 +2458,13 @@ def main(argv=None):
     if args.command == "agent":
         import agents  # lazy: pinned copies without agents.py never reach this branch
         return agents.dispatch_agent(args)
+    if args.command == "mcp":
+        try:
+            import mcp_server  # lazy: pinned copies without mcp_server.py fail closed here
+        except ImportError as exc:
+            print("error: mcp needs mcp_server.py (%s); refusing to serve without it" % exc)
+            return 1
+        return mcp_server.serve(plan_path=args.plan, repo=args.repo, role=args.role)
     if args.command == "run-verification":
         # Machine lock outermost, plan lock inside it: the whole check,
         # the command run, the revision capture and the plan write

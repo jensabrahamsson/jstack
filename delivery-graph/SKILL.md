@@ -141,6 +141,7 @@ from the repo root).
 | `jstack lock show [--json]` | Show the current lock holder and its honest liveness (`live`/`dead`/`unknown`/`corrupt`); read-only, creates nothing |
 | `jstack lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; for a pid-only holder the recorded `--pid-start` is required when one is recorded. A wrong identity exits 1 and removes nothing |
 | `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit ever writes |
+| `jstack mcp [--role R]` | Read-only MCP server over stdio (below): hand-written JSON-RPC 2.0, standard library only, no network transport. Exposes only the read tools, at every role; the heartbeat never uses it |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
 each `record-review` with `fail` adds one, and a passing review does
@@ -224,6 +225,35 @@ asks a question sends it with `msg send`, then WIP-commits and exits,
 unless its brief explicitly says to poll with a deadline; the
 coordinator answers in the queue and restarts the builder with the
 answer in its brief.
+
+**Read-only MCP server.** `jstack mcp --role <role>` (or
+`python3 delivery-graph/mcp_server.py --plan <plan> --role <role>`)
+serves newline-delimited JSON-RPC 2.0 on stdio: `initialize`, `ping`,
+`tools/list` and `tools/call`, with notifications ignored (never
+answered). It is a thin adapter with no logic of its own: each tool
+call runs the equivalent CLI argv through `jstack_cli.main` and
+returns its stdout as MCP text content, so the MCP text and the CLI
+text are identical for the same input, and a failing read returns the
+same text with `isError: true`. Only read tools exist —
+`jstack_validate`, `jstack_ready`, `jstack_status`, `jstack_check`,
+`jstack_run_list`, `jstack_run_show`, `jstack_project_list`,
+`jstack_msg_list`, `jstack_msg_show` — and no write tool exists at
+any role: a write attempt (for example `jstack_transition`) is an
+unknown-tool JSON-RPC error (`-32602`) and writes nothing. The role
+is fixed at server start from `--role` and is never read from a tool
+call (a `role` argument is refused as unknown); an unknown role
+falls back to the read role, which changes nothing because the tool
+set is read-only either way. There is no network transport, the
+heartbeat never uses the server, the server holds no lock between
+calls, input lines are bounded (1 MiB), and malformed JSON,
+oversized lines, unknown methods and invalid arguments each get a
+structured JSON-RPC error (`-32700`/`-32600`/`-32601`/`-32602`)
+without crashing. Results never include environment values. To
+register it in an MCP client (an operator step; jstack installs
+nothing), point the client at the server command, for example with
+absolute paths: `{"mcpServers": {"jstack": {"command": "python3",
+"args": ["<abs>/delivery-graph/jstack_cli.py", "--plan",
+"<abs>/PLAN.md", "mcp", "--role", "read"]}}}`.
 
 **Machine-wide heavy-work lock.** `jstack lock` serialises heavy
 tests, GPU work and similar heavy jobs across every jstack project
