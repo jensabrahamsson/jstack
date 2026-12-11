@@ -476,17 +476,21 @@ recorded. In order:
 1. **A landed record.**
    - `landing_sha` and `tip_sha` must be full SHAs of real commits, compared case-insensitively. `tip_sha` must not be the base.
    - The landing commit must be an ancestor of the target, and must build on `base_sha` when one is recorded.
-   - While the branch exists, its head must equal `tip_sha`. Once the branch is deleted, `tip_sha` must be contained in the landing commit (merge or fast-forward), or the landing must be a squash whose tree equals the tip tree — or, when the caller supplies the graph candidate, the candidate tree. A deleted-branch squash with a differing tree fails closed, even with a verification at the landing revision, because nothing then ties the landing to this task's tip.
+   - While the branch exists, its head must equal `tip_sha`. Once the branch is deleted, `tip_sha` must be contained in the landing commit (merge or fast-forward), or the landing must be a squash whose tree equals the tip tree. No candidate tree substitutes for tip containment here. A tip whose tree equals the base tree (an empty task) never matches by tree equality. A deleted-branch squash with a differing tree fails closed, even with a verification at the landing revision, because nothing then ties the landing to this task's tip.
 2. **Without a record, the reviewed commit.** It counts when it is in the target and builds on a recorded `base_sha` without being that commit. It must also equal `tip_sha` when one is recorded, and the branch head while the branch exists.
 3. **The git heuristics.** These are the last fallback. A branch with no commits beyond `base_sha`, or one equal to the target's head, is never merged by them.
 
 **Candidate tree equality (T11).** When the graph records a
-`candidate_sha`, `verified -> done` also compares
+`candidate_sha`, `verified -> done` compares it only when the
+candidate is tied to the task: it must contain the recorded tip or
+the reviewed SHA as an ancestor (`merge-base --is-ancestor`) and
+build on the recorded base. An untied candidate is refused, and a
+candidate can never substitute for tip containment in the landed
+record above. For a tied candidate, done compares
 `candidate_sha^{tree}` with the landing commit's tree (only full
 commit SHAs reach git; any unreadable tree fails closed). Equal trees
 mean the landing carries exactly the verified candidate, so no new
-verification is needed — this is also what accepts a same-tree squash
-landing after its branch is deleted. Differing trees mean the landing
+verification is needed. Differing trees mean the landing
 carries a different diff than the candidate (for example only one task
 of a multi-task candidate, or a merge that picked up extra main work),
 so done additionally needs passing verifications covering every
