@@ -8,6 +8,7 @@ or written here.
 """
 
 import contextlib
+import datetime
 import hashlib
 import io
 import json
@@ -408,7 +409,7 @@ class TestNoPlanTouchAndCli(LockCase):
         self.assertIn("run-a", show.stdout)
         second = subprocess.run(
             [sys.executable, script, "lock", "acquire", "--project", "repo-b",
-             "--lock-dir", self.lock_dir],
+             "--run-id", "run-b", "--lock-dir", self.lock_dir],
             capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
         self.assertIn("repo-a", second.stdout)
@@ -442,6 +443,140 @@ class TestConcurrentAcquire(LockCase):
         view = machinelock.read_holder(home=self.home, pid_alive=ALIVE,
                                        process_start=lambda pid: "start-%d" % pid)
         self.assertEqual(view["holder"]["project"], "repo-%d" % winners[0])
+
+
+class TestReviewRound2(LockCase):
+    """Regression tests for the T4 review round 2 findings."""
+
+    def test_acquire_without_run_id_or_pid_refused(self):
+        """Major: no identity means nobody can release or steal it."""
+        with self.assertRaises(machinelock.LockError) as caught:
+            machinelock.acquire("repo-a", **self.kwargs())
+        message = str(caught.exception)
+        self.assertIn("--run-id", message)
+        self.assertIn("--pid", message)
+        self.assertEqual(machinelock.read_holder(home=self.home)["state"], "free")
+        self.assertFalse(os.path.exists(self.holder_file()))
+
+    def test_cli_acquire_without_identity_exits_1(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = jc.main(["lock", "acquire", "--project", "repo-a",
+                            "--lock-dir", self.lock_dir])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("--run-id", out.getvalue())
+        self.assertIn("--pid", out.getvalue())
+        self.assertFalse(os.path.exists(
+            os.path.join(self.lock_dir, machinelock.HOLDER_NAME)))
+
+    def test_nonfinite_timeout_rejected(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(machinelock.LockError, msg=repr(bad)):
+                machinelock.acquire("repo-a", run_id="run-a", timeout=bad,
+                                    **self.kwargs())
+        self.assertEqual(machinelock.read_holder(home=self.home)["state"], "free")
+
+    def test_pid_only_release_requires_recorded_start(self):
+        machinelock.acquire("repo-a", pid=555, pid_start="start-555",
+                            **self.kwargs(process_start=lambda pid: "start-555"))
+        with self.assertRaises(machinelock.LockError):
+            machinelock.release(pid=555, **self.kwargs())
+        self.assertTrue(machinelock.read_holder(home=self.home)["held"])
+        removed = machinelock.release(pid=555, pid_start="start-555",
+                                      **self.kwargs())
+        self.assertEqual(removed["pid"], 555)
+
+    def test_missing_fcntl_fails_closed(self):
+        with mock.patch.object(machinelock, "fcntl", None):
+            with self.assertRaises(machinelock.LockError) as caught:
+                machinelock.acquire("repo-a", run_id="run-a", pid=111,
+                                    **self.kwargs())
+            self.assertIn("fcntl", str(caught.exception))
+        self.assertFalse(os.path.exists(self.holder_file()))
+        machinelock.acquire("repo-a", run_id="run-a", pid=111,
+                            **self.kwargs(process_start=lambda pid: "s1"))
+        with mock.patch.object(machinelock, "fcntl", None):
+            with self.assertRaises(machinelock.LockError) as caught:
+                machinelock.release(run_id="run-a", **self.kwargs())
+            self.assertIn("fcntl", str(caught.exception))
+        self.assertTrue(machinelock.read_holder(home=self.home)["held"])
+
+    def test_windows_pid_probe_never_calls_os_kill(self):
+        def boom(pid, sig):
+            raise AssertionError("os.kill called on Windows path")
+
+        with mock.patch.object(os, "name", "nt"):
+            with mock.patch.object(os, "kill", boom):
+                self.assertTrue(machinelock._pid_alive(12345))
+
+    def test_queued_acquire_stamps_grant_time(self):
+        machinelock.acquire("repo-a", run_id="run-a", pid=111,
+                            **self.kwargs(process_start=lambda pid: "s1"))
+
+        def release_later():
+            time.sleep(0.6)
+            machinelock.release(run_id="run-a", **self.kwargs())
+
+        thread = threading.Thread(target=release_later)
+        attempt_at = datetime.datetime.now(datetime.timezone.utc)
+        thread.start()
+        try:
+            record = machinelock.acquire(
+                "repo-b", run_id="run-b", pid=222, timeout=5,
+                poll_interval=0.02, pid_alive=ALIVE,
+                **self.kwargs(process_start=starts({111: "s1", 222: "s2"})))
+        finally:
+            thread.join(10)
+        granted_at = datetime.datetime.fromisoformat(record["acquired_at"])
+        self.assertGreaterEqual(granted_at, attempt_at + datetime.timedelta(seconds=0.4))
+
+    def test_ps_probe_timeout_is_tightly_bounded(self):
+        seen = {}
+
+        class Done:
+            stdout = "  Wed Dec 11 10:00:00 2026\n"
+
+        def fake_run(argv, **kwargs):
+            seen.update(kwargs)
+            return Done()
+
+        with mock.patch.object(machinelock.subprocess, "run", fake_run):
+            value = machinelock._process_start_time(987654)
+        self.assertEqual(value, "Wed Dec 11 10:00:00 2026")
+        self.assertLessEqual(seen.get("timeout", 99), 1)
+
+    def test_holder_start_probe_runs_outside_guard(self):
+        """The holder's ps probe must not run while the guard is held,
+        or one slow probe blocks every release."""
+        try:
+            import fcntl
+        except ImportError:
+            self.skipTest("fcntl unavailable")
+        machinelock.acquire("repo-a", run_id="run-a", pid=111, pid_start="s1",
+                            **self.kwargs(process_start=lambda pid: "s1"))
+        guard = machinelock.guard_path_for(self.holder_file())
+        observations = []
+
+        def probing(pid):
+            handle = open(guard, "a+", encoding="utf-8")
+            try:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    observations.append("held")
+                else:
+                    observations.append("free")
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+            finally:
+                handle.close()
+            return {111: "s1", 222: "s2"}.get(pid)
+
+        with self.assertRaises(machinelock.LockHeldError):
+            machinelock.acquire("repo-b", run_id="run-b", pid=222, timeout=0,
+                                pid_alive=ALIVE,
+                                **self.kwargs(process_start=probing))
+        self.assertTrue(observations)
+        self.assertNotIn("held", observations)
 
 
 if __name__ == "__main__":

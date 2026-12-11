@@ -22,6 +22,21 @@
     short-lived pid by default.
 
 ### Fixed
+- **Machine-wide heavy-work lock review round 2:**
+  - An acquire with neither `--run-id` nor `--pid` is now refused: such
+    a holder could never be released or proven stale and would brick
+    the machine lock.
+  - Non-finite `--timeout` values (`nan`, `inf`) are refused instead of
+    waiting forever, and a queued acquire now stamps `acquired_at` at
+    grant time inside the critical section.
+  - A pid-only release must present the recorded pid start time
+    whenever one is recorded, so a reused pid does not inherit release
+    rights. Release identity is documented as a cooperative check,
+    not a secret, because `show --json` prints every identity field.
+  - Without `fcntl` the guard now fails closed with a clear error
+    instead of silently running unguarded, and the pid probe never
+    calls `os.kill(pid, 0)` on Windows. The `ps` start-time probe is
+    bounded to 1 second and runs outside the guard.
 - **Projects registry and machine-wide cockpit review round 2:**
   - Registry registration and unregistration now hold one advisory
     lock across the whole read-modify-write, so concurrent processes

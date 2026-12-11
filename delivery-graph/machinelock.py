@@ -29,6 +29,36 @@ another pid. A holder without a pid reads as liveness ``unknown``
 and is never treated as stale. Library callers that hold the lock
 in their own process (see `heavy_lock`) do record their own pid.
 
+An acquire must record an identity another caller can release by:
+either a run id or a pid. An acquire with neither is refused,
+because such a holder could never be released (no release identity
+can match) and, with no pid, could never be proven stale either,
+so it would brick the machine lock. ``acquired_at`` is stamped at
+grant time, inside the winning critical section, not when a queued
+acquire started waiting.
+
+Release identity is a cooperative check, not a secret: ``show
+--json`` prints every identity field (run id, pid and pid start),
+so anyone who can read the holder record can present its identity.
+The check stops accidents and reused pids, not a caller who reads
+the record first. For a pid-only holder the recorded start time is
+required at release whenever one is recorded, so a reused pid
+alone does not inherit release rights.
+
+The accepted ``pid_start`` format is the raw value this module's
+own probe captures on this machine: field 22 (starttime) of
+``/proc/<pid>/stat`` on Linux, else the ``ps -o lstart=`` output
+on macOS/BSD. Only equality matters. A caller-given ``--pid-start``
+in any other format (for example a timestamp from another tool)
+will not match a later probe of the same pid and will read as pid
+reuse, so capture it with this probe or from ``show --json``.
+
+Where ``fcntl`` is missing (non-POSIX platforms) acquire and
+release fail closed with a clear error instead of silently running
+without the guard; read-only ``show`` still works. On Windows the
+pid probe never calls ``os.kill(pid, 0)`` (signal semantics there
+are unsafe), so a pid is never declared dead by that probe.
+
 Stale rule (T4-AC2): a holder is replaced only when it is provably
 dead — the pid probe says the pid is gone *and* the recorded
 acquisition time is a timezone-aware timestamp that is not in the
@@ -54,6 +84,7 @@ so the pinned heartbeat copy (only ``jstack_cli.py`` and
 import contextlib
 import datetime
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -203,7 +234,16 @@ def validate_holder(record):
 # --------------------------------------------------------------------------
 
 def _pid_alive(pid):
-    """os.kill probe, as in runs._pid_alive. Pid alone proves little."""
+    """os.kill probe, as in runs._pid_alive. Pid alone proves little.
+
+    On Windows ``os.kill(pid, 0)`` is never used: Windows signal
+    semantics are unsafe for a liveness probe (non-zero signals
+    terminate the target). Assume alive instead, so this probe
+    never declares a holder dead there; the guard also fails
+    closed without fcntl, so no take-over depends on it.
+    """
+    if os.name == "nt":
+        return True
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -221,8 +261,11 @@ def _process_start_time(pid):
     Only equality matters (recorded value versus a later probe of the
     same pid on the same machine), so the raw source value is kept:
     field 22 of /proc/<pid>/stat on Linux, else `ps -o lstart=`.
-    Returns None when it cannot be observed; callers must then say
-    that pid reuse is not excluded, never pretend otherwise.
+    That raw value is the accepted `pid_start` format (see the
+    module docstring); a caller-given value in another format will
+    read as pid reuse. Returns None when it cannot be observed;
+    callers must then say that pid reuse is not excluded, never
+    pretend otherwise. The `ps` probe is bounded to 1 second.
     """
     try:
         with open("/proc/%d/stat" % int(pid), encoding="utf-8") as handle:
@@ -233,7 +276,7 @@ def _process_start_time(pid):
         pass
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))],
-                             capture_output=True, text=True, timeout=5,
+                             capture_output=True, text=True, timeout=1,
                              stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -373,12 +416,18 @@ def _guard(target):
     Held across each full check-and-take / check-and-release step and
     released again before any waiting, so a waiter never blocks the
     holder's release. Callers must not nest this context.
+
+    Fails closed where `fcntl` is missing: without the guard the
+    check-and-take cannot be serialised, so acquire and release
+    refuse with a clear error instead of silently running unlocked.
     """
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        raise LockError(
+            "cannot take or release the heavy-work lock: this platform "
+            "has no fcntl.flock guard, so the lock cannot be held safely; "
+            "refusing instead of running without the guard")
     directory = lock_dir_for(target)
     os.makedirs(directory, exist_ok=True)
-    if fcntl is None:  # pragma: no cover - non-POSIX platforms
-        yield
-        return
     handle = open(guard_path_for(target), "a+", encoding="utf-8")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -427,6 +476,40 @@ def _remove_holder_locked(target):
         os.unlink(target)
     except FileNotFoundError:
         pass
+
+
+def _start_probe_outside_guard(target, process_start):
+    """A start-time probe whose real work runs before the guard is taken.
+
+    Reads the current holder (writes replace atomically, so an
+    unlocked read is safe) and probes its pid's start time once,
+    outside the guard; the returned callable then answers from that
+    cache inside the guard, so a slow `ps` probe (bounded to 1 s)
+    never delays a release. If the holder changes before the guard
+    is taken the cache misses: an injected test probe is then
+    called directly (it does no subprocess work), while the real
+    probe returns None, which reads as unprovable and blocks the
+    take-over safely; the next wait iteration re-probes outside.
+    """
+    probe = process_start if process_start is not None else _process_start_time
+    cached = {}
+    record, raw_state, _reason = _read_holder_locked(target)
+    if raw_state == "held" and record is not None \
+            and _is_int(record.get("pid")) and record.get("pid_start"):
+        pid = record["pid"]
+        try:
+            cached[pid] = probe(pid)
+        except Exception:
+            cached[pid] = None
+
+    def _cached_start(pid):
+        if pid in cached:
+            return cached[pid]
+        if process_start is not None:
+            return process_start(pid)
+        return None
+
+    return _cached_start
 
 
 def _view_locked(target, now, pid_alive, process_start):
@@ -480,6 +563,16 @@ def acquire(project, run_id=None, pid=None, pid_start=None, label=None,
     timeout `LockHeldError` names the current holder. `pid` is the
     heavy job's pid when the caller knows it (never defaulted to the
     acquiring CLI's own pid). Returns the holder record written.
+
+    At least one identity is required: a run id or a pid. With
+    neither, nobody could ever release the lock and (having no pid)
+    it could never be proven stale, so bricked forever; such an
+    acquire is refused before anything is written. A non-finite
+    timeout (`nan`, `inf`) is likewise refused up front instead of
+    waiting forever. `acquired_at` is stamped inside the winning
+    critical section, so it is the grant time, not the time a queued
+    acquire started waiting. `pid_start` must be in this module's
+    probe format (see the module docstring).
     """
     project = _check_name("project", project, required=True)
     run_id = _check_name("run_id", run_id, required=False)
@@ -488,17 +581,46 @@ def acquire(project, run_id=None, pid=None, pid_start=None, label=None,
         raise LockError("pid must be null or a positive integer, not %r" % (pid,))
     if pid_start is not None and (not isinstance(pid_start, str) or not pid_start):
         raise LockError("pid_start must be null or a non-empty string")
+    if run_id is None and pid is None:
+        raise LockError("acquire needs a holder identity: pass --run-id or "
+                        "--pid, so the lock can be released by its holder")
     if timeout is None:
         timeout = 0.0
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout < 0:
-        raise LockError("timeout must be a non-negative number of seconds")
+    try:
+        timeout_value = float(timeout)
+    except (TypeError, ValueError, OverflowError):
+        raise LockError("timeout must be a finite, non-negative number of "
+                        "seconds, not %r" % (timeout,))
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+            or not math.isfinite(timeout_value) or timeout_value < 0:
+        raise LockError("timeout must be a finite, non-negative number of "
+                        "seconds, not %r" % (timeout,))
+    if poll_interval is not None:
+        try:
+            poll_value = float(poll_interval)
+        except (TypeError, ValueError, OverflowError):
+            raise LockError("poll_interval must be a finite, non-negative "
+                            "number of seconds, not %r" % (poll_interval,))
+        if isinstance(poll_interval, bool) \
+                or not isinstance(poll_interval, (int, float)) \
+                or not math.isfinite(poll_value) or poll_value < 0:
+            raise LockError("poll_interval must be a finite, non-negative "
+                            "number of seconds, not %r" % (poll_interval,))
     target = holder_path(home=home, path=path)
-    record = _new_record(project, run_id, pid, pid_start, label, now, process_start)
-    deadline = time.monotonic() + float(timeout)
+    # Build (and probe our own pid start) outside the guard; only the
+    # grant stamp is applied inside the winning critical section.
+    template = _new_record(project, run_id, pid, pid_start, label, now, process_start)
+    deadline = time.monotonic() + timeout_value
     while True:
+        probe = _start_probe_outside_guard(target, process_start)
         with _guard(target):
-            view = _view_locked(target, now, pid_alive, process_start)
+            view = _view_locked(target, now, pid_alive, probe)
             if view["state"] in ("free", "dead"):
+                record = dict(template)
+                record["acquired_at"] = _now_iso(now)
+                errors = validate_holder(record)
+                if errors:
+                    raise LockError("; ".join(errors))
                 _write_holder_locked(target, record)
                 return record
             if view["state"] == "corrupt":
@@ -518,8 +640,15 @@ def _holder_matches(holder, project, run_id, pid, pid_start):
     must also match when the caller presents one, and a recorded
     pid_start must match a presented pid_start (a reused pid does
     not inherit the holder's rights). With no recorded run_id the
-    caller must present the recorded pid (and pid_start when both
-    are known).
+    caller must present the recorded pid, and whenever a start time
+    is recorded the caller must present that exact start time too:
+    omitting it does not inherit release rights (only a holder with
+    no recorded start time can be released by pid alone).
+
+    This is a cooperative check, not a secret: `show --json` prints
+    every identity field, so anyone who can read the holder record
+    can present its identity. It stops accidents and pid reuse, not
+    a caller who reads the record first.
     """
     if project is not None and project != holder.get("project"):
         return False
@@ -532,9 +661,12 @@ def _holder_matches(holder, project, run_id, pid, pid_start):
         return run_id == holder.get("run_id")
     if holder.get("pid") is None:
         return False
-    return pid == holder.get("pid") and (
-        pid_start is None or holder.get("pid_start") is None
-        or str(pid_start) == str(holder.get("pid_start")))
+    if pid != holder.get("pid"):
+        return False
+    if holder.get("pid_start") is not None:
+        return pid_start is not None \
+            and str(pid_start) == str(holder.get("pid_start"))
+    return True
 
 
 def release(project=None, run_id=None, pid=None, pid_start=None,
@@ -544,11 +676,14 @@ def release(project=None, run_id=None, pid=None, pid_start=None,
     Check-and-release happens under the guard lock in one step.
     Raises LockError (removing nothing) when the lock is free, the
     record is corrupt, or the caller does not prove it is the
-    holder (see `_holder_matches`). Returns the removed record.
+    holder (see `_holder_matches`). Release identity is a
+    cooperative check, not a secret (see the module docstring).
+    Returns the removed record.
     """
     if run_id is None and pid is None:
         raise LockError("release needs the holder identity: --run-id or --pid")
     target = holder_path(home=home, path=path)
+    probe = _start_probe_outside_guard(target, process_start)
     with _guard(target):
         record, raw_state, reason = _read_holder_locked(target)
         if raw_state == "free":
@@ -556,7 +691,7 @@ def release(project=None, run_id=None, pid=None, pid_start=None,
         if raw_state == "corrupt":
             raise LockError("%s; refusing to remove a corrupt holder record" % reason)
         if not _holder_matches(record, project, run_id, pid, pid_start):
-            view = _view_locked(target, now, pid_alive, process_start)
+            view = _view_locked(target, now, pid_alive, probe)
             raise LockError("not the holder (%s); refusing to release the "
                             "heavy-work lock" % view["line"])
         _remove_holder_locked(target)
@@ -609,7 +744,7 @@ def dispatch_lock(args, default_plan=None):
                 pid=getattr(args, "pid", None),
                 pid_start=getattr(args, "pid_start", None),
                 label=getattr(args, "label", None),
-                timeout=getattr(args, "timeout", 0.0) or 0.0,
+                timeout=getattr(args, "timeout", 0.0),
                 home=home, path=_holder_target(path))
             view = read_holder(home=home, path=_holder_target(path))
             print("acquired heavy-work lock: %s" % view["line"])

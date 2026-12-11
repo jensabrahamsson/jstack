@@ -134,9 +134,9 @@ from the repo root).
 | `jstack project register [PLAN] [--name NAME]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
 | `jstack project list [--json]` | List registered projects; broken entries are flagged and counted, never fatal |
 | `jstack project unregister ID` | Remove one project by registry id (writes the registry file only; unknown id exits 1) |
-| `jstack lock acquire [--project NAME] [--run-id ID] [--pid N] [--label TEXT] [--timeout SECONDS]` | Take the machine-wide heavy-work lock (below): one heavy job per machine, not per repo. Waits up to `--timeout`, then refuses with exit 1 naming the holder |
+| `jstack lock acquire [--project NAME] (--run-id ID \| --pid N) [--pid-start TEXT] [--label TEXT] [--timeout SECONDS]` | Take the machine-wide heavy-work lock (below): one heavy job per machine, not per repo. Needs a run id or a pid so it can be released later. Waits up to `--timeout` (finite seconds only), then refuses with exit 1 naming the holder |
 | `jstack lock show [--json]` | Show the current lock holder and its honest liveness (`live`/`dead`/`unknown`/`corrupt`); read-only, creates nothing |
-| `jstack lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; a wrong identity exits 1 and removes nothing |
+| `jstack lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; for a pid-only holder the recorded `--pid-start` is required when one is recorded. A wrong identity exits 1 and removes nothing |
 | `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit ever writes |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
@@ -202,7 +202,15 @@ outside that guard, and the guard is never nested. `acquire`
 records no pid unless `--pid` is passed, because the acquiring CLI
 process exits at once while the heavy job keeps running under
 another pid; library callers holding the lock in-process
-(`machinelock.heavy_lock`) record their own pid. `show` prints the
+(`machinelock.heavy_lock`) record their own pid. An acquire needs
+a run id or a pid: with neither, nobody could release the lock and
+it could never be proven stale, so it is refused before anything
+is written. `acquired_at` is stamped at grant time inside the
+critical section, not when a queued acquire started waiting. A
+non-finite `--timeout` (`nan`, `inf`) is refused instead of
+waiting forever. Where `fcntl` is missing, acquire and release
+fail closed with a clear error rather than running unguarded;
+`show` still works. `show` prints the
 same holder line a cockpit can render. A second acquire waits up
 to `--timeout` seconds, then refuses with exit 1 naming the holder
 (project, run, pid, since when). A holder is replaced only after
@@ -216,10 +224,17 @@ never treated as stale, and a corrupt holder record is never
 silently overwritten — the operator removes that one file by hand.
 Where no start time is recorded or observable, pid reuse is not
 excluded and the holder line says so in words; `live` is never
-proof that the original process is running. Release is only as
+proof that the original process is running. The accepted
+`pid_start` format is the raw value this module's probe captures
+on the machine: `/proc/<pid>/stat` field 22 on Linux, else
+`ps -o lstart=` output; a caller-given `--pid-start` in another
+format will read as pid reuse. Release is only as
 the holder: the recorded `run_id` when present, otherwise the
-recorded pid (plus its start time when both sides know it); a
-reused pid does not inherit the holder's rights. No `lock` command
+recorded pid plus the recorded start time whenever one is
+recorded; a reused pid does not inherit the holder's rights.
+Release identity is a cooperative check, not a secret: `show
+--json` prints every identity field, so it stops accidents and
+pid reuse, not a caller who reads the holder record first. No `lock` command
 reads or writes any plan file or takes the plan lock, and holding
 the lock moves no task. This lock enforces no time-of-day rule:
 the operator's no-GPU window (21:30–07:00) is not in the T4 spec

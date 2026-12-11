@@ -1098,14 +1098,14 @@ def main(argv=None):
     acq_p = lock_sub.add_parser("acquire", help="take the heavy-work lock, waiting up to --timeout seconds")
     acq_p.add_argument("--project", default=None,
                        help="holder project name (default: the plan's directory name)")
-    acq_p.add_argument("--run-id", default=None, help="holder run id from the run registry")
+    acq_p.add_argument("--run-id", default=None, help="holder run id from the run registry (identity: --run-id or --pid is required)")
     acq_p.add_argument("--pid", type=int, default=None,
                        help="heavy job pid when known (never defaults to this short-lived CLI process)")
     acq_p.add_argument("--pid-start", default=None,
-                       help="process start time of --pid, captured where possible")
+                       help="process start time of --pid in machinelock probe format (/proc/<pid>/stat field 22, else ps -o lstart= output); other formats read as pid reuse")
     acq_p.add_argument("--label", default=None, help="short job label, e.g. heavy tests")
     acq_p.add_argument("--timeout", type=float, default=0.0,
-                       help="seconds to wait for the lock before refusing (default 0)")
+                       help="finite seconds to wait for the lock before refusing (default 0)")
     acq_p.add_argument("--lock-dir", default=None,
                        help="shared lock directory (default: ~/.local/share/jstack)")
     show_p = lock_sub.add_parser("show", help="show the current lock holder (read-only)")
@@ -1116,7 +1116,8 @@ def main(argv=None):
     rel_p.add_argument("--project", default=None, help="holder project name (must match when given)")
     rel_p.add_argument("--run-id", default=None, help="holder run id (identity when recorded)")
     rel_p.add_argument("--pid", type=int, default=None, help="holder pid (identity when no run id is recorded)")
-    rel_p.add_argument("--pid-start", default=None)
+    rel_p.add_argument("--pid-start", default=None,
+                       help="recorded process start time in machinelock probe format (required for a pid-only holder when one is recorded)")
     rel_p.add_argument("--lock-dir", default=None,
                        help="shared lock directory (default: ~/.local/share/jstack)")
     heartbeat.add_parsers(sub)
