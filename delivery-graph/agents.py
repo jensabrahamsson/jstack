@@ -46,9 +46,12 @@ Hard rules baked in here:
   heartbeat-proven Claude ``observe`` form, which keeps the exact
   heartbeat argv pointing at ``<state_dir>/settings.json`` only after
   that file has been read and verified against
-  ``heartbeat.claude_settings`` (see M2 in the module history); every
-  other state-dir observe form replaces that path with the generated
-  JSON inline and is labelled ``unproven``.
+  ``heartbeat.claude_settings`` under strict, type-aware canonical
+  JSON equality (duplicate keys refused); every other observe form
+  embeds the generated JSON inline -- replacing that path, or, with
+  no state dir, inserting it where the heartbeat argv puts none --
+  and is labelled ``unproven``.  An empty ``--settings ""`` is a
+  caller-supplied value like any other and refuses.
 - The prompt is never placed where the vendor CLI can parse it as a
   flag: a prompt starting with ``-`` is refused for every vendor (no
   vendor ``--help`` here proves a ``--`` separator), and a codex
@@ -409,7 +412,7 @@ def _refuse_caller_settings(settings_path):
     """Refuse any caller-supplied ``--settings`` (file or inline), for
     every profile and vendor.  There is no merge or strengthen route:
     jstack generates the settings itself and embeds them inline."""
-    if settings_path:
+    if settings_path is not None:
         raise AgentProfileError(
             "refused: caller-supplied --settings %r; jstack generates "
             "the Claude sandbox settings itself and embeds them inline "
@@ -417,23 +420,44 @@ def _refuse_caller_settings(settings_path):
             "inline) is accepted for any profile" % (settings_path,))
 
 
+def _object_without_duplicates(pairs):
+    """``object_pairs_hook`` that refuses duplicate JSON keys instead
+    of silently keeping the last value."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key %r" % (key,))
+        obj[key] = value
+    return obj
+
+
+def _canonical_json(obj):
+    """Strict, type-aware canonical JSON: ``1``/``1.0`` dump unlike
+    ``true``, so numbers can never pose as booleans (or vice versa)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
 def _heartbeat_file_verified(worktree, state):
     """True only when ``<state>/settings.json`` exists, parses as JSON
-    and is JSON-equal to ``heartbeat.claude_settings(worktree, state)``.
-    Returns (verified, reason).  A missing, unreadable, unparsable or
-    weakened file is never verified."""
+    with no duplicate keys, and is strictly JSON-equal to
+    ``heartbeat.claude_settings(worktree, state)`` under canonical
+    ``json.dumps(..., sort_keys=True, separators=(",", ":"))`` on both
+    sides (Python ``==`` would equate ``1``/``1.0`` with ``True``).
+    Returns (verified, reason).  A missing, unreadable, unparsable,
+    duplicate-keyed or weakened file is never verified."""
     path = os.path.join(state, "settings.json")
     expected = heartbeat.claude_settings(worktree, state)
     try:
         with open(path, encoding="utf-8") as handle:
-            candidate = json.load(handle)
+            candidate = json.load(
+                handle, object_pairs_hook=_object_without_duplicates)
     except OSError as exc:
         return False, ("settings file %s cannot be read (%s)"
                        % (path, exc))
     except ValueError as exc:
-        return False, ("settings file %s is not valid JSON (%s)"
+        return False, ("settings file %s is not valid strict JSON (%s)"
                        % (path, exc))
-    if candidate != expected:
+    if _canonical_json(candidate) != _canonical_json(expected):
         return False, ("settings file %s differs from "
                        "heartbeat.claude_settings(worktree, state_dir)"
                        % path)
@@ -490,7 +514,10 @@ def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
     form is ``unproven`` and, when a state dir makes the heartbeat argv
     point at a settings file path, that path is replaced with the
     generated settings embedded inline as JSON, so no unverified file
-    can widen the run.  Any caller ``--settings`` refuses outright.
+    can widen the run; with no state dir (where the heartbeat argv
+    carries no ``--settings`` at all) the generated settings are
+    embedded inline in its place, so the reported sandbox limits are
+    actually expressed.  Any caller ``--settings`` refuses outright.
     Relative plan/log paths anchor at the worktree, not the cwd; a
     relative ``state_dir`` anchors at the cwd (``os.path.abspath``)."""
     _refuse_caller_settings(settings_path)
@@ -532,6 +559,17 @@ def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
         # generated settings inline instead.
         argv[argv.index("--settings") + 1] = json.dumps(
             _heartbeat_settings(worktree, state))
+    elif not proven and "--settings" not in argv:
+        # No state dir: the heartbeat argv carries no --settings token
+        # at all, so no sandbox settings are expressed -- yet the
+        # reported limits claim them.  Embed the generated settings
+        # inline where the heartbeat form puts its settings file, so
+        # the reported limits are true for this form too.
+        at = argv.index("--allowedTools")
+        argv = (argv[:at]
+                + ["--settings", json.dumps(
+                    _heartbeat_settings(worktree, state))]
+                + argv[at:])
     if proven:
         return argv, writable, "heartbeat-proven", "heartbeat", warnings
     warnings.append(UNPROVEN_NOTE)
@@ -540,8 +578,9 @@ def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
         "(explicit state dir outside the worktree, no model override, "
         "and <state_dir>/settings.json verified equal to "
         "heartbeat.claude_settings required; here: %s), so it is "
-        "labelled unproven, not heartbeat-proven, and any settings file "
-        "path is replaced with generated inline JSON."
+        "labelled unproven, not heartbeat-proven, and the generated "
+        "settings are embedded inline (replacing any settings file "
+        "path, or inserted where no state dir gives none)."
         % verify_reason)
     return argv, writable, "unproven", "heartbeat-model", warnings
 

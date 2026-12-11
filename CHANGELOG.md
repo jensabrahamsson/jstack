@@ -46,6 +46,12 @@
     `.git` deny documented as the boundary; rule-metacharacter checks
     cover `jstack_python`/`jstack_cli` and resolved paths; the limits
     field is now `network_expressed`, not `network_enforced`.
+  - Round 4 hardening: the heartbeat settings file is compared with
+    strict canonical JSON equality (numbers 1/1.0 no longer pose as
+    booleans; duplicate keys refused) before `heartbeat-proven` is
+    granted; an empty caller `--settings ""` refuses like any other
+    value; claude `observe` with no state dir embeds the generated
+    settings inline so its reported sandbox limits are expressed.
 - **Machine-readable mandate and mandate lamp (T6).**
   - A graph may carry an optional top-level `mandate` object (`until`
     with timezone, optional `delivery_boundary`, optional

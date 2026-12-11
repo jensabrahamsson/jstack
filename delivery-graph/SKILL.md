@@ -368,14 +368,17 @@ audited against the banned list for every profile. A prompt starting
 with `-` is refused for every vendor (no vendor `--help` proves a
 `--` separator), as is a codex prompt starting with a codex
 subcommand word. A caller `--settings` is refused for every profile
-and every vendor, in file form and inline form alike (as are
+and every vendor, in file form and inline form alike, an empty
+value included (as are
 `--log`/`--state-dir` for non-claude vendors): jstack generates the
 Claude sandbox settings itself and embeds them inline as validated
 JSON, never as a path to a file that can change after compilation.
 The only settings path a compiled argv may carry is the
 heartbeat-proven claude `observe` form's
 `<state-dir>/settings.json`, and only after that file has been read
-and verified equal to `heartbeat.claude_settings(worktree, state)`.
+and verified strictly JSON-equal (canonical type-aware dumps on both
+sides; duplicate keys refused) to
+`heartbeat.claude_settings(worktree, state)`.
 Named test commands are allowlist-validated (no `)`, `,`, `:` or `*`
 can appear), and git-mutating verbs are detected by basename with
 global options skipped, including behind `env`, leading assignments
@@ -399,9 +402,13 @@ the worktree, no model override, and a `<state-dir>/settings.json`
 read back and verified JSON-equal to
 `heartbeat.claude_settings(worktree, state_dir)`, which is
 byte-identical to the heartbeat argv for the same inputs — still not
-a live probe of the profile. A missing or weakened settings file
-makes the row `unproven` and replaces the file path with generated
-inline JSON; the `profiles` matrix, whose placeholder state file
+a live probe of the profile. A missing, weakened, type-juggled
+(numbers `1`/`1.0` where heartbeat has booleans) or duplicate-keyed
+settings file makes the row `unproven` and replaces the file path
+with generated inline JSON; with no state dir, where the heartbeat
+argv carries no `--settings` at all, the generated settings are
+embedded inline in its place so the reported sandbox limits are
+actually expressed. The `profiles` matrix, whose placeholder state file
 does not exist, therefore never prints `heartbeat-proven`. T8 adds the
 live probes; until a pair passes them, call it a request, not a
 boundary. A profile governs what a process may do while it runs; it

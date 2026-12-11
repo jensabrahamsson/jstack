@@ -477,11 +477,23 @@ class TestRound2Probes(AgentCase):
         self.assertEqual(compiled.enforcement, "heartbeat-proven")
         default = self.compile("observe", "claude", plan=plan,
                                jstack_python=sys.executable, jstack_cli=cli)
+        # Round 4 (m2): with no state dir the heartbeat argv carries no
+        # --settings token at all, so jstack embeds the generated
+        # settings inline (before --allowedTools, where the heartbeat
+        # form puts its settings file) instead of reporting sandbox
+        # limits nothing expresses.  Apart from that inserted pair the
+        # argv is the heartbeat argv.
+        heartbeat_argv = heartbeat.agent_command(
+            "claude", "hello", False, cli, sys.executable, plan, "",
+            fake_binary("claude"), None)
+        no_state = heartbeat.claude_settings(self.worktree, "")
+        no_state["sandbox"]["filesystem"]["denyWrite"] = [
+            p for p in no_state["sandbox"]["filesystem"]["denyWrite"] if p]
+        at = heartbeat_argv.index("--allowedTools")
         self.assertEqual(
             default.argv,
-            heartbeat.agent_command("claude", "hello", False, cli,
-                                    sys.executable, plan, "",
-                                    fake_binary("claude"), None))
+            heartbeat_argv[:at]
+            + ["--settings", json.dumps(no_state)] + heartbeat_argv[at:])
         self.assertEqual(default.enforcement, "unproven")
         modelled = self.compile("observe", "claude", state_dir=self.state,
                                 plan=plan, model="some-model",
@@ -784,6 +796,92 @@ class TestRound3Probes(AgentCase):
             self.assertEqual(compiled.limits["network_expressed"], want,
                              vendor)
             self.assertEqual(compiled.enforcement, "unproven", vendor)
+
+
+class TestRound4Probes(AgentCase):
+    """Regression tests for REVIEW3 (round 4).  Each fails on a06e215."""
+
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = jc.main(list(argv))
+        return code, out.getvalue()
+
+    def assert_not_proven_and_inline(self, compiled):
+        self.assertEqual(compiled.enforcement, "unproven")
+        self.assertNotIn(os.path.join(self.state, "settings.json"),
+                         compiled.argv)
+        settings = self.settings_of(compiled)
+        self.assertIs(settings["sandbox"]["enabled"], True)
+        self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], [])
+
+    def test_heartbeat_proven_refuses_int_juggled_settings(self):
+        # M2: 1/0 are not JSON booleans, although Python == equates
+        # them with True/False.
+        obj = json.loads(json.dumps(
+            heartbeat.claude_settings(self.worktree, self.state)))
+        obj["sandbox"]["enabled"] = 1
+        obj["sandbox"]["allowUnsandboxedCommands"] = 0
+        obj["sandbox"]["failIfUnavailable"] = 1
+        obj["permissions"]["blockWritesOutsideWorkingDirectories"] = 1
+        self.write_state_settings(obj)
+        self.assert_not_proven_and_inline(
+            self.compile("observe", "claude", state_dir=self.state))
+
+    def test_heartbeat_proven_refuses_float_juggled_settings(self):
+        # M2: 1.0 == True in Python, but is not the JSON boolean true.
+        obj = json.loads(json.dumps(
+            heartbeat.claude_settings(self.worktree, self.state)))
+        obj["sandbox"]["enabled"] = 1.0
+        self.write_state_settings(obj)
+        self.assert_not_proven_and_inline(
+            self.compile("observe", "claude", state_dir=self.state))
+
+    def test_heartbeat_proven_refuses_duplicate_key_settings(self):
+        # M2: a duplicate "sandbox" key (first weakened, second the
+        # exact heartbeat object) must not collapse to the last value.
+        expected = heartbeat.claude_settings(self.worktree, self.state)
+        raw = ('{"sandbox": {"enabled": false}, "sandbox": '
+               + json.dumps(expected["sandbox"])
+               + ', "permissions": ' + json.dumps(expected["permissions"])
+               + '}')
+        path = os.path.join(self.state, "settings.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+        self.assert_not_proven_and_inline(
+            self.compile("observe", "claude", state_dir=self.state))
+
+    def test_empty_caller_settings_refused(self):
+        # m1: --settings "" is still a caller-supplied value.
+        for profile, vendor, kw in (
+                ("observe", "claude", {"state_dir": self.state}),
+                ("read", "claude", {}),
+                ("read", "codex", {}),
+                ("build", "muse", {"allow_commit": True})):
+            with self.assertRaises(agents.AgentProfileError,
+                                   msg="%s/%s" % (profile, vendor)):
+                self.compile(profile, vendor, settings_path="", **kw)
+        code, out = self.run_cli(
+            "agent", "argv", "--profile", "observe", "--vendor", "claude",
+            "--binary", fake_binary("claude"), "--worktree", self.worktree,
+            "--state-dir", self.state, "--settings", "")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refused", out)
+
+    def test_claude_observe_without_state_dir_embeds_settings_inline(self):
+        # m2: no state dir -> generated settings inline, so the
+        # reported network limit is one the argv actually expresses.
+        for kw in ({}, {"model": "some-model"}):
+            compiled = self.compile("observe", "claude", **kw)
+            self.assertEqual(compiled.enforcement, "unproven")
+            settings = self.settings_of(compiled)
+            self.assertIs(settings["sandbox"]["enabled"], True)
+            self.assertIs(settings["sandbox"]["failIfUnavailable"], True)
+            self.assertEqual(
+                settings["sandbox"]["network"]["allowedDomains"], [])
+            self.assertTrue(compiled.limits["network_expressed"])
+            self.assertIn("allowedDomains []",
+                          compiled.limits["network_mode"])
 
 
 class TestPinnedCopyStillValidates(AgentCase):
