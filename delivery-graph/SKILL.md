@@ -198,7 +198,11 @@ process start time where it can be captured, an optional label,
 and the acquisition time. Each check-and-take, check-and-release
 and stale cleanup runs in one critical section under an advisory
 flock on the sibling guard file `.heavy.guard`; waiting happens
-outside that guard, and the guard is never nested. `acquire`
+outside that guard, and the guard is never nested; a start time
+probed outside the guard is only applied inside it when the holder
+identity (pid, recorded pid start, acquisition time) is unchanged,
+so a holder turnover reusing the same pid is re-probed on the next
+round instead of being stolen from. `acquire`
 records no pid unless `--pid` is passed, because the acquiring CLI
 process exits at once while the heavy job keeps running under
 another pid; library callers holding the lock in-process

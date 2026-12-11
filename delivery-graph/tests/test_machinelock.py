@@ -579,5 +579,76 @@ class TestReviewRound2(LockCase):
         self.assertNotIn("held", observations)
 
 
+class TestReviewRound3(LockCase):
+    """Regression tests for the T4 review round 3 findings."""
+
+    def test_holder_turnover_same_pid_not_stolen(self):
+        """Major: a probed start time must not be applied to a different
+        holder who reused the pid between the outside probe and the
+        guard (receiver probe_r2.py case 7)."""
+        machinelock.acquire("repo-a", run_id="run-a", pid=111, pid_start="s1",
+                            **self.kwargs(process_start=lambda pid: "s1"))
+        target = self.holder_file()
+
+        def evil_probe(pid):
+            if pid == 222:
+                return "s222"
+            if pid == 111:
+                # Holder A released, pid 111 reused (incarnation s2),
+                # live holder B recorded s2; the value true when the
+                # probe ran, before the turnover, was s1.
+                record = {"v": 1, "project": "b-live", "run_id": "run-b-live",
+                          "pid": 111, "pid_start": "s2", "label": None,
+                          "acquired_at": datetime.datetime.now(
+                              datetime.timezone.utc).isoformat()}
+                with open(target, "w", encoding="utf-8") as handle:
+                    json.dump(record, handle)
+                return "s1"
+            return None
+
+        with self.assertRaises(machinelock.LockHeldError):
+            machinelock.acquire("waiter", run_id="run-w", pid=222, timeout=0,
+                                pid_alive=ALIVE,
+                                **self.kwargs(process_start=evil_probe))
+        view = machinelock.read_holder(
+            home=self.home, pid_alive=ALIVE,
+            process_start=lambda pid: "s2")
+        self.assertEqual(view["holder"]["project"], "b-live")
+
+    def test_cli_timeout_minus_inf_space_form(self):
+        """Nit: `--timeout -inf` (space) gives the finite-timeout
+        message with exit 1, like `--timeout=-inf`."""
+        for form in (["--timeout", "-inf"], ["--timeout=-inf"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = jc.main(["lock", "acquire", "--project", "repo-a",
+                                "--run-id", "run-a",
+                                "--lock-dir", self.lock_dir] + form)
+            self.assertEqual(code, 1, out.getvalue())
+            self.assertIn("finite", out.getvalue())
+            self.assertFalse(os.path.exists(
+                os.path.join(self.lock_dir, machinelock.HOLDER_NAME)))
+
+    def test_real_ps_probe_end_to_end(self):
+        """Minor: the real (non-mocked) process-start probe runs end
+        to end when `ps` is available; skipped when it is not."""
+        if shutil.which("ps") is None:
+            self.skipTest("ps is not available")
+        pid = os.getpid()
+        start = machinelock._process_start_time(pid)
+        if not start:
+            self.skipTest("ps probe returned no start time")
+        record = machinelock.acquire("repo-a", run_id="run-a", pid=pid,
+                                     **self.kwargs())
+        self.assertEqual(record["pid_start"], start)
+        with self.assertRaises(machinelock.LockHeldError):
+            machinelock.acquire("repo-b", run_id="run-b", pid=pid, timeout=0,
+                                **self.kwargs())
+        view = machinelock.read_holder(home=self.home)
+        self.assertEqual(view["state"], "live")
+        self.assertEqual(view["holder"]["run_id"], "run-a")
+        machinelock.release(run_id="run-a", **self.kwargs())
+
+
 if __name__ == "__main__":
     unittest.main()

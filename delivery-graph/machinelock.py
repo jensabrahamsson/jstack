@@ -485,29 +485,46 @@ def _start_probe_outside_guard(target, process_start):
     unlocked read is safe) and probes its pid's start time once,
     outside the guard; the returned callable then answers from that
     cache inside the guard, so a slow `ps` probe (bounded to 1 s)
-    never delays a release. If the holder changes before the guard
-    is taken the cache misses: an injected test probe is then
-    called directly (it does no subprocess work), while the real
-    probe returns None, which reads as unprovable and blocks the
-    take-over safely; the next wait iteration re-probes outside.
+    never delays a release.
+
+    The cache is bound to the full probed holder identity (pid,
+    recorded pid_start and acquired_at), not to the pid alone: a
+    pid-only cache would apply holder A's probed start time to a
+    new holder B who reused the same pid after a turnover between
+    the outside probe and the guard, and could steal the lock from
+    the live B. Inside the guard the callable re-reads the holder
+    record (a plain file read, no subprocess work; stable while the
+    guard is held) and returns the cached value only when the
+    current holder identity is still the probed one. Any different
+    holder — or no probed holder at all — returns None, which reads
+    as unprovable for that round and blocks any take-over safely;
+    the next wait iteration re-probes outside the guard. Injected
+    test probes follow this same path: they are called once,
+    outside the guard, and never called inside it on a cache miss.
     """
     probe = process_start if process_start is not None else _process_start_time
-    cached = {}
+    probed_identity = None
+    cached_start = None
     record, raw_state, _reason = _read_holder_locked(target)
     if raw_state == "held" and record is not None \
             and _is_int(record.get("pid")) and record.get("pid_start"):
-        pid = record["pid"]
+        probed_identity = (record["pid"], record.get("pid_start"),
+                           record.get("acquired_at"))
         try:
-            cached[pid] = probe(pid)
+            cached_start = probe(record["pid"])
         except Exception:
-            cached[pid] = None
+            cached_start = None
 
     def _cached_start(pid):
-        if pid in cached:
-            return cached[pid]
-        if process_start is not None:
-            return process_start(pid)
-        return None
+        if probed_identity is None or pid != probed_identity[0]:
+            return None
+        current, current_state, _why = _read_holder_locked(target)
+        if current_state != "held" or current is None:
+            return None
+        if (current.get("pid"), current.get("pid_start"),
+                current.get("acquired_at")) != probed_identity:
+            return None
+        return cached_start
 
     return _cached_start
 

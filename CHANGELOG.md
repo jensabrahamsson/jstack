@@ -22,6 +22,15 @@
     short-lived pid by default.
 
 ### Fixed
+- **Machine-wide heavy-work lock review round 3:**
+  - The outside-guard start-time probe cache is now bound to the full
+    probed holder identity (pid, recorded pid start and acquisition
+    time): after a holder turnover that reuses the same pid, the
+    cached value is not applied to the new holder, so a waiter can
+    no longer steal the lock from a live holder. Injected probes
+    follow the same outside-guard path. `--timeout -inf` written
+    with a space now gives the finite-timeout refusal, like
+    `--timeout=-inf`.
 - **Machine-wide heavy-work lock review round 2:**
   - An acquire with neither `--run-id` nor `--pid` is now refused: such
     a holder could never be released or proven stale and would brick

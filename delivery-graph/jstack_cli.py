@@ -978,6 +978,41 @@ def start_errors(graph, task, args, repo):
     return errors
 
 
+def _join_dash_float_values(argv):
+    """Join `--timeout -inf`-style values into `--timeout=-inf` form.
+
+    argparse only treats a token after an option as its value when
+    it looks like a negative number (digits); `-inf` and `-nan` look
+    like options, so `--timeout -inf` (space) failed with a usage
+    error (exit 2) while `--timeout=-inf` reached the lock check
+    and gave the finite-timeout refusal (exit 1). Joining the
+    `--opt=value` form for a following token that parses as a float
+    but starts with `-` followed by a letter makes both spellings
+    reach the same validation in machinelock.acquire.
+    """
+    joined = []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            joined.extend(argv[index:])
+            break
+        if token == "--timeout" and index + 1 < len(argv):
+            value = argv[index + 1]
+            if len(value) > 1 and value[0] == "-" and value[1].isalpha():
+                try:
+                    float(value)
+                except ValueError:
+                    pass
+                else:
+                    joined.append("--timeout=%s" % value)
+                    index += 2
+                    continue
+        joined.append(token)
+        index += 1
+    return joined
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="jstack", description=__doc__.splitlines()[0])
     parser.add_argument("--plan", default="PLAN.md", help="plan file holding the jstack-graph block")
@@ -1121,7 +1156,8 @@ def main(argv=None):
     rel_p.add_argument("--lock-dir", default=None,
                        help="shared lock directory (default: ~/.local/share/jstack)")
     heartbeat.add_parsers(sub)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_join_dash_float_values(
+        list(argv) if argv is not None else sys.argv[1:]))
     if args.command in ("heartbeat", "session"):
         return heartbeat.dispatch(args, git_repo_for(args.plan, args.repo) or os.getcwd())
     if args.command == "run":
