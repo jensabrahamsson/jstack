@@ -33,6 +33,7 @@ Graph shape (all task fields except id/status optional but validated):
         "id": "T1", "title": "...", "traces_to": ["R1"],
         "acceptance_criteria": ["AC1"],
         "blocked_by": ["T2", "Q1"], "scope": ["src/export/"],
+        "artifacts": ["poetry.lock"],
         "status": "blocked",
         "branch": "feat/x", "base_sha": "...", "tip_sha": "...",
         "worktree": "../wt-t1",
@@ -438,6 +439,7 @@ def validate(graph):
                           % (tid, task.get("status"), ", ".join(STATUSES)))
         if not task.get("scope"):
             errors.append("%s: missing work area (scope is empty)" % tid)
+        errors.extend(_artifact_errors(task))
         if not task.get("traces_to"):
             errors.append("%s: traces_to is empty (scope creep, delivery-graph SS1)" % tid)
         if not task.get("acceptance_criteria"):
@@ -521,6 +523,135 @@ def scopes_overlap(a, b):
     if fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
         return True
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _artifact_errors(task):
+    """Errors for the optional per-task `artifacts` list; [] when absent.
+
+    Old plans without the field validate unchanged. When present it
+    must be a list of relative file paths: no absolute paths, no `..`
+    component, no empty strings and no duplicates. A malformed field
+    is an error here (so `validate` and every guarded command refuse
+    it); a merely shared artifact is only a warning in `validate`
+    (see artifact_warnings) and a refusal in the start guard.
+    """
+    if not isinstance(task, dict) or "artifacts" not in task:
+        return []
+    tid = task.get("id") or "?"
+    artifacts = task.get("artifacts")
+    if not isinstance(artifacts, list):
+        return ["%s: artifacts must be a list of file paths" % tid]
+    errors = []
+    seen = set()
+    for entry in artifacts:
+        if not isinstance(entry, str) or not entry.strip():
+            errors.append("%s: artifacts entries must be non-empty strings" % tid)
+            continue
+        if "\x00" in entry:
+            errors.append("%s: artifact %r must not contain NUL" % (tid, entry))
+            continue
+        if os.path.isabs(entry) or entry.startswith(("\\\\", "\\")) \
+                or re.match(r"^[A-Za-z]:[\\/]", entry):
+            errors.append("%s: artifact %r must be a relative path, not absolute"
+                          % (tid, entry))
+            continue
+        parts = re.split(r"[/\\]", entry)
+        if ".." in parts:
+            errors.append("%s: artifact %r must not contain '..'" % (tid, entry))
+            continue
+        if entry in seen:
+            errors.append("%s: duplicate artifact %r" % (tid, entry))
+            continue
+        seen.add(entry)
+    return errors
+
+
+def _valid_paths(entries):
+    """String entries of a scope/artifacts list, in order."""
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, str) and e.strip()]
+
+
+def task_artifacts(task):
+    """The task's declared shared artifact paths (valid strings only)."""
+    if not isinstance(task, dict):
+        return []
+    return _valid_paths(task.get("artifacts"))
+
+
+def _scope_and_artifacts(task):
+    """(kind, entry) pairs for a task's scope and artifacts, in order."""
+    pairs = [("scope", e) for e in _valid_paths(task.get("scope"))]
+    pairs += [("artifact", e) for e in task_artifacts(task)]
+    return pairs
+
+
+def artifact_warnings(graph):
+    """Warnings (never errors) for shared artifact overlaps.
+
+    Any two distinct tasks whose scope or artifacts overlap on a file
+    that at least one of them declares as an `artifact` are named, so
+    `validate` warns early; only the start guard refuses (see
+    start_guard_errors). Plans without `artifacts` warn never here
+    beyond the pre-existing scope behaviour, which stays unchanged.
+    """
+    warnings = []
+    tasks = [t for t in graph.get("tasks") or []
+             if isinstance(t, dict) and t.get("id")]
+    for i, left in enumerate(tasks):
+        for right in tasks[i + 1:]:
+            for kind_a, entry_a in _scope_and_artifacts(left):
+                for kind_b, entry_b in _scope_and_artifacts(right):
+                    if "artifact" not in (kind_a, kind_b):
+                        continue
+                    if not scopes_overlap(entry_a, entry_b):
+                        continue
+                    shared = entry_a if kind_a == "artifact" else entry_b
+                    warnings.append(
+                        "%s and %s share artifact %s (%s %s overlaps %s %s); "
+                        "only one should be in flight at a time"
+                        % (left["id"], right["id"], shared,
+                           kind_a, entry_a, kind_b, entry_b))
+    return warnings
+
+
+def _out_of_scope_files(task, repo):
+    """Files changed base..tip outside scope plus artifacts.
+
+    Returns (files, None) when the diff could be read, or (None,
+    reason) when it cannot; the caller reports the latter as
+    "unknown" and never invents a verdict from a failed git call.
+    Only validated full SHAs reach git as revisions, the pathspec
+    separator `--` keeps a revision-shaped value from being read as
+    a path, and matching reuses scopes_overlap so scope globs and
+    directory prefixes mean exactly what the start guard means.
+    """
+    if not repo:
+        return None, "no git repository"
+    base = _norm(task.get("base_sha"))
+    tip = _norm(task.get("tip_sha"))
+    if not tip:
+        branch = task.get("branch")
+        if branch and isinstance(branch, str):
+            tip = _norm(branch_head(repo, branch))
+    if not _valid_sha(base) or not _valid_sha(tip):
+        return None, "no recorded base and tip commits"
+    if not _is_commit(repo, base) or not _is_commit(repo, tip):
+        return None, "recorded base or tip is not a commit in this repository"
+    # run_git strips its output; `--name-only` paths are one per line.
+    got = run_git(repo, "diff", "--name-only", "--no-renames", base, tip, "--")
+    if not got or got[0] != 0:
+        return None, "git diff %s..%s failed" % (base, tip)
+    allowed = [e for _kind, e in _scope_and_artifacts(task)]
+    outside = []
+    for path in got[1].splitlines():
+        path = path.strip()
+        if not path:
+            continue
+        if not any(scopes_overlap(path, pattern) for pattern in allowed):
+            outside.append(path)
+    return outside, None
 
 
 # --------------------------------------------------------------------------
@@ -1217,13 +1348,32 @@ def start_guard_errors(graph, task):
     unmet = [d for d in task.get("blocked_by") or [] if not blocker_satisfied(graph, d)]
     if unmet:
         errors.append("%s: cannot start; blockers not satisfied: %s" % (tid, ", ".join(unmet)))
+    errors.extend(_artifact_errors(task))
     for other in graph["tasks"]:
         if other["id"] != tid and other.get("status") in ("in_progress", "review", "repairing"):
-            for a in task.get("scope") or []:
-                for b in other.get("scope") or []:
+            errors.extend(_artifact_errors(other))
+            for a in _valid_paths(task.get("scope")):
+                for b in _valid_paths(other.get("scope")):
                     if scopes_overlap(a, b):
                         errors.append("%s: scope %s overlaps in-flight %s scope %s; "
                                       "serialize or merge the tasks" % (tid, a, other["id"], b))
+            # Shared artifacts count as scope overlap (T12-AC1): an
+            # artifact declared by either task that overlaps the other
+            # task's scope or artifacts blocks the parallel start.
+            # The same scopes_overlap semantics apply, so directory
+            # prefixes and globs mean what they mean for scope.
+            for kind_a, a in _scope_and_artifacts(task):
+                for kind_b, b in _scope_and_artifacts(other):
+                    if "artifact" not in (kind_a, kind_b):
+                        continue
+                    if scopes_overlap(a, b):
+                        shared = a if kind_a == "artifact" else b
+                        errors.append(
+                            "%s: shared artifact %s overlaps in-flight %s %s %s "
+                            "(%s %s overlaps %s %s); shared artifacts count as "
+                            "scope overlap, serialize or merge the tasks"
+                            % (tid, shared, other["id"], kind_b, b,
+                               kind_a, a, kind_b, b))
     if task.get("branch"):
         for other in graph["tasks"]:
             if other["id"] != tid and other.get("branch") == task["branch"] \
@@ -2267,7 +2417,8 @@ def _run(args):
     if args.command == "validate":
         errors = validate(graph)
         if not errors:
-            print_warnings(size_warnings(graph) + review_round_warnings(graph))
+            print_warnings(size_warnings(graph) + review_round_warnings(graph)
+                           + artifact_warnings(graph))
         return report_errors(errors, "valid: %d tasks" % len(graph["tasks"]))
     if args.command == "ready":
         errors = validate(graph)
@@ -2286,7 +2437,8 @@ def _run(args):
     if args.command == "status":
         errors = validate(graph)
         print(render_status(graph))
-        print_warnings(size_warnings(graph) + review_round_warnings(graph))
+        print_warnings(size_warnings(graph) + review_round_warnings(graph)
+                       + artifact_warnings(graph))
         warnings = restart_warnings(graph, repo)
         for warn in warnings:
             print("restart-check: %s" % warn)
@@ -2305,6 +2457,28 @@ def _run(args):
         if review.get("sha") and head and review["sha"] != head:
             errors.append("%s: stale review: reviewed %s, branch head %s"
                           % (task["id"], review["sha"], head))
+        # Out-of-scope diff check (T12-AC2): files changed from the
+        # recorded base to the tip (or branch head) outside scope plus
+        # artifacts are flagged before review. A diff that cannot be
+        # read is reported as unknown, never as a pass or a failure
+        # invented from a git error. Tasks already integrated or
+        # beyond keep the merged proof below as their gate, so the
+        # diff is only a printed warning there.
+        outside, unknown_reason = _out_of_scope_files(task, repo)
+        if outside is None:
+            print("%s: out-of-scope diff check: unknown (%s)"
+                  % (task["id"], unknown_reason))
+        elif outside:
+            message = ("%s: files outside scope and artifacts changed "
+                       "from base to tip: %s"
+                       % (task["id"], ", ".join(outside)))
+            if task.get("status") in SATISFYING:
+                print("warning: %s" % message)
+            else:
+                errors.append(message)
+        else:
+            print("%s: out-of-scope diff check: all changed files within "
+                  "scope and artifacts" % task["id"])
         if task.get("status") in ("integrated", "verified", "done"):
             target = integration_branch(graph, task) if task.get("status") != "done" else delivery_branch(graph)
             merged, reason = is_merged(task, repo, target)
