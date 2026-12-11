@@ -885,5 +885,63 @@ class AuditFixTests(Base):
         self.assertEqual(open(path).read(), "new")
 
 
+class MandateInstallTests(Base):
+    """T6-AC1: install refuses a heartbeat end past the mandate end."""
+
+    MANDATE_UNTIL = "2026-12-10T10:00:00+01:00"
+
+    def write_mandate_plan(self, mandate):
+        graph = {"version": 1, "questions": [], "tasks": [], "mandate": mandate}
+        with open(self.plan, "w") as fh:
+            fh.write("# Plan\n```jstack-graph\n%s\n```\n" % json.dumps(graph, indent=2))
+
+    def test_install_past_mandate_end_refused_and_writes_nothing(self):
+        self.write_mandate_plan({"until": self.MANDATE_UNTIL,
+                                 "delivery_boundary": "local main",
+                                 "advance_allowed": False})
+        before = open(self.plan, "rb").read()
+        with self.assertRaises(hb.HeartbeatError) as caught:
+            self.install(until=UNTIL)  # 2026-12-12, past the mandate end
+        msg = str(caught.exception)
+        self.assertIn(UNTIL, msg)                # heartbeat end named...
+        self.assertIn(self.MANDATE_UNTIL, msg)   # ...mandate end named separately
+        self.assertIn("heartbeat --until", msg)
+        self.assertIn("mandate until", msg)
+        self.assertEqual(open(self.plan, "rb").read(), before)
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(os.path.exists(self.ctx.home))
+
+    def test_dry_run_past_mandate_end_also_refused(self):
+        self.write_mandate_plan({"until": self.MANDATE_UNTIL})
+        before = open(self.plan, "rb").read()
+        with self.assertRaises(hb.HeartbeatError):
+            self.install(until=UNTIL, dry_run=True)
+        self.assertEqual(open(self.plan, "rb").read(), before)
+        self.assertFalse(os.path.exists(self.ctx.home))
+
+    def test_install_at_or_before_mandate_end_allowed(self):
+        self.write_mandate_plan({"until": self.MANDATE_UNTIL,
+                                 "advance_allowed": True})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.install(until=self.MANDATE_UNTIL), 0)
+        _, graph = jc.load_plan(self.plan)
+        self.assertEqual(graph["heartbeat"]["until"], self.MANDATE_UNTIL)
+        self.assertEqual(jc.validate(graph), [])
+
+    def test_invalid_mandate_refuses_install(self):
+        self.write_mandate_plan({"delivery_boundary": "local main"})  # no until
+        before = open(self.plan, "rb").read()
+        with self.assertRaises(hb.HeartbeatError) as caught:
+            self.install(until="2026-12-08T10:00:00+01:00")
+        self.assertIn("mandate is invalid", str(caught.exception))
+        self.assertEqual(open(self.plan, "rb").read(), before)
+        self.assertFalse(os.path.exists(self.ctx.home))
+
+    def test_absent_mandate_install_unconstrained(self):
+        # Base PLAN has no mandate object: T6-AC2 at install level.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.install(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

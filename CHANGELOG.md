@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Added
+- **Machine-readable mandate and mandate lamp (T6).**
+  - A graph may carry an optional top-level `mandate` object (`until`
+    with timezone, optional `delivery_boundary`, optional
+    `advance_allowed`); `jstack validate` checks its shape and refuses
+    unknown fields. Plans without the object validate unchanged.
+  - `jstack heartbeat install` refuses a `--until` past the mandate
+    end (and any install under an invalid mandate), naming heartbeat
+    end and mandate end separately and writing nothing.
+  - `jstack status` prints `MANDATE EXPIRED` past the mandate end.
+  - The cockpit mandate lamp and gauge are now real: grey when the
+    mandate is absent or invalid, green when valid, amber within 24
+    hours of the end, red when expired; heartbeat expiry stays a
+    separate autopilot gauge with its own label and value.
 - **Message queue on registry identity (T5).**
   - `jstack msg send|list|show|ack` queues one immutable JSON file per
     message under `<git-common-dir>/jstack/messages/` (override with

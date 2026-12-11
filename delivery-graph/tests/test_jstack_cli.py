@@ -1237,6 +1237,178 @@ class RepairRound1(TempDir):
         self.assertEqual(jc.transition_errors(graph(t, candidate_sha=head), t, "verified", repo), [])
 
 
+class Mandate(unittest.TestCase):
+    """T6: optional machine-readable mandate object in the graph."""
+
+    FAR = "2999-01-01T00:00:00+00:00"
+    PAST = "2020-01-01T00:00:00+00:00"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
+
+    def mandate_graph(self, mandate):
+        return graph(task("T1"), mandate=mandate)
+
+    def test_absent_mandate_validates_unchanged(self):
+        # T6-AC2: old plans without the object behave as before.
+        self.assertEqual(jc.validate(graph(task("T1"))), [])
+        self.assertEqual(jc.mandate_errors(graph(task("T1"))), [])
+        info = jc.mandate_info(graph(task("T1")))
+        self.assertEqual(info["state"], "absent")
+        self.assertFalse(info["valid"])
+        self.assertIsNone(jc.mandate_line(graph(task("T1"))))
+
+    def test_valid_mandate_validates(self):
+        g = self.mandate_graph({"until": self.FAR,
+                                "delivery_boundary": "merged to local main",
+                                "advance_allowed": False})
+        self.assertEqual(jc.validate(g), [])
+        info = jc.mandate_info(g)
+        self.assertTrue(info["valid"])
+        self.assertEqual(info["state"], "ok")
+        self.assertEqual(info["delivery_boundary"], "merged to local main")
+        self.assertIs(info["advance_allowed"], False)
+
+    def test_mandate_optional_fields_may_be_omitted(self):
+        g = self.mandate_graph({"until": self.FAR})
+        self.assertEqual(jc.validate(g), [])
+
+    def test_invalid_mandate_shapes_are_refused_by_validate(self):
+        bad = [
+            "2026-12-14",                                            # not an object
+            None,                                                    # null object
+            {},                                                      # until missing
+            {"until": "2026-12-14T10:00:00"},                        # no timezone
+            {"until": "soon"},                                       # not a timestamp
+            {"until": 42},                                           # not a string
+            {"until": self.FAR, "delivery_boundary": ""},            # empty boundary
+            {"until": self.FAR, "delivery_boundary": 3},             # non-string boundary
+            {"until": self.FAR, "advance_allowed": "yes"},           # non-boolean
+            {"until": self.FAR, "advance_allowed": 1},               # int is not bool
+            {"until": self.FAR, "untill": self.FAR},                 # typo field
+        ]
+        for mandate in bad:
+            with self.subTest(mandate=mandate):
+                errs = jc.validate(self.mandate_graph(mandate))
+                self.assertTrue(any(e.startswith("mandate") for e in errs), errs)
+
+    def test_mandate_states_against_fixed_clock(self):
+        import datetime as _dt
+        moment = _dt.datetime(2026, 12, 5, 12, 0, tzinfo=_dt.timezone.utc)
+        cases = [
+            ("2026-12-05T11:00:00+00:00", "expired"),
+            ("2026-12-05T12:00:00+00:00", "expired"),
+            ("2026-12-06T11:00:00+00:00", "near_expiry"),
+            ("2026-12-07T12:00:00+00:00", "ok"),
+        ]
+        for until, state in cases:
+            with self.subTest(until=until):
+                info = jc.mandate_info(self.mandate_graph({"until": until}), moment)
+                self.assertEqual(info["state"], state)
+        self.assertIn("MANDATE EXPIRED",
+                      jc.mandate_line(self.mandate_graph({"until": cases[0][0]}), moment))
+
+    def test_status_prints_mandate_expired_distinct_from_heartbeat(self):
+        # T6-AC3 (CLI half): both ends named, with different values.
+        g = self.mandate_graph({"until": self.PAST,
+                                "delivery_boundary": "local main",
+                                "advance_allowed": False})
+        g["heartbeat"] = {"id": "hb1", "scheduler": "launchd",
+                          "interval_seconds": 1800, "until": self.FAR,
+                          "wrapper": "/tmp/wrapper.sh"}
+        out = jc.render_status(g)
+        self.assertIn("MANDATE EXPIRED", out)
+        self.assertIn(self.PAST, out)
+        self.assertIn("heartbeat: hb1", out)
+        self.assertIn(self.FAR, out)
+
+    def test_validate_and_status_leave_plan_bytes_unchanged(self):
+        plan = write_plan(self.dir, self.mandate_graph(
+            {"until": self.PAST, "delivery_boundary": "x", "advance_allowed": True}))
+        before = open(plan, "rb").read()
+        self.assertEqual(run_cli("--plan", plan, "validate")[0], 0)
+        code, out = run_cli("--plan", plan, "status")
+        self.assertEqual(code, 0, out)
+        self.assertIn("MANDATE EXPIRED", out)
+        self.assertEqual(open(plan, "rb").read(), before)
+
+    def _cockpit_lamp(self, g, moment_text="2026-12-05T12:00:00+00:00", heartbeat=None):
+        import cockpit
+        import datetime as _dt
+        moment = _dt.datetime.fromisoformat(moment_text)
+        mandate = cockpit._mandate_snapshot(g, moment)
+        snap = {"tasks": [], "warnings": {"restart": []}, "runs": [],
+                "worktrees": [], "questions": [], "mandate": mandate,
+                "validation_errors": [], "generated_at": cockpit._iso(moment),
+                "heartbeat": heartbeat or {},
+                "quota": {"muse": {"status": "unknown"}, "agy": {"status": "unknown"}}}
+        lamps = {l["id"]: l for l in cockpit.warning_lights(snap)}
+        return lamps["mandate"], mandate, snap
+
+    def test_cockpit_mandate_lamp_levels(self):
+        # T6-AC3 (cockpit half): absent grey, valid ok, near warning,
+        # expired red; mandate end never read from the heartbeat.
+        lamp, mandate, _ = self._cockpit_lamp(graph(task("T1")))
+        self.assertEqual(lamp["level"], "unknown")
+        self.assertFalse(mandate["machine_readable"])
+
+        lamp, mandate, _ = self._cockpit_lamp(
+            self.mandate_graph({"until": self.FAR,
+                                "delivery_boundary": "local main",
+                                "advance_allowed": True}),
+            heartbeat={"effective_until": "2030-06-01T00:00:00+00:00"})
+        self.assertEqual(lamp["level"], "green")
+        self.assertTrue(mandate["valid"])
+        self.assertIn(self.FAR, lamp["detail"])
+        self.assertIn("2030-06-01", lamp["detail"])
+        self.assertIn("separate", lamp["detail"])
+
+        lamp, _, _ = self._cockpit_lamp(
+            self.mandate_graph({"until": "2026-12-06T00:00:00+00:00"}))
+        self.assertEqual(lamp["level"], "amber")
+        self.assertIn("near expiry", lamp["detail"])
+
+        lamp, mandate, _ = self._cockpit_lamp(
+            self.mandate_graph({"until": self.PAST}),
+            heartbeat={"effective_until": self.FAR})
+        self.assertEqual(lamp["level"], "red")
+        self.assertIn("MANDATE EXPIRED", lamp["detail"])
+        self.assertIn(self.PAST, lamp["detail"])
+        self.assertIn(self.FAR, lamp["detail"])  # heartbeat end, kept separate
+
+        lamp, _, _ = self._cockpit_lamp(
+            self.mandate_graph({"until": "2026-12-14T10:00:00"}))  # naive: invalid
+        self.assertEqual(lamp["level"], "unknown")
+
+    def test_cockpit_bare_mandate_object_stays_unknown(self):
+        # A snapshot not built through _mandate_snapshot (no validated
+        # flag) must not turn green on a far-future string alone.
+        import cockpit
+        snap = {"tasks": [], "warnings": {"restart": []}, "runs": [],
+                "worktrees": [], "questions": [],
+                "mandate": {"machine_readable": True, "mandate_until": self.FAR},
+                "validation_errors": [], "heartbeat": {},
+                "generated_at": "2026-12-05T12:00:00+00:00",
+                "quota": {"muse": {"status": "unknown"}, "agy": {"status": "unknown"}}}
+        lamps = {l["id"]: l for l in cockpit.warning_lights(snap)}
+        self.assertEqual(lamps["mandate"]["level"], "unknown")
+
+    def test_cockpit_page_has_separate_mandate_gauge(self):
+        import cockpit
+        _, mandate, snap = self._cockpit_lamp(
+            self.mandate_graph({"until": self.FAR,
+                                "delivery_boundary": "local main",
+                                "advance_allowed": False}))
+        snap["project"] = {"name": "t"}
+        snap["heartbeat"] = {"installed": True, "effective_until": self.FAR}
+        page = cockpit.render_html(snap, static=True)
+        self.assertIn("Mandat — dagar kvar", page)
+        self.assertIn("Autopilot — dagar kvar", page)
+        self.assertIn("mandateGauge", page)
+        self.assertIn(self.FAR, page)
+
+
 class RenderWithoutTip(unittest.TestCase):
     def test_started_task_without_tip_key_renders(self):
         t = task("T1", status="in_progress", branch="b1", base_sha="a" * 40)

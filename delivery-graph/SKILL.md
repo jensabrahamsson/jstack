@@ -101,7 +101,7 @@ the dependent task starts from, not when its branch looks finished.
 
 Do not track the rules in this section by hand when a plan carries a
 graph. The plan file holds one fenced ` ```jstack-graph ` JSON block
-(optional graph-level `limits`, tasks, `blocked_by`, `scope`, `status`,
+(optional graph-level `limits`, optional `mandate`, tasks, `blocked_by`, `scope`, `status`,
 `review.sha`, `review_rounds`, structured `verifications`, `repair` budget
 and attempts, `landed`); that block is
 the single source of truth. The human task table is generated from it
@@ -115,10 +115,10 @@ from the repo root).
 
 | Command | What it enforces |
 |---|---|
-| `jstack validate` | Unique task IDs, valid statuses, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, non-empty per-task `integration_branch` (if set), full 40-hex `base_sha`/`tip_sha` (if set), well-formed review/verification/repair records, and well-formed `limits` and `review_rounds`. Prints a warning (never an error) for a task with more acceptance criteria than `limits.max_acceptance_criteria` (default 5) |
+| `jstack validate` | Unique task IDs, valid statuses, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, non-empty per-task `integration_branch` (if set), full 40-hex `base_sha`/`tip_sha` (if set), well-formed review/verification/repair records, and well-formed `limits` and `review_rounds`, and the shape of the optional graph-level `mandate` object when present (see Mandate below). Prints a warning (never an error) for a task with more acceptance criteria than `limits.max_acceptance_criteria` (default 5) |
 | `jstack ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
 | `jstack check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (below), and restart warnings for that task (including worktree presence). Exits 1 when such a task is not proven merged into its target, when no git repository is available, or when a `done` task has no landed record. Earlier statuses need no merge proof |
-| `jstack status [--write]` | Validates the graph, prints the generated status view and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |
+| `jstack status [--write]` | Validates the graph, prints the generated status view (including `MANDATE EXPIRED` when the mandate end has passed, named separately from any heartbeat expiry) and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |
 | `jstack start T3 --branch B --base SHA --worktree PATH` | Only from `ready`. Validates the graph, checks the worktree is not used by another active task, records where the task runs (base must be a full 40-hex SHA that exists and contains every landed blocker), then moves it to `in_progress` with the start guard. Writes nothing on any error |
 | `jstack transition T3 <status>` | Moves a task to a new status (alongside `start` for `ready -> in_progress`). Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
 | `jstack render [--write]` | Print or write the generated status view |
@@ -126,7 +126,7 @@ from the repo root).
 | `jstack record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a verification record at an exact revision |
 | `jstack record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
-| `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. See delegated-autonomy, Heartbeats |
+| `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. Install refuses (writing nothing, `--dry-run` included) when `--until` is past the graph mandate's end or the mandate object is invalid; the refusal names heartbeat end and mandate end separately. See delegated-autonomy, Heartbeats |
 | `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
 | `jstack msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
@@ -309,6 +309,20 @@ never fetched. Unknown is its own grey state (`okänt`), never 0 and
 never green, and no agent is ever called sandboxed or isolated. The
 eleven warning lamps carry shape, colour and word together.
 `cockpit --html FILE` writes the same page as a static snapshot.
+
+**Mandate (machine-readable, optional).** A graph may carry a
+top-level `mandate` object: `until` (ISO timestamp with timezone,
+required when the object is present), `delivery_boundary` (non-empty
+string, optional) and `advance_allowed` (boolean, optional). Unknown
+fields are refused so a typo cannot pass silently. Plans without the
+object validate and behave exactly as before. `jstack status` prints
+`MANDATE EXPIRED` once the mandate end has passed, and `heartbeat
+install` refuses a `--until` past the mandate end. The cockpit
+mandate lamp and its gauge read this object only: grey `unknown`
+when absent or invalid, green when valid, amber within 24 hours of
+the end, red when expired. The mandate end and the heartbeat expiry
+are shown separately, in text and in value, never filled from each
+other.
 
 **Projects registry and machine-wide cockpit.** `jstack project
 register|list|unregister` maintains `~/.local/share/jstack/projects.json`
