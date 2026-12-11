@@ -553,6 +553,10 @@ def _send(args, graph, repo, directory):
         print("error: msg send needs the plan graph to check the task")
         return 1
     body = _read_body(args)
+    known = {t.get("id") for t in graph.get("tasks") or [] if isinstance(t, dict)}
+    if args.task not in known:
+        print("error: unknown task %s" % args.task)
+        return 1
     record = _sender_run(repo, getattr(args, "runs_dir", None), args.from_run,
                          args.task, getattr(args, "from_role", None))
     msg = new_message(args.task, record["role"], args.from_run, args.to,

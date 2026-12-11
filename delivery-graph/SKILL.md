@@ -129,6 +129,7 @@ from the repo root).
 | `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. See delegated-autonomy, Heartbeats |
 | `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
+| `jstack msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
 | `jstack cockpit [--port 7654] [--runs-dir DIR]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and writes nothing |
 | `jstack cockpit --all [--registry FILE] [--port 7654]` | Machine-wide cockpit: one server on the one port for every project in the registry — air-traffic-control overview at `/` (worst lamp per project), one cockpit per project at `/p/<registry-id>/` with a project switcher, shared account quota fetched once, git serialised across projects. `--html FILE` with `--all` exports the overview page. `--registry FILE` alone also enters machine-wide mode (it implies `--all`) |
 | `jstack project register [PLAN] [--name NAME]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
@@ -187,6 +188,40 @@ moves no task, and declared context is not observed context. The
 heartbeat never writes the registry. Unknown task, role or vendor, a
 base that is not a full 40-hex SHA, or a refused declared file exits 1
 and writes no file.
+
+**Message queue.** `jstack msg` keeps one immutable JSON file per
+message at `<git-common-dir>/jstack/messages/` (override with
+`--msg-dir`), so a question sent from a linked worktree is visible from
+the main checkout; an ack is a separate `<id>.ack.json` file beside it,
+written atomically under a flock on `.messages.lock` with mode `0600`.
+The queue carries data and not authority: a message never changes a
+task's status, review, tip or verifications by itself — a `done-claim`
+is only a claim to the coordinator, and every transition still goes
+through the CLI gates above. The sender is identified by its run
+registry record, not free text and not a pid: `msg send` requires
+`--from-run` naming a registered, unfinished run whose recorded task
+and role match the message (`--from-role`, when given, must match too).
+Types are `question`, `answer`, `blocked`, `progress` and `done-claim`,
+with a fixed sender matrix in code (builders send question, blocked,
+progress and done-claim, and only for tasks in `in_progress`, `review`
+or `repairing`; reviewers send progress and blocked; experts answer
+only, with `--reply-to` naming a queued message; coordinator and
+planner send any type). Unknown task, unknown run, role/type mismatch,
+a base or tip that is not a full 40-hex SHA, an unknown reply target,
+or a body over 16384 UTF-8 bytes exits 1 and writes no file; `question`
+and `blocked` also require a non-empty body. Bodies are stored as JSON
+strings and shown escaped, never executed and never treated as
+instructions. `msg list [--to R] [--task T] [--unacked] [--json]` is the
+coordinator's poll at wake and restart; `msg ack <id> --by <role|run>`
+is idempotent for the same party and refuses unknown ids; a corrupt
+queue file is skipped and counted (`corrupt_files` in JSON, a warning
+in text), never fatal. No `msg` command takes the plan lock or changes
+the plan file's bytes, and the heartbeat never sends, answers or acks —
+it may only count unacked messages as an observation. A builder that
+asks a question sends it with `msg send`, then WIP-commits and exits,
+unless its brief explicitly says to poll with a deadline; the
+coordinator answers in the queue and restarts the builder with the
+answer in its brief.
 
 **Machine-wide heavy-work lock.** `jstack lock` serialises heavy
 tests, GPU work and similar heavy jobs across every jstack project

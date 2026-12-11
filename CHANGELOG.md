@@ -3,6 +3,20 @@
 ## Unreleased
 
 ### Added
+- **Message queue on registry identity (T5).**
+  - `jstack msg send|list|show|ack` queues one immutable JSON file per
+    message under `<git-common-dir>/jstack/messages/` (override with
+    `--msg-dir`), visible from every linked worktree; an ack is a separate
+    `<id>.ack.json` file. Writes are atomic under one queue lock hold.
+  - The sender is its registered run (`--from-run`): unknown or finished
+    runs, run/task or role mismatches, unknown tasks, bad SHAs, unknown
+    reply targets, role/type matrix violations and bodies over 16384
+    UTF-8 bytes exit 1 and write no file. A corrupt queue file is skipped
+    and counted, never fatal.
+  - The queue carries messages, never authority: no `msg` command takes
+    the plan lock or changes plan bytes, and a `done-claim` changes no
+    status, review, tip or verification. Bodies are stored as data and
+    shown escaped, never executed.
 - **Machine-wide heavy-work lock (T4).**
   - `jstack lock acquire|show|release` serialises heavy tests and GPU
     work across all jstack projects on one machine: one heavy job at
