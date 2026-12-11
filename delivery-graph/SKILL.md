@@ -470,14 +470,30 @@ without merging first is refused; `integrated -> verified` needs the
 same coverage at the recorded `candidate_sha`, which must contain the task's reviewed SHA; `verified -> done`
 needs a `landed` record that git proves is in the delivery branch
 (graph field `delivery_branch`, default `main`) via the merged-branch
-check. In order:
+check, plus the candidate-tree proof below when a candidate is
+recorded. In order:
 
 1. **A landed record.**
    - `landing_sha` and `tip_sha` must be full SHAs of real commits, compared case-insensitively. `tip_sha` must not be the base.
    - The landing commit must be an ancestor of the target, and must build on `base_sha` when one is recorded.
-   - While the branch exists, its head must equal `tip_sha`. Once the branch is deleted, `tip_sha` must be contained in the landing commit, so a squash landing needs its branch until `done`.
+   - While the branch exists, its head must equal `tip_sha`. Once the branch is deleted, `tip_sha` must be contained in the landing commit (merge or fast-forward), or the landing must be a squash whose tree equals the tip tree — or, when the caller supplies the graph candidate, the candidate tree. A deleted-branch squash with a differing tree fails closed, even with a verification at the landing revision, because nothing then ties the landing to this task's tip.
 2. **Without a record, the reviewed commit.** It counts when it is in the target and builds on a recorded `base_sha` without being that commit. It must also equal `tip_sha` when one is recorded, and the branch head while the branch exists.
 3. **The git heuristics.** These are the last fallback. A branch with no commits beyond `base_sha`, or one equal to the target's head, is never merged by them.
+
+**Candidate tree equality (T11).** When the graph records a
+`candidate_sha`, `verified -> done` also compares
+`candidate_sha^{tree}` with the landing commit's tree (only full
+commit SHAs reach git; any unreadable tree fails closed). Equal trees
+mean the landing carries exactly the verified candidate, so no new
+verification is needed — this is also what accepts a same-tree squash
+landing after its branch is deleted. Differing trees mean the landing
+carries a different diff than the candidate (for example only one task
+of a multi-task candidate, or a merge that picked up extra main work),
+so done additionally needs passing verifications covering every
+acceptance criterion at the landing revision itself; `run-verification`
+at that revision produces them, and the refusal names both trees'
+commits and the missing landing coverage. A plan with no recorded
+candidate keeps the pre-T11 behavior: no tree comparison is invented.
 
 Proofs 1 and 2 survive branch deletion and fast-forward. `verified -> done` also needs a git repository. Pushing
 or deploying past the delivery branch remains an operator step, never something the CLI does. A green result on
