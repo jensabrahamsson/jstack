@@ -1290,8 +1290,9 @@ class TestMultiProject(CockpitCase):
         self.assertFalse(by_id[entry["id"]]["broken"])
         snap = multi.snapshot_project("broken-one")
         self.assertIsNotNone(snap)
-        self.assertNotIn("green", [l["level"] for l in snap["lamps"]
-                                   if l["id"] == "graph"])
+        graph_lamp = [l for l in snap["lamps"] if l["id"] == "graph"]
+        self.assertEqual(len(graph_lamp), 1)
+        self.assertEqual(graph_lamp[0]["level"], "unknown")
         healthy = multi.snapshot_project(entry["id"])
         self.assertEqual(healthy["frontier"], ["T1"])
 
@@ -1317,7 +1318,7 @@ class TestMultiProject(CockpitCase):
         def lvl(name):
             return {"id": name, "level": name, "label": name, "detail": ""}
         self.assertEqual(cockpit.worst_lamp([]), ("unknown", "UNKNOWN"))
-        self.assertEqual(cockpit.worst_lamp([lvl("green")]), ("green", "GREEN"))
+        self.assertEqual(cockpit.worst_lamp([lvl("green")]), ("green", "OK"))
         self.assertEqual(cockpit.worst_lamp([lvl("green"), lvl("unknown")]),
                          ("unknown", "UNKNOWN"))
         self.assertEqual(cockpit.worst_lamp([lvl("unknown"), lvl("amber")]),
@@ -1420,6 +1421,58 @@ class TestMultiProject(CockpitCase):
         self.assertEqual(caught.exception.code, 0)
         self.assertIn("--all", out.getvalue())
         self.assertIn("--registry", out.getvalue())
+        self.assertIn("implies --all", out.getvalue())
+
+    def test_broken_duplicate_does_not_poison_healthy_project(self):
+        entry, _plan, _repo = self.register(
+            "alpha", make_graph(task("T1", status="ready")))
+        data = json.loads(pathlib.Path(self.registry).read_text(encoding="utf-8"))
+        healthy = data["projects"][0]
+        data["projects"] = [{"id": entry["id"]}, healthy]
+        pathlib.Path(self.registry).write_text(json.dumps(data), encoding="utf-8")
+        multi = self.multi()
+        overview = multi.overview()
+        by_id = {}
+        for card in overview["projects"]:
+            by_id.setdefault(card["id"], []).append(card)
+        self.assertEqual(len(by_id[entry["id"]]), 1)
+        self.assertFalse(by_id[entry["id"]][0]["broken"])
+        self.assertEqual(by_id[entry["id"]][0]["counts"]["total_tasks"], 1)
+        snap = multi.snapshot_project(entry["id"])
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["frontier"], ["T1"])
+
+    def _embedded_snapshot(self, page):
+        import re
+        match = re.search(r"let SNAPSHOT = (.*);\n", page)
+        self.assertIsNotNone(match)
+        return json.loads(match.group(1))
+
+    def test_placeholder_token_in_task_title_survives_render(self):
+        title = "call __SNAPSHOT_URL__ and __STATIC__ now"
+        entry, _plan, _repo = self.register(
+            "alpha", make_graph(task("T1", title=title, status="ready")))
+        snap = self.multi().snapshot_project(entry["id"])
+        url = "/p/%s/api/snapshot.json" % entry["id"]
+        page = cockpit.render_html(snap, snapshot_url=url)
+        self.assertIn('const SNAPSHOT_URL = "%s";' % url, page)
+        self.assertIn("const STATIC_EXPORT = false;", page)
+        embedded = self._embedded_snapshot(page)
+        self.assertEqual(embedded["tasks"][0]["title"], title)
+
+    def test_placeholder_token_in_project_name_survives_render(self):
+        repo = os.path.join(self.tmp, "alpha")
+        os.makedirs(repo, exist_ok=True)
+        plan = write_plan(repo, make_graph(task("T1", status="ready")))
+        name = "__SNAPSHOT_URL__ __STATIC__ proj"
+        self._projects.register_project(plan, home=self.home, name=name)
+        overview = self.multi().overview()
+        page = cockpit.render_html(overview,
+                                   snapshot_url="/api/overview.json")
+        self.assertIn('const SNAPSHOT_URL = "/api/overview.json";', page)
+        self.assertIn("const STATIC_EXPORT = false;", page)
+        embedded = self._embedded_snapshot(page)
+        self.assertEqual(embedded["projects"][0]["name"], name)
 
     def test_cockpit_all_html_export_is_overview(self):
         self.register("alpha", make_graph(task("T1", status="ready")))

@@ -1210,7 +1210,13 @@ def warning_lights(snapshot):
     git_ok = _git_available(snapshot) and not plan_failed
 
     errors = snapshot.get("validation_errors") or []
-    if plan_failed:
+    if snapshot.get("broken_entry"):
+        # A malformed registry entry identifies no plan at all: its
+        # graph lamp is unknown, matching its UNKNOWN overview card.
+        lamps.append(_lamp("graph", "unknown", "Graf",
+                           "broken project entry: %s"
+                           % (snapshot.get("plan_error") or "malformed")))
+    elif plan_failed:
         detail = snapshot.get("plan_error") or "plan could not be loaded"
         lamps.append(_lamp("graph", "red", "Graf",
                            "plan load failed: %s" % detail))
@@ -1832,7 +1838,7 @@ def collect_snapshot(plan, repo=None, runs_dir=None, runner=None, now=None,
 # --------------------------------------------------------------------------
 
 _LEVEL_RANK = {"green": 0, "ok": 0, "unknown": 1, "amber": 2, "red": 3}
-_LEVEL_WORD = {"green": "GREEN", "ok": "OK", "unknown": "UNKNOWN",
+_LEVEL_WORD = {"green": "OK", "ok": "OK", "unknown": "UNKNOWN",
                "amber": "AMBER", "red": "RED"}
 
 
@@ -1871,6 +1877,7 @@ def _broken_project_snapshot(entry, quota, moment):
                     "repo_head": None, "repo_head_short": None,
                     "integration_branch": "main", "delivery_branch": "main",
                     "candidate_sha": None, "candidate_sha_short": None},
+        "broken_entry": True,
         "plan_error": "broken project entry: %s" % (entry.get("error") or "malformed"),
         "git_available": False,
         "git_error": "broken project entry",
@@ -1999,10 +2006,14 @@ class MultiCollector:
         return [e.get("id") for e in self._sync()]
 
     def _entry_for(self, project_id):
+        fallback = None
         for entry in self._sync():
             if entry.get("id") == project_id:
-                return entry
-        return None
+                if not entry.get("broken"):
+                    return entry
+                if fallback is None:
+                    fallback = entry
+        return fallback
 
     def _shared_quota(self, moment):
         with self._quota_lock:
@@ -2611,10 +2622,13 @@ def render_html(snapshot, static=False, nonce=None,
     if not nonce:
         nonce = secrets.token_urlsafe(24)
     nonce_attr = ' nonce="%s"' % html.escape(nonce, quote=True)
+    # Static tokens first, snapshot JSON last: a token appearing in
+    # snapshot text (a task title, a project name) must survive
+    # verbatim instead of being replaced inside the JSON string.
     js = (_PAGE_JS
-          .replace("__SNAPSHOT_JSON__", _snapshot_json_text(snapshot or {}))
           .replace("__STATIC__", "true" if static else "false")
-          .replace("__SNAPSHOT_URL__", json.dumps(snapshot_url)))
+          .replace("__SNAPSHOT_URL__", json.dumps(snapshot_url))
+          .replace("__SNAPSHOT_JSON__", _snapshot_json_text(snapshot or {})))
     return (
         "<!doctype html>\n"
         '<html lang="sv">\n<head>\n<meta charset="utf-8">\n'

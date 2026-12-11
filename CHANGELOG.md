@@ -3,6 +3,20 @@
 ## Unreleased
 
 ### Fixed
+- **Projects registry and machine-wide cockpit review round 2:**
+  - Registry registration and unregistration now hold one advisory
+    lock across the whole read-modify-write, so concurrent processes
+    no longer lose each other's projects.
+  - A placeholder token in snapshot text (a task title or project
+    name) no longer breaks the cockpit page: static tokens are
+    replaced before the snapshot JSON is inserted.
+  - A broken duplicate entry can no longer poison a healthy project's
+    id: the first healthy entry wins its id and losers get a synthetic
+    broken id. A relative `plan_path` now reads as broken.
+  - A broken entry's own page now shows an unknown graph lamp,
+    matching its UNKNOWN card. The worst-lamp word for the green
+    level is `OK`, as in the design, and `--registry` alone is
+    documented as implying `--all`.
 - **The delivery record now survives cleanup.**
   - `done` and `check` no longer reject a landed task after its branch has been deleted. The CLI asks for that deletion right after integration.
   - A task landed by fast-forward is also accepted; its branch head equals the target's.

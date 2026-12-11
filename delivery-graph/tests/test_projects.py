@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 import pathlib
 import shutil
@@ -25,6 +26,20 @@ sys.path.insert(0, SKILL)
 
 import jstack_cli as jc  # noqa: E402
 import projects  # noqa: E402
+
+
+def _register_worker(plan_path, home, barrier):
+    barrier.wait()
+    return projects.register_project(plan_path, home=home)["id"]
+
+
+def _unregister_worker(project_id, home, barrier):
+    barrier.wait()
+    return projects.unregister_project(project_id, home=home)["id"]
+
+
+def _run_job(worker, job, barrier):
+    worker(job, barrier)
 
 
 class ProjectsCase(unittest.TestCase):
@@ -147,9 +162,12 @@ class TestTolerantRead(ProjectsCase):
         self.assertFalse(by_id[good["id"]]["broken"])
         self.assertTrue(by_id["broken-one"]["broken"])
         self.assertIn("no plan path", by_id["broken-one"]["error"])
-        self.assertTrue(by_id[second["id"]]["broken"])  # the duplicate
+        self.assertFalse(by_id[second["id"]]["broken"])  # first healthy wins
         broken = [e for e in registry["projects"] if e["broken"]]
         self.assertEqual(len(broken), 4)
+        duplicates = [e for e in broken if "duplicate" in (e["error"] or "")]
+        self.assertEqual(len(duplicates), 1)
+        self.assertNotEqual(duplicates[0]["id"], second["id"])
 
     def test_corrupt_json_reads_as_empty_with_error(self):
         os.makedirs(os.path.dirname(self.registry_file()))
@@ -158,6 +176,89 @@ class TestTolerantRead(ProjectsCase):
         self.assertEqual(registry["projects"], [])
         self.assertEqual(registry["corrupt"], 1)
         self.assertIn("not valid JSON", registry["error"])
+
+
+class TestConcurrentWrites(ProjectsCase):
+    def _run_concurrently(self, worker, jobs):
+        ctx = multiprocessing.get_context("fork")
+        barrier = ctx.Barrier(len(jobs))
+        procs = [ctx.Process(target=_run_job, args=(worker, job, barrier))
+                 for job in jobs]
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(60)
+        for proc in procs:
+            self.assertEqual(proc.exitcode, 0)
+
+    def test_concurrent_processes_every_registration_survives(self):
+        plans = []
+        for i in range(12):
+            directory = os.path.join(self.tmp, "p%d" % i)
+            os.makedirs(directory)
+            plan = os.path.join(directory, "PLAN.md")
+            pathlib.Path(plan).write_text("# plan %d\n" % i)
+            plans.append(plan)
+
+        def work(plan, barrier):
+            return _register_worker(plan, self.home, barrier)
+
+        self._run_concurrently(work, plans)
+        registered = projects.list_projects(home=self.home)
+        self.assertEqual(len(registered), 12)
+        self.assertEqual({e["plan_path"] for e in registered},
+                         {os.path.abspath(p) for p in plans})
+        self.assertEqual(len({e["id"] for e in registered}), 12)
+
+    def test_concurrent_processes_every_unregister_applies(self):
+        ids = []
+        plans = []
+        for i in range(8):
+            directory = os.path.join(self.tmp, "u%d" % i)
+            os.makedirs(directory)
+            plan = os.path.join(directory, "PLAN.md")
+            pathlib.Path(plan).write_text("# plan %d\n" % i)
+            plans.append(plan)
+            ids.append(projects.register_project(plan, home=self.home)["id"])
+
+        def work(project_id, barrier):
+            return _unregister_worker(project_id, self.home, barrier)
+
+        self._run_concurrently(work, ids[:4])
+        remaining = projects.list_projects(home=self.home)
+        self.assertEqual({e["id"] for e in remaining}, set(ids[4:]))
+
+
+class TestRound2ReadRules(ProjectsCase):
+    def test_relative_plan_path_is_broken_not_healthy(self):
+        good = projects.register_project(self.plan, home=self.home)
+        os.makedirs(os.path.dirname(self.registry_file()), exist_ok=True)
+        data = json.loads(pathlib.Path(self.registry_file()).read_text())
+        data["projects"].append({"id": "rel-one",
+                                 "plan_path": "relative/PLAN.md"})
+        pathlib.Path(self.registry_file()).write_text(json.dumps(data))
+        registry = projects.read_registry(home=self.home)
+        by_id = {e["id"]: e for e in registry["projects"]}
+        self.assertTrue(by_id["rel-one"]["broken"])
+        self.assertIn("absolute", by_id["rel-one"]["error"])
+        self.assertFalse(by_id[good["id"]]["broken"])
+        self.assertEqual(registry["corrupt"], 1)
+
+    def test_broken_duplicate_before_healthy_does_not_poison_id(self):
+        good = projects.register_project(self.plan, home=self.home)
+        data = json.loads(pathlib.Path(self.registry_file()).read_text())
+        healthy = data["projects"][0]
+        data["projects"] = [{"id": good["id"]}, healthy]  # plan-less first
+        pathlib.Path(self.registry_file()).write_text(json.dumps(data))
+        registry = projects.read_registry(home=self.home)
+        healthy_entries = [e for e in registry["projects"]
+                           if e["id"] == good["id"]]
+        self.assertEqual(len(healthy_entries), 1)
+        self.assertFalse(healthy_entries[0]["broken"])
+        broken = [e for e in registry["projects"] if e["broken"]]
+        self.assertEqual(len(broken), 1)
+        self.assertNotEqual(broken[0]["id"], good["id"])
+        self.assertEqual(registry["corrupt"], 1)
 
 
 class TestProjectCli(ProjectsCase):

@@ -1066,7 +1066,9 @@ def main(argv=None):
                                 "projects registry on this one port, with the "
                                 "air-traffic-control overview at / (implies --registry default)")
     cockpit_p.add_argument("--registry", default=None,
-                           help="projects registry file for --all "
+                           help="projects registry file for --all; giving "
+                                "--registry alone also enters machine-wide "
+                                "mode (implies --all) "
                                 "(default: ~/.local/share/jstack/projects.json)")
     # Projects registry (projects.py): parser registration only here, imported
     # lazily in the dispatch branch, like run/cockpit. Register/unregister

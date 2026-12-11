@@ -25,12 +25,18 @@ the pinned heartbeat copy (only ``jstack_cli.py`` and ``heartbeat.py``)
 keeps working without this module.
 """
 
+import contextlib
 import datetime
 import hashlib
 import json
 import os
 import re
 import tempfile
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
 
 SCHEMA_VERSION = 1
 
@@ -115,6 +121,9 @@ def _validate_entry(raw, index):
     if not isinstance(plan_path, str) or not plan_path.strip():
         entry["error"] = "project entry %s has no plan path" % raw_id
         return entry, entry["error"]
+    if not os.path.isabs(plan_path):
+        entry["error"] = ("project entry %s has no absolute plan path" % raw_id)
+        return entry, entry["error"]
     entry["plan_path"] = plan_path
     if isinstance(raw.get("name"), str) and raw["name"].strip():
         entry["name"] = raw["name"]
@@ -159,17 +168,44 @@ def read_registry(path=None, home=None):
         result["corrupt"] = 1
         result["error"] = "registry has no projects list"
         return result
-    seen_ids = set()
+    entries = []
     for index, raw in enumerate(data["projects"]):
         entry, reason = _validate_entry(raw, index)
-        if not reason and entry["id"] in seen_ids:
-            entry, reason = dict(entry), "duplicate project id %s" % entry["id"]
-            entry["broken"] = True
-            entry["error"] = reason
-        seen_ids.add(entry["id"])
-        if reason:
-            result["corrupt"] += 1
-        result["projects"].append(entry)
+        entries.append(entry)
+    # The first healthy entry wins its id. Any other entry carrying
+    # that id (a broken entry placed before the healthy one, or a
+    # later duplicate) is broken under a synthetic id, so it can
+    # never poison the healthy project's id at lookup time.
+    winners = {}
+    for entry in entries:
+        if not entry["broken"] and entry["id"] not in winners:
+            winners[entry["id"]] = entry
+    taken = {e["id"] for e in entries}
+    kept_ids = set()
+    for index, entry in enumerate(entries):
+        winner = winners.get(entry["id"])
+        if winner is not None:
+            is_winner = entry is winner
+        else:
+            # No healthy entry claims this id: the first broken one
+            # keeps it, later ones are synthetic.
+            is_winner = entry["id"] not in kept_ids
+        if is_winner:
+            kept_ids.add(entry["id"])
+            continue
+        if not entry["broken"]:
+            entry["error"] = "duplicate project id %s" % entry["id"]
+        entry["broken"] = True
+        synthetic = "broken-%d" % (index + 1)
+        suffix = 2
+        while synthetic in taken or synthetic in kept_ids:
+            synthetic = "broken-%d-%d" % (index + 1, suffix)
+            suffix += 1
+        entry["id"] = synthetic
+        taken.add(synthetic)
+        kept_ids.add(synthetic)
+    result["projects"] = entries
+    result["corrupt"] = sum(1 for e in entries if e["broken"])
     return result
 
 
@@ -198,6 +234,31 @@ def _atomic_write_registry(target, data):
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def _registry_lock(target):
+    """One advisory lock across a whole read-modify-write step.
+
+    The lock is the registry directory itself, so locking creates
+    no extra file and serialises writers across processes. Callers
+    must not nest this context (register/unregister each take it
+    once; the helpers below never take it).
+    """
+    directory = os.path.dirname(target) or "."
+    os.makedirs(directory, exist_ok=True)
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        yield
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _load_for_write(target):
@@ -251,31 +312,32 @@ def register_project(plan_path, home=None, path=None, name=None, repo=None, now=
         raise ProjectError("project repo must be a string")
     target = registry_path(home=home, path=path)
     absolute = validate_plan_path(plan_path, registry_file=target)
-    data = _load_for_write(target)
-    # Idempotent: the same plan (by real path) keeps its first entry.
-    for raw in data["projects"]:
-        if isinstance(raw, dict) and isinstance(raw.get("plan_path"), str) \
-                and os.path.realpath(raw["plan_path"]) == os.path.realpath(absolute):
-            entry, _reason = _validate_entry(raw, 0)
-            return entry
-    project_id = project_id_for(absolute)
-    existing_ids = {raw.get("id") for raw in data["projects"] if isinstance(raw, dict)}
-    base_id, suffix = project_id, 2
-    while project_id in existing_ids:
-        project_id = "%s-%d" % (base_id, suffix)
-        suffix += 1
-    raw = {
-        "id": project_id,
-        "name": name.strip() if name and name.strip() else _default_name(absolute),
-        "plan_path": absolute,
-        "repo": os.path.abspath(repo) if repo else None,
-        "registered_at": _now_iso(now),
-    }
-    data["projects"] = list(data["projects"]) + [raw]
-    data["v"] = SCHEMA_VERSION
-    _atomic_write_registry(target, data)
-    entry, _reason = _validate_entry(raw, 0)
-    return entry
+    with _registry_lock(target):
+        data = _load_for_write(target)
+        # Idempotent: the same plan (by real path) keeps its first entry.
+        for raw in data["projects"]:
+            if isinstance(raw, dict) and isinstance(raw.get("plan_path"), str) \
+                    and os.path.realpath(raw["plan_path"]) == os.path.realpath(absolute):
+                entry, _reason = _validate_entry(raw, 0)
+                return entry
+        project_id = project_id_for(absolute)
+        existing_ids = {raw.get("id") for raw in data["projects"] if isinstance(raw, dict)}
+        base_id, suffix = project_id, 2
+        while project_id in existing_ids:
+            project_id = "%s-%d" % (base_id, suffix)
+            suffix += 1
+        raw = {
+            "id": project_id,
+            "name": name.strip() if name and name.strip() else _default_name(absolute),
+            "plan_path": absolute,
+            "repo": os.path.abspath(repo) if repo else None,
+            "registered_at": _now_iso(now),
+        }
+        data["projects"] = list(data["projects"]) + [raw]
+        data["v"] = SCHEMA_VERSION
+        _atomic_write_registry(target, data)
+        entry, _reason = _validate_entry(raw, 0)
+        return entry
 
 
 def unregister_project(project_id, home=None, path=None):
@@ -287,21 +349,22 @@ def unregister_project(project_id, home=None, path=None):
     if not isinstance(project_id, str) or not _ID_RE.match(project_id or ""):
         raise ProjectError("project id must be a registry id (letters, digits, '-' or '_')")
     target = registry_path(home=home, path=path)
-    if not os.path.exists(target):
-        raise ProjectError("no such project id: %s" % project_id)
-    data = _load_for_write(target)
-    kept, removed = [], None
-    for raw in data["projects"]:
-        if removed is None and isinstance(raw, dict) and raw.get("id") == project_id:
-            removed, _reason = _validate_entry(raw, 0)
-            continue
-        kept.append(raw)
-    if removed is None:
-        raise ProjectError("no such project id: %s" % project_id)
-    data["projects"] = kept
-    data["v"] = SCHEMA_VERSION
-    _atomic_write_registry(target, data)
-    return removed
+    with _registry_lock(target):
+        if not os.path.exists(target):
+            raise ProjectError("no such project id: %s" % project_id)
+        data = _load_for_write(target)
+        kept, removed = [], None
+        for raw in data["projects"]:
+            if removed is None and isinstance(raw, dict) and raw.get("id") == project_id:
+                removed, _reason = _validate_entry(raw, 0)
+                continue
+            kept.append(raw)
+        if removed is None:
+            raise ProjectError("no such project id: %s" % project_id)
+        data["projects"] = kept
+        data["v"] = SCHEMA_VERSION
+        _atomic_write_registry(target, data)
+        return removed
 
 
 # --------------------------------------------------------------------------
