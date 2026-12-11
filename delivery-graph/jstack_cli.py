@@ -25,6 +25,9 @@ Graph shape (all task fields except id/status optional but validated):
       "delivery_branch": "main",
       "candidate_sha": "<full sha>",
       "limits": {"max_acceptance_criteria": 5, "max_review_rounds": 4},
+      "mandate": {"until": "2026-12-14T10:00:00+01:00",
+                  "delivery_boundary": "merged to local main",
+                  "advance_allowed": false},
       "questions": [{"id": "Q1", "answered": true}],
       "tasks": [{
         "id": "T1", "title": "...", "traces_to": ["R1"],
@@ -234,6 +237,122 @@ def find_cycle(graph):
 
 DEFAULT_LIMITS = {"max_acceptance_criteria": 5, "max_review_rounds": 4}
 
+MANDATE_FIELDS = ("until", "delivery_boundary", "advance_allowed")
+MANDATE_NEAR_EXPIRY_SECONDS = 24 * 3600
+
+
+def _parse_mandate_until(value):
+    """Aware datetime for a mandate `until`, or None. A timezone is required,
+    exactly as heartbeat --until requires one, so the two ends compare."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
+
+
+def mandate_errors(graph):
+    """Errors for the optional top-level `mandate` object; [] when absent.
+
+    Old plans without the object validate unchanged. When present the
+    object must carry a timezone-aware `until`; `delivery_boundary`
+    (non-empty string) and `advance_allowed` (boolean) are optional.
+    Unknown fields are refused so a typo cannot pass silently.
+    """
+    if not isinstance(graph, dict) or "mandate" not in graph:
+        return []
+    mandate = graph.get("mandate")
+    if not isinstance(mandate, dict):
+        return ["mandate must be an object"]
+    errors = []
+    unknown = sorted(set(mandate) - set(MANDATE_FIELDS))
+    if unknown:
+        errors.append("mandate: unknown field(s) %s (want %s)"
+                      % (", ".join(unknown), ", ".join(MANDATE_FIELDS)))
+    if "until" not in mandate:
+        errors.append("mandate.until is required when mandate is present")
+    elif _parse_mandate_until(mandate.get("until")) is None:
+        errors.append("mandate.until must be an ISO timestamp with a timezone "
+                      "(for example 2026-12-14T10:00:00+01:00)")
+    if "delivery_boundary" in mandate:
+        boundary = mandate.get("delivery_boundary")
+        if not isinstance(boundary, str) or not boundary.strip():
+            errors.append("mandate.delivery_boundary must be a non-empty string")
+    if "advance_allowed" in mandate and not isinstance(mandate.get("advance_allowed"), bool):
+        errors.append("mandate.advance_allowed must be a boolean")
+    return errors
+
+
+def mandate_info(graph, moment=None):
+    """Machine-readable mandate state for status, heartbeat and cockpit.
+
+    `state` is one of absent, invalid, ok, near_expiry, expired. The
+    mandate end is always reported separately from any heartbeat end:
+    this dict never reads the heartbeat record.
+    """
+    if moment is None:
+        moment = datetime.datetime.now(datetime.timezone.utc)
+    elif moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    present = isinstance(graph, dict) and "mandate" in graph
+    mandate = graph.get("mandate") if present else None
+    errors = mandate_errors(graph) if present else []
+    valid = bool(present and not errors)
+    until_dt = _parse_mandate_until(mandate.get("until")) if valid else None
+    seconds = int((until_dt - moment).total_seconds()) if until_dt else None
+    if not present:
+        state = "absent"
+    elif not valid:
+        state = "invalid"
+    elif seconds is not None and seconds <= 0:
+        state = "expired"
+    elif seconds is not None and seconds <= MANDATE_NEAR_EXPIRY_SECONDS:
+        state = "near_expiry"
+    else:
+        state = "ok"
+    boundary = mandate.get("delivery_boundary") if isinstance(mandate, dict) else None
+    advance = mandate.get("advance_allowed") if isinstance(mandate, dict) else None
+    return {
+        "present": present,
+        "graph_object_present": bool(isinstance(mandate, dict) and mandate),
+        "valid": valid,
+        "errors": errors,
+        "state": state,
+        "until": until_dt.isoformat() if until_dt else None,
+        "until_dt": until_dt,
+        "delivery_boundary": boundary if isinstance(boundary, str) else None,
+        "advance_allowed": advance if isinstance(advance, bool) else None,
+        "seconds_remaining": seconds,
+        "expired": state == "expired",
+        "near_expiry": state == "near_expiry",
+    }
+
+
+def mandate_line(graph, moment=None):
+    """One status line for the mandate, or None when absent. The word
+    MANDATE EXPIRED is printed as its own phrase so it cannot be confused
+    with a heartbeat EXPIRED note."""
+    info = mandate_info(graph, moment)
+    if not info["present"]:
+        return None
+    if not info["valid"]:
+        return ("mandate: invalid object (%s); heartbeat expiry, if any, is separate"
+                % "; ".join(info["errors"]))
+    if info["state"] == "expired":
+        return ("MANDATE EXPIRED: mandate until %s (mandate end; "
+                "heartbeat expiry, if any, is separate)" % info["until"])
+    if info["state"] == "near_expiry":
+        return ("mandate: near expiry, until %s (mandate end; "
+                "heartbeat expiry is separate)" % info["until"])
+    return ("mandate: until %s; delivery_boundary %s; advance_allowed %s "
+            "(mandate end; heartbeat expiry is separate)"
+            % (info["until"], info["delivery_boundary"] or "not stated",
+               info["advance_allowed"]))
+
 
 def _limit(graph, name):
     value = (graph.get("limits") or {}).get(name) if isinstance(graph.get("limits"), dict) else None
@@ -289,6 +408,7 @@ def validate(graph):
                 if name in DEFAULT_LIMITS and (not isinstance(value, int)
                                                or isinstance(value, bool) or value < 1):
                     errors.append("limits.%s must be a positive integer" % name)
+    errors.extend(mandate_errors(graph))
     by_id, seen = {}, set()
     for task in graph["tasks"]:
         if not isinstance(task, dict) or not task.get("id"):
@@ -856,6 +976,9 @@ def render_status(graph):
     hb_line = heartbeat.graph_line(graph)
     if hb_line:
         lines.append(hb_line)
+    mandate_text = mandate_line(graph)
+    if mandate_text:
+        lines.append(mandate_text)
     return "\n".join(lines)
 
 
