@@ -804,10 +804,19 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
     return record
 
 
+def _same_revision(left, right):
+    """Revisions match exactly, or as full SHAs ignoring case (git
+    accepts both spellings; a different SHA never matches)."""
+    if left == right:
+        return True
+    return bool(_valid_sha(left) and _valid_sha(right)
+                and left.lower() == right.lower())
+
+
 def covered_criteria(task, revision):
     covered = set()
     for ver in task.get("verifications") or []:
-        if ver.get("result") == "pass" and ver.get("revision") == revision:
+        if ver.get("result") == "pass" and _same_revision(ver.get("revision"), revision):
             covered.update(ver.get("criteria") or [])
     return covered
 
@@ -825,7 +834,8 @@ def verification_errors(task, revision, what):
                       % (task["id"], what, revision, ", ".join(missing),
                          ", ".join(sorted(covered)) or "none"))
     stale = [v for v in task.get("verifications") or []
-             if v.get("result") == "pass" and v.get("revision") != revision]
+             if v.get("result") == "pass"
+             and not _same_revision(v.get("revision"), revision)]
     if stale and not covered:
         errors.append("%s: passing verification exists only at old revision(s) %s, "
                       "not at %s" % (task["id"],
@@ -974,12 +984,44 @@ def _ancestor(repo, older, newer):
     return bool(got and got[0] == 0)
 
 
-def is_merged(task, repo, target="main"):
+def _commit_tree(repo, sha):
+    """The tree SHA of a full commit SHA, or None on any failure.
+
+    Only a validated full SHA reaches git (never a ref name), so the
+    revision argument cannot smuggle flags or another object type;
+    any git error fails closed with None.
+    """
+    if not _valid_sha(sha):
+        return None
+    got = run_git(repo, "rev-parse", "--verify", "%s^{tree}" % sha.lower())
+    if not got or got[0] != 0:
+        return None
+    tree = got[1].strip().lower()
+    return tree if _valid_sha(tree) else None
+
+
+def _trees_equal(repo, left_sha, right_sha):
+    """True only when both commits exist and carry the same tree;
+    False when the trees differ; None when either tree is unreadable."""
+    left_tree = _commit_tree(repo, left_sha)
+    if left_tree is None:
+        return None
+    right_tree = _commit_tree(repo, right_sha)
+    if right_tree is None:
+        return None
+    return left_tree == right_tree
+
+
+def is_merged(task, repo, target="main", candidate_sha=None):
     """Merged-ness per delegated-autonomy/reference/merged-branch-check.md.
 
     Returns (merged, reason). The landed record is primary evidence; git
     signals are a fallback heuristic. A branch with zero own commits is
-    never merged (it may be a fresh builder worktree).
+    never merged (it may be a fresh builder worktree). `candidate_sha`
+    (the graph candidate, when the caller has one) is a second tree
+    reference for a deleted-branch squash landing: the landing counts
+    when its tree equals the candidate's tree even if it differs from
+    the tip's tree. It never weakens the other landed-record guards.
     """
     branch = task.get("branch")
     if not repo or not branch:
@@ -998,17 +1040,31 @@ def is_merged(task, repo, target="main"):
             return False, "landed.tip_sha %r must be a commit of the task's own work" % (tip,)
         if base and (landing == base or not _ancestor(repo, base, landing)):
             return False, "landing commit %s does not build on base %s" % (landing, base)
+        squash = False
         if head is not None:
             if tip and tip != head:
                 return False, "branch tip moved after landing (%s != %s)" % (head, tip)
-        else:
-            # Branch gone: the recorded tip is the only link to the task's work. It must be a real
-            # commit inside the landing (merge, fast-forward). A squash landing fails closed here.
-            if not _ancestor(repo, tip, landing):
+        elif not _ancestor(repo, tip, landing):
+            # Branch gone: the recorded tip is the only link to the task's work. A merge or
+            # fast-forward landing contains it. A squash landing does not, so it counts only
+            # when its tree is exactly the tip's tree (or, when a candidate is supplied, the
+            # candidate's tree); any other landing fails closed here.
+            squash = _trees_equal(repo, tip, landing) is True
+            if not squash and candidate_sha is not None:
+                candidate = _norm(candidate_sha)
+                if _is_commit(repo, candidate):
+                    squash = _trees_equal(repo, candidate, landing) is True
+            if not squash:
                 return False, ("branch %s removed and tip %s is not contained in landing %s "
-                               "(squash landings need the branch until done)" % (branch, tip, landing))
+                               "(squash landing tree differs from the tip tree and the "
+                               "candidate tree; not contained in landing)" % (branch, tip, landing))
         if _ancestor(repo, landing, target):
-            note = "" if head is not None else " (branch %s already removed)" % branch
+            if squash:
+                note = " (squash landing with the same tree; branch %s already removed)" % branch
+            elif head is not None:
+                note = ""
+            else:
+                note = " (branch %s already removed)" % branch
             return True, "landed record: %s is in %s%s" % (landing, target, note)
         return False, "landing commit %s is not an ancestor of %s" % (landing, target)
     # Without a record, the proof the integrated transition accepts: the reviewed commit is in the
