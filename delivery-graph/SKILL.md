@@ -158,10 +158,17 @@ platform allows; a corrupt file is skipped and counted, never fatal.
 `register` creates a `starting` run before the agent starts, `touch`
 refreshes `last_seen_at` (and promotes `starting` to `running`),
 `bind` records the vendor session id, and `finish` sets the end values
-once (repeating it with the same values succeeds). A `starting` or
-`running` run whose pid is dead reads as `lost` at reading time only
-(liveness also requires a reasonable start time, because pids are
-reused); the stored file is not rewritten. `list [--task T] [--live] [--json]` and
+once (repeating it with the same values succeeds). `register` records
+no pid unless `--pid` is passed (the agent pid is not known when the
+run is registered before the agent starts, and the registering CLI
+process exits at once), so a run without a pid reads as liveness
+`unknown`, never `lost`. A `starting` or
+`running` run whose recorded pid is dead reads as `lost` at reading
+time only; the stored file is not rewritten. Liveness is only an
+`os.kill` probe plus a sanity check that the recorded start time is
+parseable and not in the future: the owning process's start time is
+never compared, so a reused pid can still read as `live`, and `live`
+is never proof that the original agent process is running. `list [--task T] [--live] [--json]` and
 `show <run_id> [--json]` read the registry; `attribution --goal G
 [--out F]` emits the openai-usage form (measurable Codex runs keep
 their thread id and `source: codex`; every other run is `source: none`

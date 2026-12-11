@@ -10,12 +10,14 @@ import datetime
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +80,37 @@ def git(repo, *args):
         capture_output=True, text=True)
     assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
     return proc.stdout.strip()
+
+
+def _concurrent_child(directory, run_id, op, value, now_iso, queue):
+    """One writer process for the concurrency tests (top-level for fork/spawn).
+
+    The read is slowed after it returns, which widens the read-modify-write
+    window to a scheduler pause between the read and the write. A correct
+    registry holds its lock across that pause, so the other process still
+    reads the first process's result.
+    """
+    try:
+        original_get = runs.get_run
+
+        def slow_get(dir_arg, id_arg):
+            found = original_get(dir_arg, id_arg)
+            time.sleep(0.3)
+            return found
+
+        runs.get_run = slow_get
+        moment = datetime.datetime.fromisoformat(now_iso)
+        if op == "bind":
+            runs.bind_run(directory, run_id, value, now=moment)
+        elif op == "touch":
+            runs.touch_run(directory, run_id, now=moment)
+        elif op == "finish":
+            runs.finish_run(directory, run_id, value, now=moment)
+        queue.put((op, value, "ok", ""))
+    except runs.RunError as exc:
+        queue.put((op, value, "refused", str(exc)))
+    except Exception as exc:  # surfaced to the parent as a test failure
+        queue.put((op, value, "error", "%s: %s" % (type(exc).__name__, exc)))
 
 
 class RegistryCase(unittest.TestCase):
@@ -200,6 +233,28 @@ class TestHashDeclared(unittest.TestCase):
             with self.assertRaises(runs.RunError, msg=rel):
                 runs.hash_file_declared(rel, self.repo)
 
+    def test_symlink_declared_file_refused(self):
+        link = os.path.join(self.repo, "sub", "link.md")
+        try:
+            os.symlink(os.path.join(self.repo, "sub", "doc.md"), link)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("symlinks unavailable: %s" % exc)
+        with self.assertRaises(runs.RunError):
+            runs.hash_file_declared("sub/link.md", self.repo)
+        with self.assertRaises(runs.RunError):
+            runs.hash_file_declared(link, self.repo)
+
+    def test_secret_directory_names_matched_case_insensitively(self):
+        for messy in (".AWS/config", ".Aws/config", ".SSH/id_ed25519"):
+            part = os.path.join(self.repo, *messy.split("/"))
+            os.makedirs(os.path.dirname(part), exist_ok=True)
+            with open(part, "w") as handle:
+                handle.write("sentinel\n")
+            with self.assertRaises(runs.RunError, msg=messy):
+                runs.hash_file_declared(messy, self.repo)
+            with self.assertRaises(runs.RunError, msg=messy):
+                runs.hash_file_declared(part, self.repo)
+
 
 class TestStorage(unittest.TestCase):
     def setUp(self):
@@ -237,7 +292,7 @@ class TestStorage(unittest.TestCase):
         with self.assertRaises(runs.RunError):
             runs.write_run(self.runs_dir, record(status="lost"))
 
-    def test_finish_idempotent_and_conflict_refused(self):
+    def test_finish_idempotent(self):
         runs.write_run(self.runs_dir, record())
         rid = None
         got, _ = runs.read_runs(self.runs_dir)
@@ -271,6 +326,11 @@ class TestLiveness(unittest.TestCase):
         finished = record(status="exited", ended_at="2026-12-11T11:00:00+00:00",
                           exit_code=0)
         self.assertEqual(runs.run_liveness(finished, NOW, alive)[0], "dead")
+
+    def test_live_reason_does_not_overstate_pid_reuse_check(self):
+        state, reason = runs.run_liveness(record(), NOW, lambda pid: True)
+        self.assertEqual(state, "live")
+        self.assertIn("reuse", reason)  # a live pid may be a reused pid
 
     def test_liveness_does_not_modify_record(self):
         rec = record()
@@ -326,7 +386,7 @@ class TestCliRoundtrip(RegistryCase):
         code, _, _ = run_cli("--plan", self.plan, "run", "touch", rid)
         self.assertEqual(code, 1)  # finished runs cannot be touched
 
-    def test_register_unknown_task_refused_no_file(self):
+    def test_register_unknown_task_refused(self):
         code, out, _ = self.register(task="T9")
         self.assertEqual(code, 1)
         self.assertIn("unknown task T9", out)
@@ -452,6 +512,105 @@ class TestCliRoundtrip(RegistryCase):
         self.assertEqual(shown["liveness"], "dead")
         self.assertEqual(open(path, "rb").read(), before)  # file untouched
         self.assertEqual(json.loads(before)["status"], "starting")
+
+    def test_subprocess_register_then_list_reads_unknown_not_lost(self):
+        # Major 1: through the real CLI the registering process exits at
+        # once, so a default pid would be dead on the first list. With no
+        # --pid the record must carry pid null and read as unknown.
+        cli = os.path.join(SKILL, "jstack_cli.py")
+
+        def cli_proc(*argv):
+            return subprocess.run([sys.executable, cli, "--plan", self.plan] + list(argv),
+                                  capture_output=True, text=True, cwd=self.repo)
+
+        proc = cli_proc("run", "register", "--task", "T1", "--role", "builder",
+                        "--vendor", "muse", "--model", "muse-ember-1.1",
+                        "--effort", "medium", "--worktree", self.worktree,
+                        "--branch", "feat/t1", "--base", self.base,
+                        "--brief", self.brief, "--skill", "delivery-graph")
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        rid = self.registered_id(proc.stdout)
+        with open(os.path.join(self.runs_dir, rid + ".json")) as handle:
+            stored = json.load(handle)
+        self.assertIsNone(stored["pid"])
+        proc = cli_proc("run", "list", "--json")
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        shown = json.loads(proc.stdout)["runs"][0]
+        self.assertEqual(shown["run_id"], rid)
+        self.assertEqual(shown["status"], "starting")
+        self.assertEqual(shown["liveness"], "unknown")
+
+    def test_attribution_out_through_symlinked_dir_refused(self):
+        # Minor 2: --out via a symlinked parent still names the plan file.
+        before = open(self.plan, "rb").read()
+        alias_dir = os.path.join(self.dir, "alias")
+        try:
+            os.symlink(self.repo, alias_dir)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("symlinks unavailable: %s" % exc)
+        code, out, _ = run_cli("--plan", self.plan, "run", "attribution",
+                               "--goal", "g", "--out",
+                               os.path.join(alias_dir, "PLAN.md"))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(open(self.plan, "rb").read(), before)
+
+
+class TestConcurrentWriters(unittest.TestCase):
+    """Major 2: two processes updating one run must not lose updates."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.runs_dir = os.path.join(self.dir, "runs")
+        self.rec = record(status="starting")
+        runs.write_run(self.runs_dir, self.rec)
+        self.rid = self.rec["run_id"]
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _run_pair(self, first, second):
+        try:
+            ctx = multiprocessing.get_context("fork")
+        except ValueError:
+            ctx = multiprocessing.get_context()
+        queue = ctx.Queue()
+        procs = []
+        for op, value, moment in (first, second):
+            proc = ctx.Process(target=_concurrent_child,
+                               args=(self.runs_dir, self.rid, op, value,
+                                     moment.isoformat(), queue))
+            proc.start()
+            procs.append(proc)
+        results = []
+        for _ in range(2):
+            results.append(queue.get(timeout=30))
+        for proc in procs:
+            proc.join(timeout=10)
+            self.assertEqual(proc.exitcode, 0)
+        queue.close()
+        return results
+
+    def test_concurrent_bind_and_touch_keep_both(self):
+        bind_at = NOW + datetime.timedelta(hours=1)
+        touch_at = NOW + datetime.timedelta(hours=2)
+        results = self._run_pair(("bind", "thread-concurrent", bind_at),
+                                 ("touch", None, touch_at))
+        self.assertEqual(sorted(r[2] for r in results), ["ok", "ok"], results)
+        final = runs.get_run(self.runs_dir, self.rid)
+        self.assertEqual(final["vendor_session_id"], "thread-concurrent")
+        self.assertEqual(final["status"], "running")  # touch promotion kept
+        self.assertIn(final["last_seen_at"],
+                      {bind_at.isoformat(), touch_at.isoformat()})
+
+    def test_concurrent_conflicting_finishes_exactly_one_wins(self):
+        results = self._run_pair(("finish", 0, NOW + datetime.timedelta(hours=1)),
+                                 ("finish", 1, NOW + datetime.timedelta(hours=2)))
+        outcomes = sorted(r[2] for r in results)
+        self.assertEqual(outcomes, ["ok", "refused"], results)
+        winner = [r for r in results if r[2] == "ok"][0]
+        final = runs.get_run(self.runs_dir, self.rid)
+        self.assertEqual(final["exit_code"], winner[1])
+        self.assertEqual(final["status"], "exited" if winner[1] == 0 else "failed")
 
 
 class TestPinnedCopy(unittest.TestCase):

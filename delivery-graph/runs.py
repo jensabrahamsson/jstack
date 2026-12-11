@@ -158,7 +158,8 @@ def _secret_path_reason(path):
     """A short reason string when `path` looks like secret material, else None."""
     parts = [p for p in re.split(r"[\\/]", os.path.normpath(path)) if p not in ("", ".", "..")]
     for part in parts[:-1]:
-        if part in _SECRET_DIR_NAMES or part.startswith(".env"):
+        lowered = part.lower()
+        if lowered in _SECRET_DIR_NAMES or lowered.startswith(".env"):
             return "under secret directory %s" % part
     base = parts[-1].lower() if parts else ""
     if base == ".env" or base.startswith(".env."):
@@ -186,20 +187,28 @@ def hash_file_declared(path, repo):
     reason = _secret_path_reason(path)
     if reason:
         raise RunError("refusing to hash %s (%s)" % (path, reason))
+    # Test the unresolved path for a symlink first: after realpath the
+    # final component is resolved, so an islink check there never fires.
+    # Only the final component is tested, so a symlinked parent earlier
+    # in the path (for example /tmp on some systems) stays allowed.
     if os.path.isabs(path):
-        resolved = os.path.realpath(path)
+        unresolved = path
     else:
         if not repo:
             raise RunError("relative declared file %s needs a repo to resolve against" % path)
-        resolved = os.path.realpath(os.path.join(repo, path))
+        unresolved = os.path.join(repo, path)
+    if os.path.islink(unresolved):
+        raise RunError("refusing to hash symlink %s" % path)
+    if os.path.isabs(path):
+        resolved = os.path.realpath(path)
+    else:
+        resolved = os.path.realpath(unresolved)
         root = os.path.realpath(repo)
         if resolved != root and not resolved.startswith(root + os.sep):
             raise RunError("declared file %s escapes the repo" % path)
     reason = _secret_path_reason(resolved)
     if reason:
         raise RunError("refusing to hash %s (%s)" % (path, reason))
-    if os.path.islink(resolved):
-        raise RunError("refusing to hash symlink %s" % path)
     if not os.path.isfile(resolved):
         raise RunError("declared file %s does not exist or is not a regular file" % path)
     digest = hashlib.sha256()
@@ -386,32 +395,45 @@ def _atomic_write_record(directory, record):
     return path
 
 
-def write_run(directory, record):
-    """Validate and write one record atomically under the runs lock.
+def _write_run_locked(directory, record):
+    """Validate and write one record; the caller must hold the runs lock.
 
     Refuses to overwrite a file whose stored run_id differs from the
     file's run_id, so an update can never land in another run's file.
-    Returns the file path written.
+    Returns the file path written. Splitting this out lets the update
+    helpers hold the lock across read, modify and write without nesting
+    a second flock on the same file (which would deadlock).
     """
     errors = validate_run(record, None)
     if errors:
         raise RunError("; ".join(errors))
     if record["status"] == "lost":
         raise RunError("lost is derived at reading time and is never written")
-    os.makedirs(directory, exist_ok=True)
     path = _run_path(directory, record["run_id"])
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                stored = json.load(handle)
+        except (OSError, ValueError):
+            raise RunError("refusing to overwrite unreadable run file %s" % path)
+        if not isinstance(stored, dict) or stored.get("run_id") != record["run_id"]:
+            raise RunError("file %s holds run_id %r, not %s; refusing to overwrite"
+                           % (path, stored.get("run_id") if isinstance(stored, dict) else None,
+                              record["run_id"]))
+    return _atomic_write_record(directory, record)
+
+
+def write_run(directory, record):
+    """Validate and write one record atomically under the runs lock.
+
+    Returns the file path written. Update helpers that read a record,
+    change it and write it back must hold the lock across all three
+    steps (see `_update_run` and `finish_run`), not call this after an
+    unlocked read, or a concurrent writer's change is lost.
+    """
+    os.makedirs(directory, exist_ok=True)
     with _runs_lock(directory):
-        if os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as handle:
-                    stored = json.load(handle)
-            except (OSError, ValueError):
-                raise RunError("refusing to overwrite unreadable run file %s" % path)
-            if not isinstance(stored, dict) or stored.get("run_id") != record["run_id"]:
-                raise RunError("file %s holds run_id %r, not %s; refusing to overwrite"
-                               % (path, stored.get("run_id") if isinstance(stored, dict) else None,
-                                  record["run_id"]))
-        return _atomic_write_record(directory, record)
+        return _write_run_locked(directory, record)
 
 
 def _sort_key(record):
@@ -467,13 +489,25 @@ def get_run(directory, run_id):
 
 
 def _update_run(directory, run_id, changes, refuse_finished):
-    record = get_run(directory, run_id)
-    if refuse_finished and record["status"] in ("exited", "failed"):
-        raise RunError("run %s is already finished (%s); refusing to change it"
-                       % (run_id, record["status"]))
-    record.update(changes)
-    write_run(directory, record)
-    return record
+    """Read, change and write one record under a single lock hold.
+
+    `changes` is a dict, or a callable taking the stored record and
+    returning a dict to merge in (for changes that depend on the stored
+    values, such as touch promoting `starting` to `running`). Holding
+    the lock across all three steps means a concurrent writer cannot
+    slip in between the read and the write and lose its update.
+    """
+    os.makedirs(directory, exist_ok=True)
+    with _runs_lock(directory):
+        record = get_run(directory, run_id)
+        if refuse_finished and record["status"] in ("exited", "failed"):
+            raise RunError("run %s is already finished (%s); refusing to change it"
+                           % (run_id, record["status"]))
+        if callable(changes):
+            changes = changes(record)
+        record.update(changes)
+        _write_run_locked(directory, record)
+        return record
 
 
 def bind_run(directory, run_id, vendor_session_id, now=None):
@@ -487,10 +521,14 @@ def bind_run(directory, run_id, vendor_session_id, now=None):
 
 def touch_run(directory, run_id, now=None):
     """Refresh last_seen_at; a `starting` run becomes `running`."""
-    record = get_run(directory, run_id)
-    changes = {"last_seen_at": _now_iso(now)}
-    if record["status"] == "starting":
-        changes["status"] = "running"
+    stamp = _now_iso(now)
+
+    def changes(record):
+        merged = {"last_seen_at": stamp}
+        if record["status"] == "starting":
+            merged["status"] = "running"
+        return merged
+
     return _update_run(directory, run_id, changes, refuse_finished=True)
 
 
@@ -504,20 +542,24 @@ def finish_run(directory, run_id, exit_code, report=None, now=None):
         raise RunError("exit_code must be an integer, not %r" % (exit_code,))
     if report is not None and (not isinstance(report, str) or not report.strip()):
         raise RunError("--report must be a non-empty path when given")
-    record = get_run(directory, run_id)
-    if record["status"] in ("exited", "failed"):
-        same_report = report is None or (record.get("report") or {}).get("path") == report
-        if record["exit_code"] == exit_code and same_report:
-            return record
-        raise RunError("run %s already finished with exit_code %r; refusing a second finish"
-                       % (run_id, record["exit_code"]))
-    record["ended_at"] = _now_iso(now)
-    record["exit_code"] = exit_code
-    record["status"] = "exited" if exit_code == 0 else "failed"
-    if report is not None:
-        record["report"] = {"path": report}
-    write_run(directory, record)
-    return record
+    # The whole check-and-set runs under one lock hold, so two concurrent
+    # finishes cannot both pass the not-yet-finished check.
+    os.makedirs(directory, exist_ok=True)
+    with _runs_lock(directory):
+        record = get_run(directory, run_id)
+        if record["status"] in ("exited", "failed"):
+            same_report = report is None or (record.get("report") or {}).get("path") == report
+            if record["exit_code"] == exit_code and same_report:
+                return record
+            raise RunError("run %s already finished with exit_code %r; refusing a second finish"
+                           % (run_id, record["exit_code"]))
+        record["ended_at"] = _now_iso(now)
+        record["exit_code"] = exit_code
+        record["status"] = "exited" if exit_code == 0 else "failed"
+        if report is not None:
+            record["report"] = {"path": report}
+        _write_run_locked(directory, record)
+        return record
 
 
 # --------------------------------------------------------------------------
@@ -541,10 +583,12 @@ def run_liveness(record, now=None, pid_alive=None):
     """Return (state, reason): state is `live`, `dead` or `unknown`.
 
     A pid counts as live only when the pid probe says alive and the
-    recorded start time is reasonable (parseable, not in the future),
-    because pids are reused. `pid_alive` is an injectable callable
-    pid -> bool for tests; None uses the os.kill probe. This function
-    never modifies the record or its file.
+    recorded start time is reasonable (parseable, not in the future).
+    That is only a sanity check on the recorded start time: the start
+    time of the process that now owns the pid is never compared, so a
+    reused pid can still read as live. `pid_alive` is an injectable
+    callable pid -> bool for tests; None uses the os.kill probe. This
+    function never modifies the record or its file.
     """
     status = record.get("status") if isinstance(record, dict) else None
     if status in ("exited", "failed"):
@@ -568,7 +612,8 @@ def run_liveness(record, now=None, pid_alive=None):
         datetime.datetime.now(datetime.timezone.utc)
     if started > moment + datetime.timedelta(seconds=60):
         return "unknown", "pid %d alive but started_at is in the future" % pid
-    return "live", "pid %d alive with a reasonable start time" % pid
+    return "live", ("pid %d alive with a reasonable start time; pid reuse "
+                     "is not excluded" % pid)
 
 
 def _derived(record, now=None, pid_alive=None):
@@ -665,7 +710,12 @@ def _register(args, graph, repo, directory):
         "effort": args.effort,
         "profile": args.profile,
         "vendor_session_id": args.vendor_session_id,
-        "pid": args.pid if args.pid is not None else os.getpid(),
+        # No default pid: register runs before the agent starts, so the
+        # only pid known here is this short-lived CLI process. Recording
+        # it would make every run read as lost on the first list. Agents
+        # that know their pid pass --pid explicitly; otherwise pid stays
+        # null and liveness reads as unknown.
+        "pid": args.pid,
         "worktree": args.worktree or (task or {}).get("worktree") or repo or "",
         "branch": args.branch or (task or {}).get("branch") or "",
         "base_sha": args.base or (task or {}).get("base_sha") or "",
@@ -686,10 +736,12 @@ def _register(args, graph, repo, directory):
         for error in errors:
             print("error: %s" % error)
         return 1
-    if os.path.exists(_run_path(directory, run_id)):
-        print("error: run file for %s already exists; refusing to overwrite" % run_id)
-        return 1
-    write_run(directory, record)
+    os.makedirs(directory, exist_ok=True)
+    with _runs_lock(directory):
+        if os.path.exists(_run_path(directory, run_id)):
+            print("error: run file for %s already exists; refusing to overwrite" % run_id)
+            return 1
+        _write_run_locked(directory, record)
     print("%s: registered (task %s, role %s, vendor %s, status starting)"
           % (run_id, record["task"], record["role"], record["vendor"]))
     return 0
@@ -735,8 +787,10 @@ def _attribution(args, directory, plan_path):
     result = attribution_from_runs(records, args.goal)
     text = json.dumps(result, indent=2) + "\n"
     if args.out:
-        target = os.path.abspath(args.out)
-        if plan_path and target == os.path.abspath(plan_path):
+        # realpath on both sides, so an --out that reaches the plan
+        # through a symlinked parent directory is refused too.
+        target = os.path.realpath(args.out)
+        if plan_path and target == os.path.realpath(plan_path):
             raise RunError("refusing to write attribution over the plan file")
         parent = os.path.dirname(target) or "."
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".attribution-", suffix=".tmp")
