@@ -1,5 +1,9 @@
 """Durable heartbeats for jstack: `jstack heartbeat ...` and `jstack session ...`.
 
+Vendor adapter surface, not vendor-neutral core (T20): launching a
+headless vendor agent and generating its sandbox settings are
+per-vendor by design (see the version table in README.md).
+
 A heartbeat is an OS-scheduler job (launchd on macOS, a systemd user timer
 on Linux) that wakes a headless agent on an interval with the HEARTBEAT.md
 prompt. It survives terminal close, crash and sleep, unlike a session cron.

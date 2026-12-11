@@ -192,9 +192,10 @@ a [log](delegated-autonomy/templates/LOG.md), a
 
 The CLI is the repo's `delivery-graph/jstack` entry point. Commands:
 `validate`, `ready`, `check`, `status`, `start`, `transition`, `render`,
-`set-tip`, `record-review`, `record-verification`, `record-attempt`,
-`heartbeat` (`install`, `status`, `uninstall`, `run`) and `session`
-(`start`, `stop`, `status`). Run `python3 delivery-graph/jstack --help`
+`set-tip`, `record-review`, `record-verification`, `run-verification`,
+`record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
+`agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
+`session` (`start`, `stop`, `status`). Run `python3 delivery-graph/jstack --help`
 for flags. On some machines `jstack` on `PATH` is the Java tool, so invoke
 it by path or put `delivery-graph` first on `PATH`.
 
@@ -266,6 +267,99 @@ the repo root with `sh run_tests.sh` (no dependencies).
 
 **Versioning.** jstack follows [semver](https://semver.org); this is 1.0.0.
 See [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## Plugin packaging: core, host plugins, and the skill path
+
+Packaging is moving toward a plugin, in this order: a vendor-neutral
+core first (this task), then one thin plugin per host (Claude Code,
+Muse and Codex; agy as a host is still unknown and waits for its
+plugin surface to be known), installed locally first. The three paths
+below coexist without contradicting each other:
+
+- **The core** is vendor-neutral and standard-library only: the CLI
+  (`delivery-graph/jstack`), the plan graph it validates, the run
+  registry (`runs.py`), the machine-wide projects registry
+  (`projects.py`), the message queue (`messages.py`), the machine
+  lock (`machinelock.py`), the cockpit server and its `--html`
+  snapshot (`cockpit.py`), and the read-only MCP server over stdio
+  (`mcp_server.py`, also `jstack mcp`). The core runs with no host
+  installed at all: given a plan and a git repository it answers
+  `validate`, `status`, `run list`, `msg list`, `cockpit --html` and
+  MCP reads from a plain Python 3.10+ interpreter (pinned by
+  `delivery-graph/tests/test_plugin_core_boundary.py` with an empty
+  temporary HOME and a PATH that contains no host binary). Its only
+  machine-wide state is the vendor-neutral `~/.local/share/jstack/`
+  directory (projects registry, machine lock, heartbeat records) and
+  `<git-common-dir>/jstack/` for runs and messages; it never reads or
+  writes a host's own configuration directory. Vendor names appear in
+  core modules only as data (a run record's `vendor` label), never as
+  a path or a behavioural assumption.
+- **A host plugin** (later tasks) is a thin per-host package that
+  points at this same core by absolute path and adds only what the
+  host needs to discover it: the skill texts, host hooks or commands,
+  and a read-only MCP registration. The skills stay plain text inside
+  the plugin; there is one implementation of every rule, in the core,
+  and the MCP server reuses the CLI functions rather than copying
+  them. Manifest details per host (file names, fields, install
+  commands) are deliberately not fixed here and must not be guessed;
+  each host plugin task fixes them against that host's current
+  documented help text.
+- **The skill path above keeps working unchanged.** Linking or
+  copying the three skill directories from a clone of this repo (the
+  Install section) is still a complete way to use jstack today, with
+  or without any plugin: the skills are the same texts a plugin will
+  carry, and the CLI the skills call is the core above. A plugin is
+  packaging and discovery around the core, not a replacement for the
+  skill texts.
+
+Every host starts and versions the core the same way, whatever the
+host:
+
+```bash
+python3 delivery-graph/jstack --version        # jstack 1.0.0
+python3 delivery-graph/jstack version          # core version, then every surface
+python3 delivery-graph/jstack version --json   # machine-readable capabilities
+python3 delivery-graph/jstack_cli.py --plan PLAN.md mcp   # read-only MCP over stdio
+```
+
+`jstack version --json` is the machine-readable capabilities surface:
+the core version plus every surface below with its owner module and
+its own version, and whether it is core or a vendor adapter.
+
+### Every host surface, with owner and version
+
+| Surface | Owner module | Version | Core or adapter |
+|---|---|---|---|
+| cli | jstack_cli.py | 1.0.0 | core |
+| graph | jstack_cli.py | 1 | core |
+| run registry | runs.py | 1 | core |
+| projects registry | projects.py | 1 | core |
+| message queue | messages.py | 1 | core |
+| machine lock | machinelock.py | 1 | core |
+| cockpit | cockpit.py | 1.0.0 | core |
+| mcp server | mcp_server.py | 1.0.0 | core |
+| mcp protocol | mcp_server.py | 2024-11-05 | core |
+| agent profiles | agents.py | unversioned | adapter |
+| heartbeat | heartbeat.py | unversioned | adapter |
+| agy adapter | agy_adapter.py | 1 | adapter |
+| safety hook | delegated-autonomy/hooks/guard.py | unversioned | adapter |
+| openai usage | openai-usage/openai_usage.py | unversioned | adapter |
+
+Rows marked **adapter** are vendor-specific by design and are not
+part of the vendor-neutral core: `agents.py` compiles each agent
+profile to one vendor's exact headless argv; `agy_adapter.py` reads
+agy's local conversation storage (default `~/.gemini`, overridable
+with `JSTACK_AGY_DIR`); `heartbeat.py` launches a headless vendor
+agent on an OS schedule and generates that vendor's sandbox settings;
+`delegated-autonomy/hooks/guard.py` is the optional Claude Code
+PreToolUse hook; `openai-usage/openai_usage.py` reads Codex session
+logs for OpenAI token accounting. The cockpit's quota instruments
+probe `muse usage --json` and `agy usage --json` when those binaries
+exist and degrade to unknown when they do not; no core surface needs
+them. Adding a host means adding or reusing an adapter row here, not
+changing a core row.
 
 ---
 

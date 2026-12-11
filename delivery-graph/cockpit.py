@@ -1,5 +1,11 @@
 """Read-only cockpit server and snapshot collector (single project).
 
+Core module (T20), with two optional adapter instruments: the quota
+probes for ``muse usage --json`` / ``agy usage --json`` and the agy
+observed-context projection degrade to unknown when the vendor
+binary or ``agy_adapter`` is absent. No other surface here assumes a
+host is installed.
+
 The cockpit is an instrument panel over the existing truth, never a
 second source of status: the plan graph and the CLI gates in
 ``jstack_cli.py`` decide every task state, the run registry carries

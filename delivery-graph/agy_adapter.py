@@ -1,5 +1,9 @@
 """Observed-context adapter for agy conversation storage (T16).
 
+Vendor adapter, not core (T20): reads only agy storage (default
+``~/.gemini``, overridable via ``JSTACK_AGY_DIR``). The cockpit works
+without it; every agy instrument then stays unknown.
+
 Stdlib only, read-only, no network. Reads one agy SQLite conversation
 database (SqliteStore `.db`, one file per conversation) and extracts
 only the whitelisted instruments the reverse-engineering report marks

@@ -1,5 +1,9 @@
 """Agent profiles: declarative limits compiled to an exact vendor argv.
 
+Vendor adapter, not core (T20): this module is the per-vendor argv
+compiler the core's agent profiles surface lists. It is the one place
+vendor CLI flags live; the vendor-neutral core never assumes them.
+
 A profile (``observe``, ``read``, ``review``, ``build``) declares what a
 run may do: network use, writable paths, whether the shared ``.git``
 directory may be written (for a commit on the run's own branch), and
