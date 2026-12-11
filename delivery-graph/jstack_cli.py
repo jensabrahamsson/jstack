@@ -40,7 +40,13 @@ Graph shape (all task fields except id/status optional but validated):
         "review_rounds": 0,
         "verifications": [{"command": "pytest -q", "result": "pass",
           "revision": "<sha>", "environment": "local py3.12",
-          "criteria": ["AC1"]}],
+          "criteria": ["AC1"], "attested": True, "kind": "attested"},
+          {"command": "pytest -q", "result": "pass", "revision": "<sha>",
+           "environment": "cli-run", "criteria": ["AC1"], "attested": False,
+           "kind": "cli-run", "argv": ["pytest", "-q"], "exit_code": 0,
+           "started_at": "...", "ended_at": "...",
+           "output_sha256": "<64 hex>", "output_tail": "...",
+           "timed_out": False}],
         "repair": {"max_attempts": 3, "max_seconds": 3600,
           "attempts": [{"n": 1, "failure_signature": "KeyError: x",
             "diagnosis": "...", "result": "fail"}]},
@@ -58,9 +64,12 @@ import argparse
 import contextlib
 import datetime
 import fnmatch
+import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import shutil
@@ -455,11 +464,15 @@ def validate(graph):
             elif review.get("verdict") not in ("pass", "fail", None):
                 errors.append("%s: review verdict must be pass or fail" % tid)
         for i, ver in enumerate(task.get("verifications") or []):
+            if not isinstance(ver, dict):
+                errors.append("%s: verifications[%d] must be an object" % (tid, i))
+                continue
             for field in ("command", "result", "revision", "environment", "criteria"):
                 if not ver.get(field):
                     errors.append("%s: verifications[%d] missing %s" % (tid, i, field))
             if ver.get("result") not in ("pass", "fail", None):
                 errors.append("%s: verifications[%d] result must be pass or fail" % (tid, i))
+            errors.extend(_verification_kind_errors(tid, i, ver))
         repair = task.get("repair") or {}
         if repair:
             if not isinstance(repair.get("max_attempts"), int) or repair["max_attempts"] < 1:
@@ -512,6 +525,166 @@ def scopes_overlap(a, b):
 # --------------------------------------------------------------------------
 # Verification evidence
 # --------------------------------------------------------------------------
+
+OUTPUT_TAIL_LIMIT = 1024
+RUN_VERIFICATION_DEFAULT_TIMEOUT = 600.0
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# The only parent variables a CLI-run verification inherits. Everything
+# else is dropped so a parent secret (tokens, keys) never reaches the
+# verified command; callers add values explicitly with --env KEY=VALUE.
+CLEAN_ENV_ALLOWLIST = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ",
+                       "SYSTEMROOT", "WINDIR")
+
+
+def is_cli_run_verification(ver):
+    """True for records the CLI ran itself (`kind: cli-run` /
+    `attested: false`). Legacy records with neither field predate the
+    distinction and were all hand-written, so they read as attested."""
+    if not isinstance(ver, dict):
+        return False
+    return ver.get("kind") == "cli-run" or ver.get("attested") is False
+
+
+def verification_kind_label(ver):
+    return "cli-run" if is_cli_run_verification(ver) else "attested"
+
+
+def _verification_kind_errors(tid, i, ver):
+    errors = []
+    prefix = "%s: verifications[%d]" % (tid, i)
+    kind = ver.get("kind")
+    if kind is not None and kind not in ("cli-run", "attested"):
+        errors.append("%s kind must be cli-run or attested, not %r" % (prefix, kind))
+    attested = ver.get("attested")
+    if attested is not None and not isinstance(attested, bool):
+        errors.append("%s attested must be a boolean" % prefix)
+    if is_cli_run_verification(ver):
+        if attested is True:
+            errors.append("%s is cli-run but attested is true" % prefix)
+        if kind == "attested" and attested is False:
+            errors.append("%s kind attested contradicts attested false" % prefix)
+        if "exit_code" not in ver:
+            errors.append("%s cli-run record missing exit_code" % prefix)
+        else:
+            code = ver.get("exit_code")
+            if code is not None and (not isinstance(code, int) or isinstance(code, bool)):
+                errors.append("%s exit_code must be an integer or null" % prefix)
+            elif ver.get("result") == "pass" and code != 0:
+                # T10-AC1 at the validate level too: a hand-edited
+                # cli-run record can never claim pass on a nonzero,
+                # missing, or null exit code.
+                errors.append("%s cli-run pass requires exit_code 0, not %r"
+                              % (prefix, code))
+        if ver.get("timed_out") and ver.get("result") == "pass":
+            errors.append("%s cli-run pass cannot be a timed-out run" % prefix)
+        if "timed_out" in ver and not isinstance(ver.get("timed_out"), bool):
+            errors.append("%s timed_out must be a boolean" % prefix)
+        digest = ver.get("output_sha256")
+        if not digest:
+            errors.append("%s cli-run record missing output_sha256" % prefix)
+        elif not isinstance(digest, str) or not SHA256_RE.match(digest):
+            errors.append("%s output_sha256 must be 64 hex characters" % prefix)
+        for field in ("started_at", "ended_at"):
+            if not ver.get(field):
+                errors.append("%s cli-run record missing %s" % (prefix, field))
+            elif _parse_iso(ver[field]) is None:
+                errors.append("%s %s is not an ISO timestamp" % (prefix, field))
+        argv = ver.get("argv")
+        if argv is not None and (not isinstance(argv, list) or not argv
+                                 or not all(isinstance(a, str) and a for a in argv)):
+            errors.append("%s argv must be a non-empty list of strings" % prefix)
+        tail = ver.get("output_tail")
+        if tail is not None and not isinstance(tail, str):
+            errors.append("%s output_tail must be a string" % prefix)
+    elif kind == "cli-run":
+        errors.append("%s kind is cli-run but attested is not false" % prefix)
+    return errors
+
+
+def _clean_run_env(extra_entries):
+    """(env, secret_values, errors): the cleaned child environment.
+
+    Only allowlisted parent variables survive, plus explicit
+    `--env KEY=VALUE` entries. The returned secret list holds the
+    explicit values so the stored output tail can scrub them; parent
+    values outside the allowlist never reach the child at all.
+    """
+    env = {}
+    for name in CLEAN_ENV_ALLOWLIST:
+        if name in os.environ:
+            env[name] = os.environ[name]
+    secrets, errors = [], []
+    for entry in extra_entries or []:
+        key, sep, value = entry.partition("=")
+        if not sep or not _ENV_KEY_RE.match(key):
+            errors.append("--env %r must be KEY=VALUE with a valid variable name" % entry)
+            continue
+        env[key] = value
+        if value:
+            secrets.append(value)
+    return env, secrets, errors
+
+
+def _scrub_secrets(text, secret_values):
+    """Remove explicit --env values from stored output. The command's
+    own output can still contain secrets it read itself (files, network);
+    that risk stays with the caller, which is why the tail is short."""
+    for value in secret_values:
+        if value:
+            text = text.replace(value, "***")
+    return text
+
+
+def _worktree_head(worktree):
+    got = run_git(worktree, "rev-parse", "HEAD")
+    if not got or got[0] != 0:
+        return None
+    head = got[1].strip()
+    return head if _valid_sha(head) else None
+
+
+def _run_verification_record(args, task, worktree, head, env, secrets):
+    """Run the argv in the worktree and build the record (no writes)."""
+    argv = list(args.cmd)
+    started = datetime.datetime.now(datetime.timezone.utc)
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=float(args.timeout), shell=False)
+        raw = proc.stdout or b""
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        raw = exc.output or b""
+        exit_code = None
+        timed_out = True
+    ended = datetime.datetime.now(datetime.timezone.utc)
+    text = raw.decode("utf-8", errors="replace")
+    tail = _scrub_secrets(text[-OUTPUT_TAIL_LIMIT:], secrets)
+    timeout_value = float(args.timeout)
+    record = {
+        "command": shlex.join(argv),
+        "argv": argv,
+        "result": "pass" if exit_code == 0 else "fail",
+        "revision": head,
+        "environment": (args.environment.strip() if args.environment
+                        and args.environment.strip() else "cli-run"),
+        "criteria": [p.strip() for p in args.criteria.split(",") if p.strip()],
+        "attested": False,
+        "kind": "cli-run",
+        "exit_code": exit_code,
+        "started_at": started.isoformat(),
+        "ended_at": ended.isoformat(),
+        "timeout_seconds": timeout_value,
+        "timed_out": timed_out,
+        "output_sha256": hashlib.sha256(raw).hexdigest(),
+        "output_bytes": len(raw),
+        "output_tail": tail,
+    }
+    return record
+
 
 def covered_criteria(task, revision):
     covered = set()
@@ -956,9 +1129,10 @@ def render_status(graph):
         if task.get("review"):
             evidence.append("review %s @ %s" % (task["review"].get("verdict"), task["review"].get("sha")))
         for ver in task.get("verifications") or []:
-            evidence.append("%s %s @ %s [%s]" % (ver.get("command"), ver.get("result"),
-                                                 ver.get("revision"),
-                                                 ",".join(ver.get("criteria") or [])))
+            evidence.append("%s %s @ %s [%s] (%s)" % (ver.get("command"), ver.get("result"),
+                                                      ver.get("revision"),
+                                                      ",".join(ver.get("criteria") or []),
+                                                      verification_kind_label(ver)))
         if task.get("landed"):
             evidence.append("landed %s -> %s" % (task["landed"].get("tip_sha"),
                                                  task["landed"].get("landing_sha")))
@@ -1041,7 +1215,8 @@ def _apply_record(args, task):
             task["verifications"] = []
         task["verifications"].append({"command": args.command_text, "result": args.result,
                                       "revision": args.revision,
-                                      "environment": args.environment, "criteria": criteria})
+                                      "environment": args.environment, "criteria": criteria,
+                                      "attested": True, "kind": "attested"})
         return "verification %s @ %s" % (args.result, args.revision)
     if args.command == "record-attempt":
         repair = task.get("repair")
@@ -1063,6 +1238,103 @@ def _apply_record(args, task):
         task["tip_sha"] = args.sha
         return "tip %s" % args.sha
     return ""
+
+
+def _run_verification_errors(args, task, repo):
+    """Shape and worktree refusals for run-verification.
+
+    Runs inside both locks (machine lock held by main, plan lock held
+    by main), writes nothing, and returns (errors, worktree, head,
+    env, secrets). Any error refuses before the command ever runs.
+    """
+    tid = task["id"]
+    errors = []
+    criteria = [p.strip() for p in (args.criteria or "").split(",") if p.strip()]
+    if not criteria:
+        errors.append("%s: --criteria must name at least one criterion" % tid)
+    cmd = list(getattr(args, "cmd", None) or [])
+    if not cmd:
+        errors.append("%s: run-verification needs a command after -- " % tid
+                      + "(for example: run-verification %s --criteria AC1 -- pytest -q)" % tid)
+    elif not cmd[0] or "\x00" in cmd[0] or any("\x00" in a for a in cmd):
+        errors.append("%s: command arguments must not be empty or contain NUL" % tid)
+    for label, value, allow_zero in (("timeout", getattr(args, "timeout", None), False),
+                                     ("lock-timeout", getattr(args, "lock_timeout", None), True)):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            number = None
+        if number is None or isinstance(value, bool) or not math.isfinite(number) \
+                or (number < 0 if allow_zero else number <= 0):
+            errors.append("%s: --%s must be a %sfinite number of seconds, not %r"
+                          % (tid, label, "non-negative " if allow_zero else "positive ", value))
+    env, secrets, env_errors = _clean_run_env(getattr(args, "env", None))
+    errors.extend("%s: %s" % (tid, e) for e in env_errors)
+    if errors:
+        return errors, None, None, env, secrets
+    if not repo:
+        return ["%s: no git repo to resolve the task worktree against" % tid], None, None, env, secrets
+    raw_worktree = task.get("worktree")
+    if not raw_worktree:
+        errors.append("%s: no worktree recorded; run `start` for this task first" % tid)
+        return errors, None, None, env, secrets
+    worktree = _resolve_worktree_path(repo, raw_worktree)
+    if not worktree or not os.path.isdir(worktree):
+        errors.append("%s: recorded worktree %s does not exist" % (tid, raw_worktree))
+        return errors, None, None, env, secrets
+    top = run_git(worktree, "rev-parse", "--show-toplevel")
+    if not top or top[0] != 0 or os.path.realpath(top[1].strip()) != worktree:
+        errors.append("%s: recorded worktree %s is not the top of its git worktree"
+                      % (tid, raw_worktree))
+        return errors, None, None, env, secrets
+    head = _worktree_head(worktree)
+    if not head:
+        errors.append("%s: worktree %s has no HEAD commit to verify" % (tid, raw_worktree))
+        return errors, None, None, env, secrets
+    status = run_git(worktree, "status", "--porcelain")
+    if status and status[0] == 0 and status[1].strip():
+        errors.append("%s: worktree %s is dirty (uncommitted changes); a verification "
+                      "recorded at HEAD %s would not describe the code actually run"
+                      % (tid, raw_worktree, head))
+        return errors, None, None, env, secrets
+    shown = cmd[0]
+    if "/" in shown:
+        candidate = shown if os.path.isabs(shown) else os.path.join(worktree, shown)
+        runnable = os.path.isfile(candidate) and os.access(candidate, os.X_OK)
+    else:
+        runnable = shutil.which(shown, path=env.get("PATH")) is not None
+    if not runnable:
+        errors.append("%s: command %r is not an executable on the cleaned PATH "
+                      "(shell strings are never run; pass an argv list after --)"
+                      % (tid, shown))
+        return errors, None, None, env, secrets
+    return [], worktree, head, env, secrets
+
+
+def _run_run_verification(args, text, graph, task, repo):
+    """Execute one CLI-run verification and write its record itself.
+
+    Called with the machine lock and the plan lock both held (main
+    takes them in that order), so the checks, the run, the revision
+    capture and the plan write are one serialized unit: no decision
+    is made outside the locks, and a refusal writes nothing. A failed
+    or timed-out command still writes a `fail` record (that is the
+    evidence) and exits 1; only refusals write nothing.
+    """
+    errors, worktree, head, env, secrets = _run_verification_errors(args, task, repo)
+    if errors:
+        return report_errors(errors)
+    record = _run_verification_record(args, task, worktree, head, env, secrets)
+    verifications = task.get("verifications")
+    if not isinstance(verifications, list):
+        verifications = task["verifications"] = []
+    verifications.append(record)
+    save_plan(args.plan, text, graph)
+    print("%s: verification cli-run %s @ %s (exit %s, output sha256 %s)"
+          % (task["id"], record["result"], record["revision"],
+             record["exit_code"] if record["exit_code"] is not None else "timeout",
+             record["output_sha256"]))
+    return 0 if record["result"] == "pass" else 1
 
 
 def _run_git_full(repo, *args):
@@ -1337,7 +1609,7 @@ def _join_dash_float_values(argv):
         if token == "--":
             joined.extend(argv[index:])
             break
-        if token == "--timeout" and index + 1 < len(argv):
+        if token in ("--timeout", "--lock-timeout") and index + 1 < len(argv):
             value = argv[index + 1]
             if len(value) > 1 and value[0] == "-" and value[1].isalpha():
                 try:
@@ -1345,7 +1617,7 @@ def _join_dash_float_values(argv):
                 except ValueError:
                     pass
                 else:
-                    joined.append("--timeout=%s" % value)
+                    joined.append("%s=%s" % (token, value))
                     index += 2
                     continue
         joined.append(token)
@@ -1385,6 +1657,27 @@ def main(argv=None):
     rv.add_argument("--result", required=True, choices=("pass", "fail"))
     rv.add_argument("--revision", required=True); rv.add_argument("--environment", required=True)
     rv.add_argument("--criteria", required=True, help="comma-separated criterion ids, e.g. AC1,AC2")
+    # CLI-run verification (T10): the CLI runs the argv itself in the
+    # task worktree behind the machine lock and writes the record.
+    # The command after `--` is extracted in main before argparse sees
+    # it (argparse REMAINDER would swallow the options before it), and
+    # assigned to args.cmd below; it is an argv list, never a shell string.
+    runv = sub.add_parser("run-verification",
+                          help="run a verification command in the task worktree behind the "
+                               "machine lock and record its exit code, times and output hash")
+    runv.add_argument("task")
+    runv.add_argument("--criteria", required=True, help="comma-separated criterion ids, e.g. AC1,AC2")
+    runv.add_argument("--timeout", type=float, default=RUN_VERIFICATION_DEFAULT_TIMEOUT,
+                      help="finite command timeout in seconds (default 600)")
+    runv.add_argument("--lock-timeout", type=float, default=0.0,
+                      help="finite seconds to wait for the machine lock before refusing (default 0)")
+    runv.add_argument("--lock-dir", default=None,
+                      help="shared machine-lock directory (default: ~/.local/share/jstack)")
+    runv.add_argument("--env", action="append", default=[],
+                      help="extra environment KEY=VALUE for the command (repeatable); values are never stored")
+    runv.add_argument("--environment", default=None,
+                      help="environment label for the record (default: cli-run)")
+    runv.add_argument("cmd", nargs="*", default=[], help="command argv after --")
     ra = sub.add_parser("record-attempt", help="record a repair attempt")
     ra.add_argument("task"); ra.add_argument("--failure-signature", required=True)
     ra.add_argument("--diagnosis", required=True)
@@ -1558,8 +1851,17 @@ def main(argv=None):
     argv_p.add_argument("--json", action="store_true", dest="as_json")
     agent_sub.add_parser("profiles", help="list every profile+vendor pair as compiled argv or a refusal reason")
     heartbeat.add_parsers(sub)
-    args = parser.parse_args(_join_dash_float_values(
-        list(argv) if argv is not None else sys.argv[1:]))
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    run_verification_cmd = None
+    if "run-verification" in raw_argv:
+        after = raw_argv.index("run-verification")
+        if "--" in raw_argv[after + 1:]:
+            sep = raw_argv.index("--", after + 1)
+            run_verification_cmd = raw_argv[sep + 1:]
+            raw_argv = raw_argv[:sep]
+    args = parser.parse_args(_join_dash_float_values(raw_argv))
+    if args.command == "run-verification" and run_verification_cmd is not None:
+        args.cmd = run_verification_cmd
     if args.command in ("heartbeat", "session"):
         return heartbeat.dispatch(args, git_repo_for(args.plan, args.repo) or os.getcwd())
     if args.command == "run":
@@ -1594,6 +1896,32 @@ def main(argv=None):
     if args.command == "agent":
         import agents  # lazy: pinned copies without agents.py never reach this branch
         return agents.dispatch_agent(args)
+    if args.command == "run-verification":
+        # Machine lock outermost, plan lock inside it: the whole check,
+        # the command run, the revision capture and the plan write
+        # happen in that one serialized unit, so two heavy
+        # verifications (even for different projects) never run at
+        # once and no decision is made outside the locks. A lock
+        # refusal happens before the plan is even loaded, writes
+        # nothing and never runs the command.
+        try:
+            import machinelock  # lazy: pinned copies without machinelock.py fail closed here
+        except ImportError as exc:
+            print("error: run-verification needs the machine lock (machinelock.py "
+                  "unavailable: %s); refusing to run without it" % exc)
+            return 1
+        project = os.path.basename(os.path.dirname(os.path.abspath(args.plan))) or "unknown"
+        lock_path = machinelock._holder_target(getattr(args, "lock_dir", None))
+        try:
+            with machinelock.heavy_lock(project,
+                                         label="run-verification %s" % args.task,
+                                         timeout=getattr(args, "lock_timeout", 0.0),
+                                         path=lock_path):
+                with plan_lock(args.plan):
+                    return _run(args)
+        except machinelock.LockError as exc:
+            print("error: %s" % exc)
+            return 1
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:
@@ -1665,6 +1993,8 @@ def _run(args):
             if warn_mentions_task(warn, task["id"]):
                 print("restart-check: %s" % warn)
         return report_errors(errors, "%s: ok (status %s)" % (task["id"], task.get("status")))
+    if args.command == "run-verification":
+        return _run_run_verification(args, text, graph, task, repo)
     if args.command in RECORD_COMMANDS:
         errors = _record_errors(args)
         if errors:
