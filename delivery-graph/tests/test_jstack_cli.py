@@ -556,6 +556,210 @@ class GitChecks(TempDir):
         merged, reason = jc.is_merged(t, repo)
         self.assertTrue(merged, reason)
 
+    # T11: candidate tree equality and squash landings.
+    def squash(self, repo, branch, subject="squash"):
+        git(repo, "merge", "-q", "--squash", branch)
+        git(repo, "commit", "-q", "-m", subject)
+        return git(repo, "rev-parse", "HEAD")
+
+    def test_squash_landing_same_tree_survives_branch_deletion(self):
+        # T11-AC2: a squash landing whose tree equals the tip (and the
+        # candidate) counts even after the branch is deleted.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        landing = self.squash(repo, "feat/t1")
+        self.assertEqual(git(repo, "rev-parse", "%s^{tree}" % landing),
+                         git(repo, "rev-parse", "%s^{tree}" % head))
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 landed={"tip_sha": head, "landing_sha": landing})
+        merged, reason = jc.is_merged(t, repo)
+        self.assertTrue(merged, reason)
+        self.assertIn("squash", reason)
+        for candidate in (head, landing):
+            merged, reason = jc.is_merged(t, repo, candidate_sha=candidate)
+            self.assertTrue(merged, reason)
+            g = graph(t, candidate_sha=candidate)
+            self.assertEqual(jc.transition_errors(g, t, "done", repo), [], candidate)
+
+    def test_squash_tree_equals_candidate_after_main_advances(self):
+        # The landing tree differs from the tip tree because main moved,
+        # but equals an integration candidate carrying the same tree.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        self._advance_main(repo, "other.txt")
+        git(repo, "branch", "int/goal", "main")
+        git(repo, "checkout", "-q", "int/goal")
+        git(repo, "cherry-pick", head)
+        candidate = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        landing = self.squash(repo, "feat/t1")
+        self.assertNotEqual(git(repo, "rev-parse", "%s^{tree}" % landing),
+                            git(repo, "rev-parse", "%s^{tree}" % head))
+        git(repo, "branch", "-D", "feat/t1")
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 landed={"tip_sha": head, "landing_sha": landing})
+        self.assertFalse(jc.is_merged(t, repo)[0])
+        merged, reason = jc.is_merged(t, repo, candidate_sha=candidate)
+        self.assertTrue(merged, reason)
+        g = graph(t, candidate_sha=candidate)
+        self.assertEqual(jc.transition_errors(g, t, "done", repo), [])
+
+    def test_deleted_branch_squash_with_differing_tree_fails_closed(self):
+        # T11-AC1 (deleted-branch half): no tree equality and no tip
+        # containment means no proof, even with a landing verification.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--squash", "feat/t1")
+        with open(os.path.join(repo, "extra.txt"), "w") as handle:
+            handle.write("not in tip\n")
+        git(repo, "add", "extra.txt")
+        git(repo, "commit", "-q", "-m", "squash plus extra")
+        landing = git(repo, "rev-parse", "HEAD")
+        git(repo, "branch", "-D", "feat/t1")
+        ver = {"command": "pytest", "result": "pass", "revision": landing,
+               "environment": "local", "criteria": ["AC1"]}
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 verifications=[ver],
+                 landed={"tip_sha": head, "landing_sha": landing})
+        merged, reason = jc.is_merged(t, repo, candidate_sha=head)
+        self.assertFalse(merged)
+        self.assertIn("not contained in landing", reason)
+        self.assertIn("tree differs", reason)
+        errs = jc.transition_errors(graph(t, candidate_sha=head), t, "done", repo)
+        self.assertTrue(any("not landed" in e for e in errs), errs)
+
+    def test_differing_candidate_tree_needs_landing_verification(self):
+        # T11-AC1: the landing merged extra main work, so its tree is
+        # not the candidate tree; candidate verification alone refuses
+        # done, and a passing verification at the landing revision
+        # (any case spelling) covers it.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        self._advance_main(repo, "main.txt")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "merge t1")
+        landing = git(repo, "rev-parse", "HEAD")
+        at_candidate = {"command": "pytest", "result": "pass", "revision": head,
+                        "environment": "local", "criteria": ["AC1"]}
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 tip_sha=head, verifications=[at_candidate],
+                 landed={"tip_sha": head, "landing_sha": landing})
+        g = graph(t, candidate_sha=head)
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("tree differs from candidate" in e for e in errs), errs)
+        self.assertTrue(any("landing revision %s" % landing in e for e in errs), errs)
+        t["verifications"].append(
+            {"command": "pytest", "result": "pass", "revision": landing.upper(),
+             "environment": "local", "criteria": ["AC1"]})
+        self.assertEqual(jc.transition_errors(g, t, "done", repo), [])
+
+    def test_multi_task_candidate_landing_tree_rules(self):
+        # Risk case from C5: the candidate carries T1+T2. Landing the
+        # whole candidate has the candidate tree and needs no landing
+        # verification; landing only T1 differs and needs one.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        h1 = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "checkout", "-q", "-b", "feat/t2", "main")
+        with open(os.path.join(repo, "g.txt"), "w") as handle:
+            handle.write("t2\n")
+        git(repo, "add", "g.txt")
+        git(repo, "commit", "-q", "-m", "t2")
+        h2 = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "branch", "int/goal", "main")
+        git(repo, "checkout", "-q", "int/goal")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "int t1")
+        git(repo, "merge", "-q", "--no-ff", "feat/t2", "-m", "int t2")
+        candidate = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "land t1 only")
+        landing1 = git(repo, "rev-parse", "HEAD")
+        at_candidate = {"command": "pytest", "result": "pass", "revision": candidate,
+                        "environment": "local", "criteria": ["AC1"]}
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 tip_sha=h1, verifications=[dict(at_candidate)],
+                 landed={"tip_sha": h1, "landing_sha": landing1})
+        g = graph(t, candidate_sha=candidate)
+        errs = jc.transition_errors(g, t, "done", repo)
+        self.assertTrue(any("tree differs from candidate" in e for e in errs), errs)
+        t["verifications"].append(
+            {"command": "pytest", "result": "pass", "revision": landing1,
+             "environment": "local", "criteria": ["AC1"]})
+        self.assertEqual(jc.transition_errors(g, t, "done", repo), [])
+        # Now land the whole candidate: same tree, candidate record alone does.
+        git(repo, "merge", "-q", "--no-ff", "int/goal", "-m", "land candidate")
+        landing_all = git(repo, "rev-parse", "HEAD")
+        t2 = task("T2", status="verified", branch="feat/t2", base_sha=base,
+                  tip_sha=h2, verifications=[dict(at_candidate)],
+                  landed={"tip_sha": h2, "landing_sha": landing_all})
+        g2 = graph(task("T1", status="verified"), t2, candidate_sha=candidate)
+        self.assertEqual(jc.transition_errors(g2, t2, "done", repo), [])
+
+    def test_done_gate_fails_closed_on_unprovable_candidate(self):
+        repo = self.make_repo()
+        head = self.branch_with_commit(repo, "feat/t1")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "merge t1")
+        landing = git(repo, "rev-parse", "HEAD")
+        t = task("T1", status="verified", branch="feat/t1", tip_sha=head,
+                 landed={"tip_sha": head, "landing_sha": landing})
+        for candidate in ("main", "0" * 40, "not-a-sha"):
+            g = graph(t, candidate_sha=candidate)
+            errs = jc.transition_errors(g, t, "done", repo)
+            self.assertTrue(any("cannot compare trees" in e for e in errs),
+                            (candidate, errs))
+        # No candidate recorded: pre-T11 behavior, no tree check invented.
+        self.assertEqual(jc.transition_errors(graph(t), t, "done", repo), [])
+        # Uppercase candidate spelling is the same commit.
+        g = graph(t, candidate_sha=head.upper())
+        self.assertEqual(jc.transition_errors(g, t, "done", repo), [])
+
+    def test_done_refusal_writes_nothing_and_landing_run_verification_covers(self):
+        # CLI level: a differing-tree done refusal writes nothing, and a
+        # T10 run-verification at the landing revision covers the gate.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self.branch_with_commit(repo, "feat/t1")
+        self._advance_main(repo, "main.txt")
+        git(repo, "merge", "-q", "--no-ff", "feat/t1", "-m", "merge t1")
+        landing = git(repo, "rev-parse", "HEAD")
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        wt = os.path.join(self.dir, "wt-landing")
+        git(repo, "worktree", "add", "-q", "--detach", "--", wt, landing)
+        t = task("T1", status="verified", branch="feat/t1", base_sha=base,
+                 tip_sha=head, worktree=wt,
+                 verifications=[{"command": "pytest", "result": "pass",
+                                 "revision": head, "environment": "local",
+                                 "criteria": ["AC1"]}],
+                 landed={"tip_sha": head, "landing_sha": landing})
+        plan = write_plan(self.dir, graph(t, candidate_sha=head))
+        with open(plan, "rb") as handle:
+            before = handle.read()
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+            code, out = run_cli("--plan", plan, "--repo", repo, "transition", "T1", "done")
+            self.assertEqual(code, 1, out)
+            self.assertIn("tree differs from candidate", out)
+            with open(plan, "rb") as handle:
+                self.assertEqual(handle.read(), before)
+            lock_dir = os.path.join(self.dir, "lock")
+            code, out = run_cli("--plan", plan, "--repo", repo, "run-verification", "T1",
+                                "--criteria", "AC1", "--lock-dir", lock_dir,
+                                "--", sys.executable, "-c", "print(1)")
+            self.assertEqual(code, 0, out)
+            _, g = jc.load_plan(plan)
+            rec = g["tasks"][0]["verifications"][-1]
+            self.assertEqual(rec["revision"], landing)
+            self.assertEqual(rec["kind"], "cli-run")
+            code, out = run_cli("--plan", plan, "--repo", repo, "transition", "T1", "done")
+            self.assertEqual(code, 0, out)
+            _, g = jc.load_plan(plan)
+            self.assertEqual(g["tasks"][0]["status"], "done")
+
 
 class Restart(TempDir):
     def test_duplicate_inflight_branch_flagged(self):

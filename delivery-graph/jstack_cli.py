@@ -1221,6 +1221,45 @@ def start_guard_errors(graph, task):
     return errors
 
 
+def done_landing_tree_errors(graph, task, repo):
+    """Candidate-tree proof for `verified -> done` (T11).
+
+    The candidate's verifications carry to the landing only when the
+    landing tree is exactly the candidate tree. When the trees differ
+    the landing carries a different diff, so done needs passing
+    verifications at the landing revision itself (which
+    `run-verification` or `record-verification` can record). A plan
+    with no candidate recorded keeps the pre-T11 behavior: no tree
+    comparison is invented. A recorded candidate that is not a real
+    commit, or a tree that cannot be read, fails closed.
+    """
+    tid = task["id"]
+    candidate_raw = graph.get("candidate_sha")
+    if not candidate_raw:
+        return []
+    landed = task.get("landed") or {}
+    landing = _norm(landed.get("landing_sha"))
+    candidate = _norm(candidate_raw)
+    if not _is_commit(repo, candidate):
+        return ["%s: verified -> done cannot compare trees: candidate_sha %r "
+                "is not a full SHA of a commit in this repository" % (tid, candidate_raw)]
+    equal = _trees_equal(repo, candidate, landing)
+    if equal is None:
+        return ["%s: verified -> done cannot compare trees: candidate %s or "
+                "landing %s tree is not readable in this repository"
+                % (tid, candidate, landing)]
+    if equal:
+        return []
+    landing_errors = verification_errors(task, landing, "landing")
+    if not landing_errors:
+        return []
+    message = ("%s: landing %s tree differs from candidate %s tree; candidate "
+               "verification does not cover this landing, so verified -> done "
+               "needs passing verification at the landing revision %s"
+               % (tid, landing, candidate, landing))
+    return [message] + landing_errors
+
+
 def transition_errors(graph, task, new_status, repo):
     errors = []
     tid, old = task["id"], task.get("status")
@@ -1284,9 +1323,12 @@ def transition_errors(graph, task, new_status, repo):
         elif not repo:
             errors.append("%s: verified -> done needs a git repository to prove the landing" % tid)
         else:
-            merged, reason = is_merged(task, repo, delivery_branch(graph))
+            merged, reason = is_merged(task, repo, delivery_branch(graph),
+                                       candidate_sha=graph.get("candidate_sha"))
             if not merged:
                 errors.append("%s: not landed: %s" % (tid, reason))
+            else:
+                errors.extend(done_landing_tree_errors(graph, task, repo))
     errors.extend(repair_errors(task, new_status))
     return errors
 
@@ -2215,7 +2257,8 @@ def _run(args):
                           % (task["id"], review["sha"], head))
         if task.get("status") in ("integrated", "verified", "done"):
             target = integration_branch(graph, task) if task.get("status") != "done" else delivery_branch(graph)
-            merged, reason = is_merged(task, repo, target)
+            merged, reason = is_merged(task, repo, target,
+                                       candidate_sha=graph.get("candidate_sha"))
             print("%s: merged into %s: %s (%s)" % (task["id"], target, merged, reason))
             if not merged:
                 errors.append("%s: status %s but not merged into %s: %s"
