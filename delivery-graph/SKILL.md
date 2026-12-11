@@ -123,7 +123,8 @@ from the repo root).
 | `jstack transition T3 <status>` | Moves a task to a new status (alongside `start` for `ready -> in_progress`). Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
 | `jstack render [--write]` | Print or write the generated status view |
 | `jstack record-review T3 --sha S --verdict pass\|fail --reviewer R` | Record review evidence (full 40-hex SHA) without editing the JSON block by hand. Each `fail` adds one to the task's `review_rounds` |
-| `jstack record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a verification record at an exact revision |
+| `jstack record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a hand-written (attested) verification record at an exact revision: the caller's claim, marked `attested: true` / `kind: attested` and shown as attested in `render`/`status` and the cockpit. For external systems the CLI cannot run itself |
+| `jstack run-verification T3 --criteria AC1,AC2 [--timeout SECONDS] [--lock-timeout SECONDS] [--lock-dir DIR] [--env KEY=VALUE ...] [--environment E] -- CMD ARG...` | Run CMD itself (an argv list after `--`, never a shell string) in the task's recorded worktree behind the machine lock (T4) and the plan lock, with a finite command timeout and a cleaned environment (only `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ` and explicit `--env` values reach the command; parent secrets never do). The CLI writes the record itself: `result` is `pass` only at exit code 0 (a failed or timed-out run records `fail` and exits 1), `revision` is the worktree `HEAD` at run time, plus `exit_code`, `started_at`/`ended_at`, `output_sha256` of the full combined output, its byte count and a short scrubbed `output_tail` (explicit `--env` values are replaced with `***`; note the command's own output may still contain secrets it read itself, so keep the tail short and treat it as untrusted). Refuses before writing anything (and before running) on a missing/dirty/non-worktree worktree, an unexecutable command, bad timeouts, or when the machine lock is held (`--lock-timeout` waits first), so two heavy verifications never run at once. Prefer this over `record-verification` whenever the CLI can run the check |
 | `jstack record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
 | `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. Install refuses (writing nothing, `--dry-run` included) when `--until` is past the graph mandate's end or the mandate object is invalid; the refusal names heartbeat end and mandate end separately. See delegated-autonomy, Heartbeats |
@@ -486,9 +487,19 @@ detected, not trusted.
 **Verification is structured data.** Each record names `command`,
 `result`, `revision`, `environment` and the `criteria` it covers. There
 is no bare "green": a check counts only for the revision and criteria
-recorded on it. Record evidence with `record-review`,
-`record-verification`, `record-attempt` and `set-tip` (they validate
-full 40-hex SHAs and write under the lock); do not hand-edit the block.
+recorded on it. Records come in two kinds. A CLI-run record
+(`run-verification`, `kind: cli-run`, `attested: false`) was executed
+by the CLI itself behind the machine lock; `validate` refuses a
+cli-run `pass` whose `exit_code` is not 0. A hand-written record
+(`record-verification`, `kind: attested`, `attested: true`; records
+written before this distinction existed count as attested) is the
+caller's claim for external systems and is shown as attested in the
+rendered status and in the cockpit, which labels cli-run records with
+their exit code and output hash instead. Both kinds count for the
+review/integrated gates exactly as before. Record evidence with
+`record-review`, `record-verification`, `run-verification`,
+`record-attempt` and `set-tip` (they validate full 40-hex SHAs and
+write under the lock); do not hand-edit the block.
 
 **Bounded repair.** The graph is acyclic; the loop inside a task
 (build, test, review, repair) is separate and bounded by

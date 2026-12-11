@@ -1007,6 +1007,228 @@ class RecordCommands(TempDir):
         self.assertIn("unknown task", out)
 
 
+class RunVerification(TempDir):
+    """T10: CLI-run verifications behind the machine lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.make_repo()
+        self.worktree = os.path.join(self.dir, "wt-t1")
+        git(self.repo, "worktree", "add", "-q", "-b", "feat/t1", "--", self.worktree, "main")
+        self.head = git(self.worktree, "rev-parse", "HEAD")
+        self.lock_dir = os.path.join(self.dir, "lock")
+        t = task("T1", status="in_progress", branch="feat/t1",
+                 base_sha=self.head, tip_sha=self.head, worktree=self.worktree)
+        self.plan = write_plan(self.dir, graph(t))
+
+    def run_verification(self, *argv, **kw):
+        timeout = kw.pop("timeout", None)
+        args = ["--plan", self.plan, "--repo", self.repo, "run-verification", "T1",
+                "--criteria", "AC1", "--lock-dir", self.lock_dir]
+        if timeout is not None:
+            args += ["--timeout", str(timeout)]
+        args += ["--"] + list(argv)
+        return run_cli(*args)
+
+    def plan_bytes(self):
+        with open(self.plan, "rb") as handle:
+            return handle.read()
+
+    def records(self):
+        _, g = jc.load_plan(self.plan)
+        return g["tasks"][0]["verifications"]
+
+    def test_pass_run_records_exit_times_hash_and_head(self):
+        # T10-AC1 (pass half) + T10-AC2: revision is the worktree HEAD
+        # at run time, the command runs in the worktree, and the
+        # record carries exit code, times and the full-output hash.
+        import hashlib
+        code, out = self.run_verification(
+            sys.executable, "-c", "import os; print('hello'); print(os.getcwd())")
+        self.assertEqual(code, 0, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["result"], "pass")
+        self.assertEqual(rec["exit_code"], 0)
+        self.assertEqual(rec["revision"], self.head)
+        self.assertFalse(rec["attested"])
+        self.assertEqual(rec["kind"], "cli-run")
+        self.assertEqual(rec["argv"][0], sys.executable)
+        self.assertEqual(rec["criteria"], ["AC1"])
+        self.assertIsNotNone(jc._parse_iso(rec["started_at"]))
+        self.assertIsNotNone(jc._parse_iso(rec["ended_at"]))
+        self.assertLessEqual(jc._parse_iso(rec["started_at"]), jc._parse_iso(rec["ended_at"]))
+        expected = ("hello\n%s\n" % os.path.realpath(self.worktree)).encode()
+        self.assertEqual(rec["output_sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertEqual(rec["output_bytes"], len(expected))
+        self.assertIn(os.path.realpath(self.worktree), rec["output_tail"])
+        self.assertFalse(rec["timed_out"])
+        _, g = jc.load_plan(self.plan)
+        self.assertEqual(jc.validate(g), [])
+        self.assertIn("(cli-run)", jc.render_status(g))
+
+    def test_revision_tracks_new_head(self):
+        # T10-AC2: after HEAD moves, the next record binds the new HEAD.
+        code, _ = self.run_verification(sys.executable, "-c", "print(1)")
+        self.assertEqual(code, 0)
+        with open(os.path.join(self.worktree, "f.txt"), "a") as handle:
+            handle.write("more\n")
+        git(self.worktree, "commit", "-q", "-am", "second")
+        new_head = git(self.worktree, "rev-parse", "HEAD")
+        self.assertNotEqual(new_head, self.head)
+        code, out = self.run_verification(sys.executable, "-c", "print(2)")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.records()[1]["revision"], new_head)
+
+    def test_nonzero_exit_can_never_pass(self):
+        # T10-AC1: nonzero exit writes a fail record and exits 1.
+        code, out = self.run_verification(
+            sys.executable, "-c", "import sys; print('boom'); sys.exit(3)")
+        self.assertEqual(code, 1, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["result"], "fail")
+        self.assertEqual(rec["exit_code"], 3)
+        self.assertIn("boom", rec["output_tail"])
+        # And validate refuses a hand-edited cli-run pass on exit != 0.
+        bad = dict(rec, result="pass")
+        t = task("T1", verifications=[bad])
+        errs = jc.validate(graph(t))
+        self.assertTrue(any("cli-run pass requires exit_code 0" in e for e in errs), errs)
+        bad_none = dict(rec, result="pass", exit_code=None, timed_out=True)
+        errs = jc.validate(graph(task("T1", verifications=[bad_none])))
+        self.assertTrue(any("cli-run pass requires exit_code 0" in e for e in errs), errs)
+        self.assertTrue(any("timed-out" in e for e in errs), errs)
+
+    def test_timeout_records_fail_not_pass(self):
+        code, out = self.run_verification(
+            sys.executable, "-c", "import time; print('start', flush=True); time.sleep(5)",
+            timeout=1)
+        self.assertEqual(code, 1, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["result"], "fail")
+        self.assertIsNone(rec["exit_code"])
+        self.assertTrue(rec["timed_out"])
+        self.assertIn("start", rec["output_tail"])
+
+    def test_cleaned_environment_and_secret_scrubbing(self):
+        # Parent secrets never reach the child; an explicit --env
+        # value reaches it but is scrubbed from the stored tail.
+        secret = "parent-secret-value-12345"
+        explicit = "explicit-secret-value-67890"
+        old = os.environ.get("JSTACK_TEST_SECRET")
+        os.environ["JSTACK_TEST_SECRET"] = secret
+        try:
+            code, out = run_cli(
+                "--plan", self.plan, "--repo", self.repo, "run-verification", "T1", "--criteria", "AC1",
+                "--lock-dir", self.lock_dir, "--env", "MY_MARK=%s" % explicit,
+                "--", sys.executable, "-c",
+                "import os; print(os.environ.get('JSTACK_TEST_SECRET', 'ABSENT'));"
+                " print(os.environ.get('MY_MARK', 'ABSENT'))")
+        finally:
+            if old is None:
+                os.environ.pop("JSTACK_TEST_SECRET", None)
+            else:
+                os.environ["JSTACK_TEST_SECRET"] = old
+        self.assertEqual(code, 0, out)
+        (rec,) = self.records()
+        self.assertIn("ABSENT", rec["output_tail"])
+        self.assertNotIn(secret, rec["output_tail"])
+        self.assertNotIn(explicit, rec["output_tail"])
+        self.assertIn("***", rec["output_tail"])
+
+    def test_refusals_write_nothing(self):
+        before = self.plan_bytes()
+        # Unknown executable: refused before anything runs.
+        code, out = self.run_verification("jstack-no-such-command-t10")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.plan_bytes(), before)
+        # Empty command after --.
+        code, _ = self.run_verification()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.plan_bytes(), before)
+        # Dirty worktree: HEAD would not describe the code run.
+        with open(os.path.join(self.worktree, "f.txt"), "a") as handle:
+            handle.write("dirty\n")
+        code, out = self.run_verification(sys.executable, "-c", "print(1)")
+        self.assertEqual(code, 1, out)
+        self.assertIn("dirty", out)
+        self.assertEqual(self.plan_bytes(), before)
+        git(self.worktree, "checkout", "-q", "--", "f.txt")
+
+    def test_machine_lock_refuses_concurrent_run(self):
+        # T10-AC3: while one run-verification holds the machine lock
+        # in another process, a second one (even at lock-timeout 0)
+        # is refused, writes nothing and never runs its command.
+        import subprocess as sp
+        script = os.path.join(SKILL, "jstack_cli.py")
+        env = dict(os.environ)
+        env["HOME"] = self.dir
+        marker = os.path.join(self.dir, "second-ran")
+        first = sp.Popen(
+            [sys.executable, script, "--plan", self.plan, "--repo", self.repo, "run-verification", "T1",
+             "--criteria", "AC1", "--lock-dir", self.lock_dir, "--",
+             sys.executable, "-c", "import time; time.sleep(2); print('first')"],
+            stdout=sp.PIPE, stderr=sp.STDOUT, text=True, env=env)
+        try:
+            # Wait until the first process holds the lock.
+            import machinelock
+            import time as _time
+            holder = os.path.join(self.lock_dir, "heavy-lock.json")
+            deadline = _time.time() + 10
+            while not os.path.exists(holder) and _time.time() < deadline:
+                _time.sleep(0.05)
+            self.assertTrue(os.path.exists(holder), "first run never took the lock")
+            before = self.plan_bytes()
+            code, out = run_cli(
+                "--plan", self.plan, "--repo", self.repo, "run-verification", "T1", "--criteria", "AC1",
+                "--lock-dir", self.lock_dir, "--lock-timeout", "0", "--",
+                sys.executable, "-c",
+                "open(%r, 'w').write('ran')" % marker)
+            self.assertEqual(code, 1, out)
+            self.assertIn("heavy-work lock", out)
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(self.plan_bytes(), before)
+        finally:
+            out, _ = first.communicate(timeout=30)
+        self.assertEqual(first.returncode, 0, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["result"], "pass")
+
+    def test_attested_records_marked_in_render_and_cockpit(self):
+        # T10-AC4: hand-written records stay, marked attested, in
+        # render_status and in the cockpit projection; CLI-run
+        # records are shown as CLI-run, never attested.
+        import cockpit
+        code, out = run_cli("--plan", self.plan, "record-verification", "T1",
+                            "--command", "external-ci <b>check</b>", "--result", "pass",
+                            "--revision", self.head, "--environment", "external",
+                            "--criteria", "AC1")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_verification(sys.executable, "-c", "print(1)")
+        self.assertEqual(code, 0, out)
+        recs = self.records()
+        self.assertEqual([r["kind"] for r in recs], ["attested", "cli-run"])
+        self.assertTrue(recs[0]["attested"])
+        rendered = jc.render_status(jc.load_plan(self.plan)[1])
+        self.assertIn("(attested)", rendered)
+        self.assertIn("(cli-run)", rendered)
+        proj = cockpit._project_task(jc.load_plan(self.plan)[1]["tasks"][0], {})
+        self.assertEqual([v["attested"] for v in proj["verifications"]], [True, False])
+        self.assertEqual([v["kind"] for v in proj["verifications"]], ["attested", "cli-run"])
+        self.assertEqual(proj["verifications"][1]["exit_code"], 0)
+        snap = {"tasks": [proj], "project": {"name": "t"}, "timeline": [],
+                "generated_at": "2026-12-11T00:00:00+00:00", "mode": "single",
+                "poll_seconds": 10, "sources": {}, "warnings": {},
+                "validation_errors": [], "errors": []}
+        page = cockpit.render_html(snap, static=True)
+        self.assertIn("Verifiering (intygad): ", page)
+        self.assertIn("Verifiering (CLI-körd): ", page)
+        # Everything is escaped: the raw payload never reaches the page
+        # as markup (the JSON embedding escapes `<` and the client
+        # esc() handles the rest) and no payload inline style appears.
+        self.assertNotIn("<b>check</b>", page)
+        self.assertNotIn("style=", proj["verifications"][0]["command"])
+
+
 class RepairSeconds(unittest.TestCase):
     def timed(self, seconds, max_seconds=60):
         return task("T1", status="repairing", repair={
