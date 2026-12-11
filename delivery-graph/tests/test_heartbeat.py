@@ -943,5 +943,70 @@ class MandateInstallTests(Base):
             self.assertEqual(self.install(), 0)
 
 
+class LogRotationTests(Base):
+    """T25-AC1: the heartbeat log stays under its cap (fake clock, no sleeping)."""
+
+    def test_log_stays_under_cap_with_bounded_generations(self):
+        state = os.path.join(self.tmp, "state")
+        os.makedirs(state)
+        cap = 400
+        with unittest.mock.patch.object(hb, "HEARTBEAT_LOG_MAX_BYTES", cap), \
+                unittest.mock.patch.object(hb, "HEARTBEAT_LOG_GENERATIONS", 3):
+            for i in range(200):
+                self.now = NOW + datetime.timedelta(seconds=30 * i)  # fake clock
+                hb._log(self.ctx, state, outcome="ok", n=i, note="x" * 40)
+                size = os.path.getsize(os.path.join(state, "heartbeat.log"))
+                self.assertLessEqual(size, cap, "after write %d" % i)
+        names = sorted(f for f in os.listdir(state) if f.startswith("heartbeat.log"))
+        rotated = [f for f in names if f != "heartbeat.log"]
+        self.assertLessEqual(len(rotated), 3)  # bounded generations
+        self.assertEqual(rotated, ["heartbeat.log.1", "heartbeat.log.2", "heartbeat.log.3"])
+        total = sum(os.path.getsize(os.path.join(state, f)) for f in names)
+        self.assertLessEqual(total, cap * 4)
+        current = open(os.path.join(state, "heartbeat.log")).read()
+        self.assertIn("n=199", current)  # newest lines survive
+        everything = "".join(open(os.path.join(state, f)).read() for f in names)
+        self.assertNotIn("n=0 ", everything)  # oldest content rotated away
+        self.assertNotIn("n=1 ", everything)
+
+    def test_oversized_line_written_once_then_rotated(self):
+        state = os.path.join(self.tmp, "state2")
+        os.makedirs(state)
+        with unittest.mock.patch.object(hb, "HEARTBEAT_LOG_MAX_BYTES", 100), \
+                unittest.mock.patch.object(hb, "HEARTBEAT_LOG_GENERATIONS", 2):
+            hb._log(self.ctx, state, outcome="ok", note="y" * 500)
+            # the single oversized line is still recorded, alone
+            self.assertGreater(os.path.getsize(os.path.join(state, "heartbeat.log")), 100)
+            hb._log(self.ctx, state, outcome="ok", note="z")
+            self.assertLessEqual(os.path.getsize(os.path.join(state, "heartbeat.log")), 100)
+            self.assertIn("y" * 500, open(os.path.join(state, "heartbeat.log.1")).read())
+
+
+class SystemdSpacesTests(Base):
+    """T25-AC3: a repo path with spaces keeps exactly today's refusal, writing nothing."""
+
+    def test_spaced_repo_refused_with_exact_text_and_no_writes(self):
+        repo = os.path.join(self.tmp, "my repo")
+        os.makedirs(repo)
+        plan = os.path.join(repo, "PLAN.md")
+        with open(plan, "w") as fh:
+            fh.write(PLAN)
+        before = open(plan, "rb").read()
+        home = os.path.join(self.tmp, "linux-home")
+        ctx = hb.Context(home=home, platform="linux", runner=self.runner,
+                         now=lambda: self.now, uid=1000, path_env="/usr/bin:/bin",
+                         which=lambda name: "/usr/bin/" + name)
+        spec = hb.build_spec(ctx, plan, repo, 1800, UNTIL, "claude", False,
+                             agent_bin="/usr/bin/claude")
+        expected = "systemd units do not support spaces or %/$ in repo: " + spec["repo"]
+        for dry_run in (False, True):
+            with self.assertRaises(hb.HeartbeatError) as caught:
+                hb.install(ctx, plan, repo, "30m", UNTIL, "claude", False, dry_run)
+            self.assertEqual(str(caught.exception), expected)
+            self.assertEqual(open(plan, "rb").read(), before)  # refusal writes nothing
+            self.assertFalse(os.path.exists(home))  # no config, units or pinned code
+            self.assertEqual(self.runner.calls, [])  # never launchctl/systemctl
+
+
 if __name__ == "__main__":
     unittest.main()

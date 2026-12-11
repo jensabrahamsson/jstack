@@ -2880,5 +2880,107 @@ class RenderWithoutTip(unittest.TestCase):
         self.assertIn("b1 @ -", row)
 
 
+class FallbackPlanLockTests(unittest.TestCase):
+    """T25-AC2: O_CREAT|O_EXCL fallback lock, stale only by proven identity."""
+
+    PAST = "2026-01-01T00:00:00+00:00"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.plan = write_plan(self.tmp, graph())
+        self.lock_path = jc.lock_path_for(self.plan)
+
+    def write_lock(self, record):
+        with open(self.lock_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
+    def dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=30)
+        return proc.pid
+
+    def test_dead_holder_with_provable_identity_is_recovered(self):
+        self.write_lock({"pid": self.dead_pid(), "pid_start": "some-start",
+                         "token": "stale-token", "acquired_at": self.PAST})
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True):
+            with jc.plan_lock(self.plan):
+                record = json.loads(open(self.lock_path).read())
+                self.assertNotEqual(record["token"], "stale-token")  # ours now
+        self.assertFalse(os.path.exists(self.lock_path))  # released
+
+    def test_pid_reuse_detected_by_start_time_mismatch(self):
+        # Same live pid, wrong start time: the recorded holder is gone.
+        # The start-time probe is injected (as in machinelock tests) because
+        # the sandbox here cannot run `ps`.
+        self.write_lock({"pid": os.getpid(), "pid_start": "bogus-start-0",
+                         "token": "reused-token", "acquired_at": self.PAST})
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "_process_start_time",
+                                           lambda pid: "real-start-123"):
+            with jc.plan_lock(self.plan):
+                record = json.loads(open(self.lock_path).read())
+                self.assertNotEqual(record["token"], "reused-token")
+
+    def test_live_holder_is_never_stolen_and_wait_is_bounded(self):
+        self.write_lock({"pid": os.getpid(),
+                         "pid_start": jc._process_start_time(os.getpid()),
+                         "token": "live-token", "acquired_at": self.PAST})
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaises(jc.PlanError):
+                with jc.plan_lock(self.plan):
+                    pass
+        record = json.loads(open(self.lock_path).read())
+        self.assertEqual(record["token"], "live-token")  # untouched
+
+    def test_dead_pid_without_provable_timestamp_is_not_stale(self):
+        # Pid alone never proves death: no parseable acquired_at, no recovery.
+        self.write_lock({"pid": self.dead_pid(), "pid_start": "some-start",
+                         "token": "unknown-token", "acquired_at": "not-a-time"})
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaises(jc.PlanError):
+                with jc.plan_lock(self.plan):
+                    pass
+        self.assertEqual(json.loads(open(self.lock_path).read())["token"], "unknown-token")
+
+    def test_release_removes_only_own_token(self):
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True):
+            with jc.plan_lock(self.plan):
+                self.write_lock({"pid": os.getpid(), "pid_start": None,
+                                 "token": "someone-else", "acquired_at": self.PAST})
+        # Another holder's lock must survive our release.
+        self.assertEqual(json.loads(open(self.lock_path).read())["token"], "someone-else")
+
+    def test_two_concurrent_writers_on_fallback_leave_valid_json(self):
+        # Real subprocesses, fallback forced through the env seam, no shell.
+        script = (
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import jstack_cli as jc\n"
+            "plan, rounds = sys.argv[2], int(sys.argv[3])\n"
+            "for _ in range(rounds):\n"
+            "    with jc.plan_lock(plan):\n"
+            "        text, graph = jc.load_plan(plan)\n"
+            "        graph['counter'] = graph.get('counter', 0) + 1\n"
+            "        jc.save_plan(plan, text, graph)\n"
+        )
+        rounds, writers = 15, 4
+        env = dict(os.environ)
+        env["JSTACK_FORCE_FALLBACK_LOCK"] = "1"
+        env["HOME"] = os.path.join(self.tmp, "home")  # temp HOME, nothing real
+        procs = [subprocess.Popen(
+            [sys.executable, "-c", script, SKILL, self.plan, str(rounds)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            for _ in range(writers)]
+        for proc in procs:
+            out, err = proc.communicate(timeout=120)
+            self.assertEqual(proc.returncode, 0, err or out)
+        _text, final = jc.load_plan(self.plan)  # parses: the JSON block is valid
+        self.assertEqual(final["counter"], rounds * writers)  # no lost updates
+        self.assertFalse(os.path.exists(self.lock_path))  # last writer released
+
+
 if __name__ == "__main__":
     unittest.main()
