@@ -4,6 +4,11 @@ You are a builder. Work only in `<worktree path>` on branch `<branch>`
 (cut from `<base sha>`). Commit there. Do not push, merge, rebase, open
 pull requests, deploy or touch production.
 
+Run registry: this run is registered as `<run_id>` (fill in at launch,
+for example with `jstack run register`). Name the run id in the final
+report; the registry record is a claim about the run, never proof of
+its result.
+
 ## Goal
 <What and why, in two to five sentences. Quote the operator's decision
 with its date.>

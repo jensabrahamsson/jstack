@@ -19,6 +19,12 @@
 - **`check` no longer prints `ok` for an unmerged task.** It exits 1 when an integrated, verified or done task is not merged into its target, and also when no git repository is available to prove it. A task with no landed record counts as merged when its reviewed commit is in the target. This is the proof the `integrated` transition already accepts, and it survives branch cleanup and fast-forward.
 
 ### Added
+- `jstack run register|bind|touch|finish|list|show|attribution`: a per-repo
+  run registry at `<git-common-dir>/jstack/runs/` (one atomic JSON record per
+  agent run, visible from every worktree). Records carry claims only, store
+  hashes (never contents or secrets), and never touch the plan file; a corrupt
+  run file is skipped and counted. Attribution is emitted in openai-usage form
+  with `source: none` for unmeasurable runs.
 - `jstack validate` and `status` warn (never error) when a task has more
   acceptance criteria than `limits.max_acceptance_criteria` (default 5), and
   `status` warns when a task's `review_rounds` (incremented by each failed

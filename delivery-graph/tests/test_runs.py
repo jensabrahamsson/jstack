@@ -1,0 +1,480 @@
+"""Tests for runs.py (the run registry). Run: python3 -m unittest discover -s delivery-graph/tests
+
+All data is synthetic. Git tests build temporary repositories with a
+linked worktree. File contents used as briefs/context carry sentinel
+strings that must never appear in a registry file (hashes only).
+"""
+
+import contextlib
+import datetime
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKILL = os.path.dirname(HERE)
+sys.path.insert(0, SKILL)
+
+import jstack_cli as jc  # noqa: E402
+import runs  # noqa: E402
+
+BASE_SHA = "a" * 40
+NOW = datetime.datetime(2026, 12, 11, 10, 0, 0, tzinfo=datetime.timezone.utc)
+
+
+def task(tid, **kw):
+    base = {
+        "id": tid, "title": tid, "traces_to": ["R6"],
+        "acceptance_criteria": ["T1-AC1"], "blocked_by": [],
+        "scope": ["delivery-graph/runs.py"], "status": "in_progress",
+        "branch": "feat/t1", "base_sha": BASE_SHA, "tip_sha": None,
+        "worktree": None, "review": None, "verifications": [],
+        "repair": {"max_attempts": 3, "attempts": []}, "landed": None,
+    }
+    base.update(kw)
+    return base
+
+
+def graph(*tasks):
+    return {"version": 1, "questions": [], "tasks": list(tasks)}
+
+
+def record(**kw):
+    rec = {
+        "v": 1,
+        "run_id": runs.new_run_id("T1", "builder", 1),
+        "task": "T1", "attempt": 1, "role": "builder", "vendor": "muse",
+        "model_requested": "muse-ember-1.1", "model_observed": None,
+        "effort": "medium", "profile": None, "vendor_session_id": None,
+        "pid": 4242, "worktree": "/tmp/wt-t1", "branch": "feat/t1",
+        "base_sha": BASE_SHA,
+        "started_at": "2026-12-11T10:00:00+00:00", "ended_at": None,
+        "exit_code": None, "status": "running",
+        "last_seen_at": "2026-12-11T10:00:00+00:00",
+        "brief": None, "report": None, "skills_declared": ["delivery-graph"],
+        "context_files_declared": [], "argv0": None, "parent_run": None,
+    }
+    rec.update(kw)
+    return rec
+
+
+def run_cli(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = jc.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def git(repo, *args):
+    proc = subprocess.run(
+        ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"] + list(args),
+        capture_output=True, text=True)
+    assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
+    return proc.stdout.strip()
+
+
+class RegistryCase(unittest.TestCase):
+    """A temp git repo (main checkout) with one linked worktree and a plan."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.repo = os.path.join(self.dir, "repo")
+        os.makedirs(self.repo)
+        git(self.repo, "init", "-q", "-b", "main")
+        with open(os.path.join(self.repo, "SKILL.md"), "w") as handle:
+            handle.write("declared context sentinel\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "base")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.worktree = os.path.join(self.dir, "wt-t1")
+        git(self.repo, "worktree", "add", "-q", "-b", "feat/t1", self.worktree, "HEAD")
+        self.plan = os.path.join(self.repo, "PLAN.md")
+        g = graph(task("T1", base_sha=self.base, worktree=self.worktree))
+        with open(self.plan, "w") as handle:
+            handle.write("# Plan\n\n%s\nplaceholder\n%s\n\n```jstack-graph\n%s\n```\n"
+                         % (jc.VIEW_START, jc.VIEW_END, json.dumps(g, indent=2)))
+        self.brief = os.path.join(self.dir, "brief.md")
+        with open(self.brief, "w") as handle:
+            handle.write("brief sentinel SECRET_SENTINEL_123\n")
+        self.runs_dir = runs.runs_dir_for(self.repo)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def register(self, repo=None, **over):
+        args = ["--plan", self.plan, "run", "register",
+                "--task", "T1", "--role", "builder", "--vendor", "muse",
+                "--model", "muse-ember-1.1", "--effort", "medium",
+                "--worktree", self.worktree, "--branch", "feat/t1",
+                "--base", self.base, "--brief", self.brief,
+                "--skill", "delivery-graph", "--context-file", "SKILL.md"]
+        if repo:
+            args[0:0] = ["--repo", repo]
+        for key, value in over.items():
+            args += ["--%s" % key.replace("_", "-"), str(value)]
+        return run_cli(*args)
+
+    def registered_id(self, out):
+        return out.split(":")[0].strip()
+
+
+class TestRunIdsAndPaths(unittest.TestCase):
+    def test_new_run_id_form_and_refusals(self):
+        rid = runs.new_run_id("T1", "builder", 2)
+        self.assertRegex(rid, r"^T1-builder-a2-[0-9a-f]{8}$")
+        for bad_args in (("../x", "builder", 1), ("T1", "bad role", 1),
+                         ("T 1", "builder", 1), ("T1", "builder", 0),
+                         ("T1", "builder", "1")):
+            with self.assertRaises(runs.RunError, msg=repr(bad_args)):
+                runs.new_run_id(*bad_args)
+
+    def test_runs_dir_for(self):
+        explicit = runs.runs_dir_for(None, "relative/runs")
+        self.assertTrue(os.path.isabs(explicit))
+        with self.assertRaises(runs.RunError):
+            runs.runs_dir_for(None, None)
+
+
+class TestValidation(unittest.TestCase):
+    def test_valid_record(self):
+        self.assertEqual(runs.validate_run(record(), graph(task("T1"))), [])
+
+    def test_unknown_task_role_vendor_sha_and_extras(self):
+        g = graph(task("T1"))
+        cases = [
+            record(task="T9", run_id="T9-builder-a1-0123abcd"),
+            record(role="wizard", run_id="T1-wizard-a1-0123abcd"),
+            record(vendor="holodeck"),
+            record(base_sha="abc123"),
+            record(base_sha="g" * 40),
+            record(started_at="2026-12-11T10:00:00"),  # no timezone
+            record(status="done"),
+            record(prompt_text="never stored"),
+            record(attempt=0),
+        ]
+        for rec in cases:
+            self.assertTrue(runs.validate_run(rec, g), rec)
+
+    def test_finished_shape(self):
+        bad = record(status="failed")
+        self.assertTrue(runs.validate_run(bad, graph(task("T1"))))
+        good = record(status="failed", ended_at="2026-12-11T11:00:00+00:00",
+                      exit_code=3)
+        self.assertEqual(runs.validate_run(good, graph(task("T1"))), [])
+
+
+class TestHashDeclared(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.repo = os.path.join(self.dir, "repo")
+        os.makedirs(os.path.join(self.repo, "sub"))
+        with open(os.path.join(self.repo, "sub", "doc.md"), "w") as handle:
+            handle.write("hello\n")
+        self.expected = hashlib.sha256(b"hello\n").hexdigest()
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_hash_matches_content_without_storing_it(self):
+        entry = runs.hash_file_declared("sub/doc.md", self.repo)
+        self.assertEqual(entry, {"path": "sub/doc.md", "sha256": self.expected,
+                                 "bytes": 6})
+
+    def test_secret_paths_refused(self):
+        bad = [".env", ".env.local", "deploy.pem", "server.key", "id_rsa",
+               "aws/credentials.json", ".aws/config", "my_secret_token.txt",
+               ".ssh/id_ed25519", "../outside.env"]
+        for rel in bad:
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared(rel, self.repo)
+
+    def test_missing_and_escaping_paths_refused(self):
+        for rel in ("nope.md", "../escape.md"):
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared(rel, self.repo)
+
+
+class TestStorage(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.runs_dir = os.path.join(self.dir, "runs")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_write_read_roundtrip_sorted(self):
+        later = record(started_at="2026-12-11T12:00:00+00:00",
+                       last_seen_at="2026-12-11T12:00:00+00:00", attempt=2)
+        later["run_id"] = runs.new_run_id("T1", "builder", 2)
+        early = record()
+        runs.write_run(self.runs_dir, later)
+        runs.write_run(self.runs_dir, early)
+        got, corrupt = runs.read_runs(self.runs_dir)
+        self.assertEqual(corrupt, 0)
+        self.assertEqual([r["run_id"] for r in got], [early["run_id"], later["run_id"]])
+        mode = stat.S_IMODE(os.stat(os.path.join(
+            self.runs_dir, early["run_id"] + ".json")).st_mode)
+        self.assertEqual(mode, 0o600)
+
+    def test_write_refuses_other_runs_id_in_its_file(self):
+        first = record()
+        runs.write_run(self.runs_dir, first)
+        other = record(attempt=2)
+        other["run_id"] = runs.new_run_id("T1", "builder", 2)
+        with open(os.path.join(self.runs_dir, other["run_id"] + ".json"), "w") as handle:
+            json.dump(first, handle)  # file name says other, content says first
+        with self.assertRaises(runs.RunError):
+            runs.write_run(self.runs_dir, other)
+
+    def test_write_refuses_lost_status(self):
+        with self.assertRaises(runs.RunError):
+            runs.write_run(self.runs_dir, record(status="lost"))
+
+    def test_finish_idempotent_and_conflict_refused(self):
+        runs.write_run(self.runs_dir, record())
+        rid = None
+        got, _ = runs.read_runs(self.runs_dir)
+        rid = got[0]["run_id"]
+        done = runs.finish_run(self.runs_dir, rid, 0,
+                               report="/tmp/report.md", now=NOW)
+        self.assertEqual(done["status"], "exited")
+        self.assertEqual(done["ended_at"], "2026-12-11T10:00:00+00:00")
+        self.assertEqual(done["report"], {"path": "/tmp/report.md"})
+        again = runs.finish_run(self.runs_dir, rid, 0, now=NOW + datetime.timedelta(hours=1))
+        self.assertEqual(again, done)  # same values: idempotent, ended_at untouched
+        with self.assertRaises(runs.RunError):
+            runs.finish_run(self.runs_dir, rid, 1, now=NOW)
+
+    def test_finish_failure_sets_failed_status(self):
+        rec = record()
+        runs.write_run(self.runs_dir, rec)
+        done = runs.finish_run(self.runs_dir, rec["run_id"], 3, now=NOW)
+        self.assertEqual((done["status"], done["exit_code"]), ("failed", 3))
+
+
+class TestLiveness(unittest.TestCase):
+    def test_fake_pid_outcomes(self):
+        alive = lambda pid: True   # noqa: E731
+        dead = lambda pid: False   # noqa: E731
+        self.assertEqual(runs.run_liveness(record(), NOW, alive)[0], "live")
+        self.assertEqual(runs.run_liveness(record(), NOW, dead)[0], "dead")
+        self.assertEqual(runs.run_liveness(record(pid=None), NOW, alive)[0], "unknown")
+        future = record(started_at="2999-01-01T00:00:00+00:00")
+        self.assertEqual(runs.run_liveness(future, NOW, alive)[0], "unknown")
+        finished = record(status="exited", ended_at="2026-12-11T11:00:00+00:00",
+                          exit_code=0)
+        self.assertEqual(runs.run_liveness(finished, NOW, alive)[0], "dead")
+
+    def test_liveness_does_not_modify_record(self):
+        rec = record()
+        runs.run_liveness(rec, NOW, lambda pid: False)
+        self.assertEqual(rec["status"], "running")
+
+
+class TestCliRoundtrip(RegistryCase):
+    def test_register_and_list_roundtrip(self):
+        code, out, _ = self.register()
+        self.assertEqual(code, 0, out)
+        rid = self.registered_id(out)
+        self.assertRegex(rid, r"^T1-builder-a1-[0-9a-f]{8}$")
+        path = os.path.join(self.runs_dir, rid + ".json")
+        with open(path) as handle:
+            stored_text = handle.read()
+        stored = json.loads(stored_text)
+        self.assertNotIn("SECRET_SENTINEL_123", stored_text)
+        self.assertNotIn("declared context sentinel", stored_text)
+        self.assertEqual(stored["brief"]["sha256"],
+                         hashlib.sha256(open(self.brief, "rb").read()).hexdigest())
+        self.assertEqual(stored["context_files_declared"][0]["bytes"],
+                         len(b"declared context sentinel\n"))
+        self.assertEqual(stored["status"], "starting")
+        self.assertIsNone(stored["ended_at"])
+        code, out, _ = run_cli("--plan", self.plan, "run", "list", "--json")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual([r["run_id"] for r in payload["runs"]], [rid])
+        self.assertEqual(payload["corrupt_files"], 0)
+
+    def test_bind_touch_finish_lifecycle(self):
+        code, out, _ = self.register()
+        self.assertEqual(code, 0, out)
+        rid = self.registered_id(out)
+        code, out, _ = run_cli("--plan", self.plan, "run", "touch", rid)
+        self.assertEqual(code, 0, out)
+        code, out, _ = run_cli("--plan", self.plan, "run", "show", rid, "--json")
+        shown = json.loads(out)
+        self.assertEqual(shown["status"], "running")  # touch promotes starting
+        code, out, _ = run_cli("--plan", self.plan, "run", "bind", rid,
+                               "--vendor-session-id", "thread-123")
+        self.assertEqual(code, 0, out)
+        code, out, _ = run_cli("--plan", self.plan, "run", "finish", rid,
+                               "--exit-code", "0", "--report", "/tmp/r.md")
+        self.assertEqual(code, 0, out)
+        code, out, _ = run_cli("--plan", self.plan, "run", "finish", rid,
+                               "--exit-code", "0")
+        self.assertEqual(code, 0, out)  # idempotent repeat
+        code, _, _ = run_cli("--plan", self.plan, "run", "finish", rid,
+                             "--exit-code", "1")
+        self.assertEqual(code, 1)  # conflicting repeat refused
+        code, _, _ = run_cli("--plan", self.plan, "run", "touch", rid)
+        self.assertEqual(code, 1)  # finished runs cannot be touched
+
+    def test_register_unknown_task_refused_no_file(self):
+        code, out, _ = self.register(task="T9")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown task T9", out)
+        self.assertEqual(runs.read_runs(self.runs_dir), ([], 0))
+
+    def test_register_bad_sha_and_bad_role_refused(self):
+        for over in ({"base": "not-a-sha"}, {"role": "wizard"}):
+            code, out, _ = self.register(**over)
+            self.assertEqual(code, 1, (over, out))
+            self.assertEqual(runs.read_runs(self.runs_dir), ([], 0))
+
+    def test_register_unknown_vendor_refused(self):
+        code, out, _ = self.register(vendor="holodeck")
+        self.assertEqual(code, 1)
+        self.assertIn("unknown vendor", out)
+        self.assertEqual(runs.read_runs(self.runs_dir), ([], 0))
+
+    def test_context_file_secret_path_refused(self):
+        secret = os.path.join(self.repo, ".env")
+        with open(secret, "w") as handle:
+            handle.write("SECRET_SENTINEL_123\n")
+        code, out, _ = run_cli(
+            "--plan", self.plan, "run", "register", "--task", "T1",
+            "--role", "builder", "--vendor", "muse", "--model", "m",
+            "--worktree", self.worktree, "--branch", "feat/t1",
+            "--base", self.base, "--context-file", ".env")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refusing to hash", out)
+        self.assertEqual(runs.read_runs(self.runs_dir), ([], 0))
+
+    def test_corrupt_run_file_counted_and_skipped(self):
+        code, out, _ = self.register()
+        self.assertEqual(code, 0, out)
+        rid = self.registered_id(out)
+        with open(os.path.join(self.runs_dir, "broken.json"), "w") as handle:
+            handle.write("{not json")
+        with open(os.path.join(self.runs_dir, "wrong.json"), "w") as handle:
+            json.dump({"run_id": "wrong", "v": 99}, handle)
+        got, corrupt = runs.read_runs(self.runs_dir)
+        self.assertEqual(corrupt, 2)
+        self.assertEqual([r["run_id"] for r in got], [rid])
+        code, out, _ = run_cli("--plan", self.plan, "run", "list")
+        self.assertEqual(code, 0)
+        self.assertIn(rid, out)
+        self.assertIn("skipped 2 corrupt", out)
+        code, out, _ = run_cli("--plan", self.plan, "run", "list", "--json")
+        self.assertEqual(json.loads(out)["corrupt_files"], 2)
+
+    def test_shared_git_common_dir_visibility(self):
+        # AC1: register from the linked worktree, list from the main checkout.
+        code, out, _ = self.register(repo=self.worktree)
+        self.assertEqual(code, 0, out)
+        rid = self.registered_id(out)
+        expected = os.path.join(self.repo, ".git", "jstack", "runs", rid + ".json")
+        self.assertTrue(os.path.isfile(expected), expected)
+        code, out, _ = run_cli("--plan", self.plan, "run", "list", "--task", "T1")
+        self.assertEqual(code, 0)
+        self.assertIn(rid, out)
+        self.assertEqual(runs.runs_dir_for(self.repo), runs.runs_dir_for(self.worktree))
+
+    def test_run_commands_do_not_modify_plan(self):
+        before = open(self.plan, "rb").read()
+        code, out, _ = self.register()
+        self.assertEqual(code, 0, out)
+        rid = self.registered_id(out)
+        for argv in (["run", "bind", rid, "--vendor-session-id", "thread-1"],
+                     ["run", "touch", rid],
+                     ["run", "finish", rid, "--exit-code", "0"],
+                     ["run", "list"], ["run", "show", rid],
+                     ["run", "attribution", "--goal", "g"]):
+            code, _, _ = run_cli("--plan", self.plan, *argv)
+            self.assertEqual(code, 0, argv)
+            self.assertEqual(open(self.plan, "rb").read(), before, argv)
+        # Attribution --out onto the plan itself is refused too.
+        code, out, _ = run_cli("--plan", self.plan, "run", "attribution",
+                               "--goal", "g", "--out", self.plan)
+        self.assertEqual(code, 1)
+        self.assertEqual(open(self.plan, "rb").read(), before)
+
+    def test_attribution_marks_unmeasured_runs(self):
+        # AC4: codex with a known thread id is measurable; the rest are not.
+        code, out, _ = self.register()
+        self.assertEqual(code, 0, out)
+        muse_id = self.registered_id(out)
+        code, out, _ = self.register(vendor="codex", attempt=2)
+        self.assertEqual(code, 0, out)
+        codex_id = self.registered_id(out)
+        code, _, _ = run_cli("--plan", self.plan, "run", "bind", codex_id,
+                             "--vendor-session-id", "codex-thread-9")
+        self.assertEqual(code, 0)
+        code, out, _ = run_cli("--plan", self.plan, "run", "attribution",
+                               "--goal", "demo-goal")
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["goal"], "demo-goal")
+        by_id = {r["id"]: r for r in payload["runs"]}
+        self.assertEqual(by_id["codex-thread-9"]["source"], "codex")
+        self.assertEqual(by_id["codex-thread-9"]["attempt"], 2)
+        self.assertEqual(by_id[muse_id]["source"], "none")
+        self.assertIn("not measured", by_id[muse_id]["note"])
+        # Function form agrees, including a codex run without a thread id.
+        records, _ = runs.read_runs(self.runs_dir)
+        plain = [r for r in records if r["vendor"] == "codex"]
+        plain[0]["vendor_session_id"] = None
+        entry = runs.attribution_from_runs(plain, "g")["runs"][0]
+        self.assertEqual(entry["source"], "none")
+        # --out writes the same JSON shape to the requested file only.
+        out_path = os.path.join(self.dir, "attribution.json")
+        code, out, _ = run_cli("--plan", self.plan, "run", "attribution",
+                               "--goal", "demo-goal", "--out", out_path)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(open(out_path).read())["goal"], "demo-goal")
+
+    def test_dead_pid_reads_as_lost_without_rewriting_file(self):
+        code, out, _ = self.register(pid=999999)
+        self.assertEqual(code, 0, out)
+        rid = self.registered_id(out)
+        path = os.path.join(self.runs_dir, rid + ".json")
+        before = open(path, "rb").read()
+        code, out, _ = run_cli("--plan", self.plan, "run", "list", "--json")
+        shown = json.loads(out)["runs"][0]
+        self.assertEqual(shown["status"], "lost")       # derived at reading
+        self.assertEqual(shown["liveness"], "dead")
+        self.assertEqual(open(path, "rb").read(), before)  # file untouched
+        self.assertEqual(json.loads(before)["status"], "starting")
+
+
+class TestPinnedCopy(unittest.TestCase):
+    def test_copy_with_only_cli_and_heartbeat_still_validates(self):
+        # R10: the pinned heartbeat copy holds just two files; the lazy
+        # runs import must not break `validate` there.
+        holders = tempfile.mkdtemp()
+        try:
+            for name in ("jstack_cli.py", "heartbeat.py"):
+                shutil.copy(os.path.join(SKILL, name), os.path.join(holders, name))
+            plan = os.path.join(holders, "PLAN.md")
+            with open(plan, "w") as handle:
+                handle.write("# Plan\n\n```jstack-graph\n%s\n```\n"
+                             % json.dumps(graph(task("T1")), indent=2))
+            proc = subprocess.run(
+                [sys.executable, os.path.join(holders, "jstack_cli.py"),
+                 "--plan", plan, "validate"],
+                capture_output=True, text=True, cwd=holders)
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertIn("valid", proc.stdout)
+        finally:
+            shutil.rmtree(holders, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

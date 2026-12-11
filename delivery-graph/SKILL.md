@@ -128,6 +128,7 @@ from the repo root).
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
 | `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. See delegated-autonomy, Heartbeats |
 | `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
+| `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
 each `record-review` with `fail` adds one, and a passing review does
@@ -143,6 +144,33 @@ leaves the old file intact), and `start`, `transition`, `record-*`,
 advisory `fcntl.flock` on `<plan>.jstack.lock`, so two agents cannot
 lose each other's update. On Windows (no `fcntl`) writes stay atomic
 but are unlocked.
+
+**Run registry.** `jstack run` keeps one JSON record per agent run at
+`<git-common-dir>/jstack/runs/` (override with `--runs-dir`), so a run
+registered in a linked worktree is visible from the main checkout and
+nothing lands in code history. A record claims the task, attempt, role,
+vendor, requested and observed model, worktree, branch, base SHA, pid,
+declared skills, and the brief plus declared context files hashed
+(path, bytes, SHA-256; contents, prompts and secrets are never stored,
+and secret-like paths such as `.env` or key files are refused). Writes
+are atomic under a flock on `.runs.lock` with mode `0600` where the
+platform allows; a corrupt file is skipped and counted, never fatal.
+`register` creates a `starting` run before the agent starts, `touch`
+refreshes `last_seen_at` (and promotes `starting` to `running`),
+`bind` records the vendor session id, and `finish` sets the end values
+once (repeating it with the same values succeeds). A `starting` or
+`running` run whose pid is dead reads as `lost` at reading time only
+(liveness also requires a reasonable start time, because pids are
+reused); the stored file is not rewritten. `list [--task T] [--live] [--json]` and
+`show <run_id> [--json]` read the registry; `attribution --goal G
+[--out F]` emits the openai-usage form (measurable Codex runs keep
+their thread id and `source: codex`; every other run is `source: none`
+with a note). The registry carries claims, never proof: no `run`
+command takes the plan lock or writes the plan, a finished-run claim
+moves no task, and declared context is not observed context. The
+heartbeat never writes the registry. Unknown task, role or vendor, a
+base that is not a full 40-hex SHA, or a refused declared file exits 1
+and writes no file.
 
 Rules are enforced only where work goes through the CLI: a task starts
 with `start <task> ...` (or `transition <task> in_progress`), integrates with
