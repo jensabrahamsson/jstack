@@ -1050,6 +1050,17 @@ def main(argv=None):
     attr_p = run_sub.add_parser("attribution", help="write attribution in openai-usage form")
     attr_p.add_argument("--goal", required=True); attr_p.add_argument("--out", default=None)
     attr_p.add_argument("--runs-dir", default=None)
+    # Cockpit (cockpit.py): parser registration only here. The module is
+    # imported lazily in the dispatch branch below, so a pinned copy holding
+    # only jstack_cli.py and heartbeat.py keeps working without cockpit.py.
+    # Read-only: it never takes the plan lock and never writes the plan.
+    cockpit_p = sub.add_parser("cockpit", help="read-only loopback cockpit for this project (plan stays the source of truth)")
+    cockpit_p.add_argument("--port", type=int, default=7654,
+                           help="loopback port (default 7654)")
+    cockpit_p.add_argument("--html", default=None,
+                           help="write a static HTML snapshot to FILE and exit (opens no port)")
+    cockpit_p.add_argument("--runs-dir", default=None,
+                           help="registry directory (default: <git-common-dir>/jstack/runs)")
     heartbeat.add_parsers(sub)
     args = parser.parse_args(argv)
     if args.command in ("heartbeat", "session"):
@@ -1062,6 +1073,9 @@ def main(argv=None):
             print("error: %s" % exc)
             return 1
         return runs.dispatch_run(args, graph, git_repo_for(args.plan, args.repo), args.plan)
+    if args.command == "cockpit":
+        import cockpit  # lazy: pinned copies without cockpit.py never reach this branch
+        return cockpit.dispatch_cockpit(args, args.plan, git_repo_for(args.plan, args.repo))
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:
