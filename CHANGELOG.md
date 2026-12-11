@@ -19,6 +19,16 @@
 - **`check` no longer prints `ok` for an unmerged task.** It exits 1 when an integrated, verified or done task is not merged into its target, and also when no git repository is available to prove it. A task with no landed record counts as merged when its reviewed commit is in the target. This is the proof the `integrated` transition already accepts, and it survives branch cleanup and fast-forward.
 
 ### Added
+- `jstack cockpit [--port 7654]` and `cockpit --html FILE`: a read-only
+  loopback cockpit for one project (eleven shape-plus-colour-plus-word
+  warning lamps, SVG dependency graph with table, autopilot and captain
+  panels with a locked lever, agents, git/worktrees, quota gauges and
+  attested evidence). Binds literal `127.0.0.1`, `GET`/`HEAD` only,
+  strict `Host`, no CORS, CSP `default-src 'self'`; never writes the
+  plan or registry. Tiered cached refresh (10 s hidden-tab-aware
+  polling; plan/registry/heartbeat by mtime, git at most every 45 s or
+  on manual refresh, quota every 5 min; source ages shown), unknown
+  shown as grey "okänt", never 0 or green.
 - `jstack run register|bind|touch|finish|list|show|attribution`: a per-repo
   run registry at `<git-common-dir>/jstack/runs/` (one atomic JSON record per
   agent run, visible from every worktree). Records carry claims only, store

@@ -129,6 +129,8 @@ from the repo root).
 | `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. See delegated-autonomy, Heartbeats |
 | `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
+| `jstack cockpit [--port 7654] [--runs-dir DIR]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and writes nothing |
+| `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit ever writes |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
 each `record-review` with `fail` adds one, and a passing review does
@@ -178,6 +180,32 @@ moves no task, and declared context is not observed context. The
 heartbeat never writes the registry. Unknown task, role or vendor, a
 base that is not a full 40-hex SHA, or a refused declared file exits 1
 and writes no file.
+
+**Cockpit.** `jstack cockpit` serves one read-only page for this
+project at `http://127.0.0.1:7654/` (override with `--port`; never use
+5000-5002). It binds the literal `127.0.0.1`, answers only `GET` and
+`HEAD` (anything else is 405), rejects a foreign `Host` with 400,
+serves no other path than `/`, `/api/snapshot.json` and `/healthz`,
+sets no CORS header, and sends `Content-Security-Policy:
+default-src 'self'` with no external resources. The cockpit is an
+instrument panel, never a second source of truth: status still comes
+from this CLI's gates, the registry still carries claims and not
+proof, and the cockpit can never move a task — its captain lever is
+locked and says approval happens in the terminal, and a click changes
+nothing. Declared context is not observed context: the page shows
+declared skills and declared files (path, bytes, first 12 hash
+characters) from the registry, marks observed context unknown in v1,
+and never shows brief, report, log or `last-run.out` contents.
+Refresh is tiered: the browser polls about every 10 seconds and
+pauses in a hidden tab; the server caches the plan, registry and
+heartbeat files by mtime signature, git at most every 45 seconds (or
+on the manual refresh button), and quota every 5 minutes, with each
+source's age shown on the page. Every subprocess has a timeout and
+runs at low priority (`nice`); git is collected sequentially and
+never fetched. Unknown is its own grey state (`okänt`), never 0 and
+never green, and no agent is ever called sandboxed or isolated. The
+eleven warning lamps carry shape, colour and word together.
+`cockpit --html FILE` writes the same page as a static snapshot.
 
 Rules are enforced only where work goes through the CLI: a task starts
 with `start <task> ...` (or `transition <task> in_progress`), integrates with
