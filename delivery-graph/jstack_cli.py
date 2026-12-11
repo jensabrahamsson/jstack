@@ -69,6 +69,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -403,7 +404,11 @@ def review_round_warnings(graph):
 
 
 def print_warnings(warnings):
+    seen = set()
     for warn in warnings:
+        if warn in seen:
+            continue
+        seen.add(warn)
         print("warning: %s" % warn)
 
 
@@ -525,6 +530,36 @@ def scopes_overlap(a, b):
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
+def _norm_path(entry):
+    """`posixpath.normpath` form of a T12 path, or None when refused.
+
+    Only the comparison and validation added for T12 use this; stored
+    scope and artifact strings are never rewritten. A path is refused
+    (None) when it is empty, normalises to ``.``, is absolute, or
+    normalises outside the repository (``..`` or a drive prefix), so
+    only in-repository relative spellings can match. Glob and
+    directory-prefix spellings survive normpath (`src/*.py`, `src/`).
+    """
+    if not isinstance(entry, str) or not entry.strip():
+        return None
+    normalized = posixpath.normpath(entry)
+    if normalized in ("", "."):
+        return None
+    if normalized == ".." or normalized.startswith("../") \
+            or posixpath.isabs(normalized) \
+            or re.match(r"^[A-Za-z]:", normalized):
+        return None
+    return normalized
+
+
+def _scopes_overlap_norm(a, b):
+    """scopes_overlap on normalised paths; refused paths match nothing."""
+    na, nb = _norm_path(a), _norm_path(b)
+    if na is None or nb is None:
+        return False
+    return scopes_overlap(na, nb)
+
+
 def _artifact_errors(task):
     """Errors for the optional per-task `artifacts` list; [] when absent.
 
@@ -551,7 +586,7 @@ def _artifact_errors(task):
             errors.append("%s: artifact %r must not contain NUL" % (tid, entry))
             continue
         if os.path.isabs(entry) or entry.startswith(("\\\\", "\\")) \
-                or re.match(r"^[A-Za-z]:[\\/]", entry):
+                or re.match(r"^[A-Za-z]:", entry):
             errors.append("%s: artifact %r must be a relative path, not absolute"
                           % (tid, entry))
             continue
@@ -559,10 +594,16 @@ def _artifact_errors(task):
         if ".." in parts:
             errors.append("%s: artifact %r must not contain '..'" % (tid, entry))
             continue
-        if entry in seen:
+        normalized = posixpath.normpath(entry)
+        if normalized in ("", ".") or normalized == ".." \
+                or normalized.startswith("../") or posixpath.isabs(normalized):
+            errors.append("%s: artifact %r must not be '.' or outside "
+                          "the repository" % (tid, entry))
+            continue
+        if normalized in seen:
             errors.append("%s: duplicate artifact %r" % (tid, entry))
             continue
-        seen.add(entry)
+        seen.add(normalized)
     return errors
 
 
@@ -597,6 +638,7 @@ def artifact_warnings(graph):
     beyond the pre-existing scope behaviour, which stays unchanged.
     """
     warnings = []
+    seen_pairs = set()
     tasks = [t for t in graph.get("tasks") or []
              if isinstance(t, dict) and t.get("id")]
     for i, left in enumerate(tasks):
@@ -605,9 +647,16 @@ def artifact_warnings(graph):
                 for kind_b, entry_b in _scope_and_artifacts(right):
                     if "artifact" not in (kind_a, kind_b):
                         continue
-                    if not scopes_overlap(entry_a, entry_b):
+                    if not _scopes_overlap_norm(entry_a, entry_b):
                         continue
                     shared = entry_a if kind_a == "artifact" else entry_b
+                    # One warning per task pair per shared artifact, even
+                    # when several scope/artifact entries overlap on it.
+                    key = (left["id"], right["id"],
+                           _norm_path(shared) or shared)
+                    if key in seen_pairs:
+                        continue
+                    seen_pairs.add(key)
                     warnings.append(
                         "%s and %s share artifact %s (%s %s overlaps %s %s); "
                         "only one should be in flight at a time"
@@ -639,18 +688,25 @@ def _out_of_scope_files(task, repo):
         return None, "no recorded base and tip commits"
     if not _is_commit(repo, base) or not _is_commit(repo, tip):
         return None, "recorded base or tip is not a commit in this repository"
-    # run_git strips its output; `--name-only` paths are one per line.
-    got = run_git(repo, "diff", "--name-only", "--no-renames", base, tip, "--")
+    # `-z` with core.quotePath off: paths are NUL-separated and never
+    # quoted, so a non-ASCII name such as `src/åäö.py` reaches the
+    # comparison in its real spelling instead of an escaped form.
+    got = run_git_raw(repo, "-c", "core.quotePath=false", "diff",
+                      "--name-only", "-z", "--no-renames", base, tip, "--")
     if not got or got[0] != 0:
         return None, "git diff %s..%s failed" % (base, tip)
-    allowed = [e for _kind, e in _scope_and_artifacts(task)]
+    allowed = [n for n in (_norm_path(e) for _kind, e in _scope_and_artifacts(task))
+               if n is not None]
     outside = []
-    for path in got[1].splitlines():
-        path = path.strip()
+    for path in got[1].split("\x00"):
         if not path:
             continue
-        if not any(scopes_overlap(path, pattern) for pattern in allowed):
+        normalized = _norm_path(path)
+        if normalized is None:
             outside.append(path)
+            continue
+        if not any(scopes_overlap(normalized, pattern) for pattern in allowed):
+            outside.append(normalized)
     return outside, None
 
 
@@ -1062,6 +1118,16 @@ def run_git(repo, *args):
     return proc.returncode, proc.stdout.strip()
 
 
+def run_git_raw(repo, *args):
+    """Like run_git but stdout unstripped, for NUL-separated (-z) output."""
+    try:
+        proc = subprocess.run(["git", "-C", repo] + list(args),
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.returncode, proc.stdout
+
+
 def git_repo_for(plan_path, repo_arg):
     if repo_arg:
         return repo_arg
@@ -1362,12 +1428,17 @@ def start_guard_errors(graph, task):
             # task's scope or artifacts blocks the parallel start.
             # The same scopes_overlap semantics apply, so directory
             # prefixes and globs mean what they mean for scope.
+            seen_shared = set()
             for kind_a, a in _scope_and_artifacts(task):
                 for kind_b, b in _scope_and_artifacts(other):
                     if "artifact" not in (kind_a, kind_b):
                         continue
-                    if scopes_overlap(a, b):
+                    if _scopes_overlap_norm(a, b):
                         shared = a if kind_a == "artifact" else b
+                        shared_key = (other["id"], _norm_path(shared) or shared)
+                        if shared_key in seen_shared:
+                            continue
+                        seen_shared.add(shared_key)
                         errors.append(
                             "%s: shared artifact %s overlaps in-flight %s %s %s "
                             "(%s %s overlaps %s %s); shared artifacts count as "
@@ -1577,6 +1648,15 @@ def render_status(graph):
 # --------------------------------------------------------------------------
 
 def report_errors(errors, ok_message=None):
+    # A malformed artifact can arrive twice (once from validate and
+    # once from the start guard); report each distinct error once.
+    seen = set()
+    unique = []
+    for err in errors:
+        if err not in seen:
+            seen.add(err)
+            unique.append(err)
+    errors = unique
     for err in errors:
         print("error: %s" % err)
     if not errors and ok_message:

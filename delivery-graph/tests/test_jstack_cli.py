@@ -1417,6 +1417,196 @@ class ScopeArtifacts(TempDir):
         self.assertEqual(code, 1, out)
         self.assertIn("outside.txt", out)
 
+    def test_artifact_prefix_overlap_blocks_start(self):
+        # The prefix half of the glob/prefix case: a directory artifact
+        # or scope covers files under it, in both directions.
+        g = graph(task("T1", status="in_progress", scope=["src/a/"],
+                       artifacts=["locks/"]),
+                  task("T2", status="ready", scope=["src/b/"],
+                       artifacts=["locks/one.lock"]))
+        self.assertTrue(any("artifact" in e for e in self.errs(g, "T2")),
+                        self.errs(g, "T2"))
+        g2 = graph(task("T1", status="in_progress", scope=["src/a/"],
+                        artifacts=["locks/one.lock"]),
+                   task("T2", status="ready", scope=["locks/"]))
+        self.assertTrue(any("artifact" in e for e in self.errs(g2, "T2")),
+                        self.errs(g2, "T2"))
+        g3 = graph(task("T1", status="in_progress", scope=["locks/"]),
+                   task("T2", status="ready", scope=["src/b/"],
+                        artifacts=["locks/one.lock"]))
+        self.assertTrue(any("artifact" in e for e in self.errs(g3, "T2")),
+                        self.errs(g3, "T2"))
+
+    def test_noncanonical_artifact_spellings_block_start(self):
+        # Round 2: `./x`, `a//b` and `a/./b` normalise to the plain
+        # spelling, so the shared-artifact guard still catches them.
+        for left, right in (("./poetry.lock", "poetry.lock"),
+                            ("poetry.lock", "./poetry.lock"),
+                            ("a//b.lock", "a/b.lock"),
+                            ("a/./b.lock", "a/b.lock")):
+            g = graph(task("T1", status="in_progress", scope=["src/a/"],
+                           artifacts=[left]),
+                      task("T2", status="ready", scope=["src/b/"],
+                           artifacts=[right]))
+            self.assertTrue(any("artifact" in e for e in self.errs(g, "T2")),
+                            (left, right, self.errs(g, "T2")))
+        # A non-canonical scope spelling catches a plain artifact too.
+        g = graph(task("T1", status="in_progress", scope=["src/a/"],
+                       artifacts=["poetry.lock"]),
+                  task("T2", status="ready", scope=["./poetry.lock"]))
+        self.assertTrue(any("artifact" in e for e in self.errs(g, "T2")),
+                        self.errs(g, "T2"))
+        # And validate warns on the shared pair when both tasks exist.
+        warns = jc.artifact_warnings(
+            graph(task("T1", artifacts=["./poetry.lock"]),
+                  task("T2", artifacts=["poetry.lock"])))
+        self.assertTrue(any("poetry.lock" in w for w in warns), warns)
+
+    def test_artifact_dot_and_drive_paths_are_validate_errors(self):
+        for bad in (".", "./", "C:lock"):
+            errs = jc.validate(graph(task("T1", artifacts=[bad])))
+            self.assertTrue(any("artifact" in e for e in errs), (bad, errs))
+        # Two spellings of one file are duplicates after normalising.
+        errs = jc.validate(graph(task("T1", artifacts=["a.lock", "./a.lock"])))
+        self.assertTrue(any("duplicate artifact" in e for e in errs), errs)
+
+    def test_check_noncanonical_scope_and_artifact_spellings_pass(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1", {
+            "src/t1/a.py": "a\n", "shared.lock": "lock\n"})
+        t = task("T1", status="review", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["./src/t1/"],
+                 artifacts=["./shared.lock"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("within scope and artifacts", out)
+
+    def test_check_non_ascii_path_in_scope_passes(self):
+        # Round 2: git quotes non-ASCII names without -z; the quoted
+        # form must not be flagged as outside its scope.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1",
+                                       {"src/t1/åäö.py": "x\n"})
+        t = task("T1", status="review", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/t1/"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("within scope and artifacts", out)
+
+    def test_check_non_ascii_path_outside_scope_flagged_by_real_name(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1",
+                                       {"rea/åäö.txt": "x\n"})
+        t = task("T1", status="in_progress", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/t1/"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("rea/åäö.txt", out)
+
+    def test_malformed_artifact_reported_once_on_transition(self):
+        # Round 2 nit: validate and the start guard both see the bad
+        # artifact; the CLI must report it once, not twice.
+        t = task("T2", status="ready", scope=["src/t2/"],
+                 artifacts=["/abs/lock"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "transition", "T2", "in_progress")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out.count("must be a relative path"), 1, out)
+
+    def test_artifact_warnings_deduplicated_per_pair(self):
+        # Round 2 nit: several overlapping entries for one pair and one
+        # shared artifact produce a single warning.
+        g = graph(task("T1", scope=["poetry.lock"],
+                       artifacts=["poetry.lock"]),
+                  task("T2", artifacts=["poetry.lock"]))
+        warns = [w for w in jc.artifact_warnings(g)
+                 if "T1" in w and "T2" in w and "poetry.lock" in w]
+        self.assertEqual(len(warns), 1, warns)
+
+    def test_check_rename_into_outside_scope_is_flagged(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "-b", "feat/t1")
+        git(repo, "mv", "f.txt", "outside.txt")
+        git(repo, "commit", "-q", "-m", "rename")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        t = task("T1", status="in_progress", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/t1/"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("outside.txt", out)
+
+    def test_check_deletion_outside_scope_flagged_and_inside_passes(self):
+        repo = self.make_repo()
+        for name in ("src/t1/a.py", "outside.txt"):
+            path = os.path.join(repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as handle:
+                handle.write("x\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "seed files")
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "-b", "feat/del-in")
+        git(repo, "rm", "-q", "src/t1/a.py")
+        git(repo, "commit", "-q", "-m", "delete in scope")
+        head_in = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        t = task("T1", status="review", branch="feat/del-in", base_sha=base,
+                 tip_sha=head_in, scope=["src/t1/"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        git(repo, "checkout", "-q", "-b", "feat/del-out")
+        git(repo, "rm", "-q", "outside.txt")
+        git(repo, "commit", "-q", "-m", "delete outside scope")
+        head_out = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        t = task("T1", status="in_progress", branch="feat/del-out",
+                 base_sha=base, tip_sha=head_out, scope=["src/t1/"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("outside.txt", out)
+
+    def test_check_missing_branch_reports_unknown(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        t = task("T1", status="in_progress", branch="feat/missing",
+                 base_sha=base, tip_sha=None, scope=["src/t1/"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("out-of-scope diff check: unknown", out)
+
+    def test_check_integrated_task_warns_on_outside_files(self):
+        # The warning path: already integrated, so outside files warn
+        # instead of failing; the merged proof remains the gate.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1", {"outside.txt": "x\n"})
+        git(repo, "branch", "int/goal", "main")
+        git(repo, "checkout", "-q", "int/goal")
+        git(repo, "merge", "-q", "--ff-only", "feat/t1")
+        git(repo, "checkout", "-q", "main")
+        t = task("T1", status="integrated", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/t1/"],
+                 review={"sha": head, "verdict": "pass"})
+        g = graph(t, integration_branch="int/goal")
+        plan = write_plan(self.dir, g)
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("warning:", out)
+        self.assertIn("outside scope", out)
+        self.assertIn("outside.txt", out)
+
 
 class FenceRoundTrip(TempDir):
     def test_backticks_in_recorded_text_round_trip(self):
