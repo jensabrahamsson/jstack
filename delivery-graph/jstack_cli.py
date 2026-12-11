@@ -1089,6 +1089,36 @@ def main(argv=None):
     pun_p.add_argument("project_id")
     pun_p.add_argument("--registry", default=None,
                        help="registry file (default: ~/.local/share/jstack/projects.json)")
+    # Machine-wide heavy-work lock (machinelock.py): parser registration
+    # only here, imported lazily in the dispatch branch below. No lock
+    # command reads or writes the plan, so this branch runs before any
+    # plan load and never takes the plan lock.
+    lock_p = sub.add_parser("lock", help="machine-wide heavy-work lock (one heavy job per machine; never touches the plan)")
+    lock_sub = lock_p.add_subparsers(dest="lock_action", required=True)
+    acq_p = lock_sub.add_parser("acquire", help="take the heavy-work lock, waiting up to --timeout seconds")
+    acq_p.add_argument("--project", default=None,
+                       help="holder project name (default: the plan's directory name)")
+    acq_p.add_argument("--run-id", default=None, help="holder run id from the run registry")
+    acq_p.add_argument("--pid", type=int, default=None,
+                       help="heavy job pid when known (never defaults to this short-lived CLI process)")
+    acq_p.add_argument("--pid-start", default=None,
+                       help="process start time of --pid, captured where possible")
+    acq_p.add_argument("--label", default=None, help="short job label, e.g. heavy tests")
+    acq_p.add_argument("--timeout", type=float, default=0.0,
+                       help="seconds to wait for the lock before refusing (default 0)")
+    acq_p.add_argument("--lock-dir", default=None,
+                       help="shared lock directory (default: ~/.local/share/jstack)")
+    show_p = lock_sub.add_parser("show", help="show the current lock holder (read-only)")
+    show_p.add_argument("--json", action="store_true", dest="as_json")
+    show_p.add_argument("--lock-dir", default=None,
+                        help="shared lock directory (default: ~/.local/share/jstack)")
+    rel_p = lock_sub.add_parser("release", help="release the lock, only as the recorded holder")
+    rel_p.add_argument("--project", default=None, help="holder project name (must match when given)")
+    rel_p.add_argument("--run-id", default=None, help="holder run id (identity when recorded)")
+    rel_p.add_argument("--pid", type=int, default=None, help="holder pid (identity when no run id is recorded)")
+    rel_p.add_argument("--pid-start", default=None)
+    rel_p.add_argument("--lock-dir", default=None,
+                       help="shared lock directory (default: ~/.local/share/jstack)")
     heartbeat.add_parsers(sub)
     args = parser.parse_args(argv)
     if args.command in ("heartbeat", "session"):
@@ -1107,6 +1137,9 @@ def main(argv=None):
     if args.command == "project":
         import projects  # lazy: pinned copies without projects.py never reach this branch
         return projects.dispatch_project(args, default_plan=args.plan)
+    if args.command == "lock":
+        import machinelock  # lazy: pinned copies without machinelock.py never reach this branch
+        return machinelock.dispatch_lock(args, default_plan=args.plan)
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:
