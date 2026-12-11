@@ -22,6 +22,7 @@ SKILL = os.path.dirname(HERE)
 sys.path.insert(0, SKILL)
 
 import agents  # noqa: E402
+import heartbeat  # noqa: E402
 import jstack_cli as jc  # noqa: E402
 
 BANNED = ("--dangerously", "--yolo", "--disable-sandbox",
@@ -210,14 +211,27 @@ class TestReviewProfile(AgentCase):
 
 class TestVendorArgv(AgentCase):
     def test_claude_observe_is_the_heartbeat_construction(self):
+        # Round 2 (M2): observe is built by heartbeat.agent_command
+        # itself; with explicit inputs it is byte-identical, and only
+        # that exact form is heartbeat-proven.
+        plan = os.path.join(self.worktree, "PLAN.md")
+        cli = os.path.join(self.worktree, "jstack_cli.py")
         compiled = self.compile("observe", "claude", state_dir=self.state,
-                                plan=os.path.join(self.worktree, "PLAN.md"))
+                                plan=plan, jstack_python=sys.executable,
+                                jstack_cli=cli)
         self.assertEqual(compiled.enforcement, "heartbeat-proven")
         self.assertEqual(compiled.provenance, "heartbeat")
+        self.assertEqual(
+            compiled.argv,
+            heartbeat.agent_command("claude", "hello", False, cli,
+                                    sys.executable, plan, self.state,
+                                    fake_binary("claude"), None))
         argv = compiled.argv
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
         self.assertIn("--setting-sources", argv)
-        settings = self.settings_of(compiled)
+        self.assertEqual(argv[argv.index("--settings") + 1],
+                         os.path.join(self.state, "settings.json"))
+        settings = heartbeat.claude_settings(self.worktree, self.state)
         self.assertTrue(settings["sandbox"]["enabled"])
         self.assertTrue(settings["sandbox"]["failIfUnavailable"])
         self.assertEqual(settings["sandbox"]["network"]["allowedDomains"], [])
@@ -260,17 +274,18 @@ class TestVendorArgv(AgentCase):
 class TestUnproven(AgentCase):
     def test_every_pair_labelled_unproven_except_heartbeat_observe(self):
         # AC4: unproven in code (enforcement + live_probed + warnings).
+        # Round 2 (M2): claude observe without an explicit state dir
+        # outside the worktree is NOT the proven form -- it is
+        # unproven like every other default pair; the proven form is
+        # covered by test_claude_observe_is_the_heartbeat_construction.
         for profile in agents.PROFILES:
             for vendor in agents.VENDORS:
                 compiled = self.compile(profile, vendor,
                                         allow_commit=(profile == "build"))
                 self.assertFalse(compiled.live_probed)
-                if (profile, vendor) == ("observe", "claude"):
-                    self.assertEqual(compiled.enforcement, "heartbeat-proven")
-                else:
-                    self.assertEqual(compiled.enforcement, "unproven",
-                                     "%s/%s" % (profile, vendor))
-                    self.assertTrue(compiled.warnings)
+                self.assertEqual(compiled.enforcement, "unproven",
+                                 "%s/%s" % (profile, vendor))
+                self.assertTrue(compiled.warnings)
 
 
 class TestRefusalsWriteNothing(AgentCase):
@@ -361,6 +376,238 @@ class TestCli(AgentCase):
             for vendor in list(agents.VENDORS) + ["local"]:
                 self.assertIn("%s x %s:" % (profile, vendor), out)
         self.assertIn("unproven", out)
+
+
+class TestRound2Probes(AgentCase):
+    """Regression tests for every reviewer probe (round 2).  Each of
+    these failed on cfd4c2a."""
+
+    def write_settings(self, obj, name="caller-settings.json"):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(obj, handle)
+        return path
+
+    def test_caller_settings_cannot_disable_sandbox(self):
+        # B1 probe: inline and file forms disabling the sandbox.
+        weakening = '{"sandbox":{"enabled":false}}'
+        for profile in ("read", "review", "build"):
+            with self.assertRaises(agents.AgentProfileError):
+                self.compile(profile, "claude", settings_path=weakening)
+            with self.assertRaises(agents.AgentProfileError):
+                self.compile(profile, "claude",
+                             settings_path=self.write_settings(
+                                 {"sandbox": {"enabled": False}}))
+        # Observe: read and validated; a weakening value refuses...
+        with self.assertRaises(agents.AgentProfileError):
+            self.compile("observe", "claude", state_dir=self.state,
+                         settings_path=weakening)
+        with self.assertRaises(agents.AgentProfileError):
+            self.compile("observe", "claude", state_dir=self.state,
+                         settings_path=self.write_settings(
+                             {"sandbox": {"enabled": False}},
+                             "weak.json"))
+        # ...an equal-to-heartbeat file compiles but is unproven
+        # (not the exact heartbeat argv, so no proven claim)...
+        equal = self.compile(
+            "observe", "claude", state_dir=self.state,
+            settings_path=self.write_settings(
+                heartbeat.claude_settings(self.worktree, self.state),
+                "equal.json"))
+        self.assertEqual(equal.enforcement, "unproven")
+        # ...and a strictly stronger file (superset denyWrite) too.
+        stronger = json.loads(json.dumps(
+            heartbeat.claude_settings(self.worktree, self.state)))
+        stronger["sandbox"]["filesystem"]["denyWrite"].append("/tmp/extra")
+        strong = self.compile(
+            "observe", "claude", state_dir=self.state,
+            settings_path=self.write_settings(stronger, "stronger.json"))
+        self.assertEqual(strong.enforcement, "unproven")
+
+    def test_dash_prompts_refused_for_every_vendor(self):
+        # M1 probes.
+        for prompt in ("--approval-mode=never", "--sandbox-network=enabled",
+                       "--add-dir=/etc", "--mode=auto",
+                       "--settings={\"sandbox\":{\"enabled\":false}}",
+                       "--yolo", "-p"):
+            for vendor in agents.VENDORS:
+                with self.assertRaises(agents.AgentProfileError):
+                    self.compile("read", vendor, prompt=prompt)
+
+    def test_codex_subcommand_prompt_refused(self):
+        # M1 probe: prompt "review" became the codex review subcommand.
+        for prompt in ("review", "review the diff", "resume", "fork", "help"):
+            with self.assertRaises(agents.AgentProfileError):
+                self.compile("read", "codex", prompt=prompt)
+        # The same word is a plain prompt for other vendors.
+        self.compile("read", "claude", prompt="review")
+
+    def test_audit_catches_new_bypass_flags(self):
+        for argv in (["x", "--approve-for-me"], ["x", "--enable-shell-tool"]):
+            with self.assertRaises(agents.AgentProfileError):
+                agents.audit_argv(argv, "read")
+
+    def test_observe_equals_heartbeat_with_log_and_default(self):
+        # M2: byte-identical with every heartbeat input explicit,
+        # including a log; and with the no-state-dir default.
+        plan = os.path.join(self.worktree, "PLAN.md")
+        log = os.path.join(self.worktree, "LOG.md")
+        cli = os.path.join(self.worktree, "jstack_cli.py")
+        compiled = self.compile("observe", "claude", state_dir=self.state,
+                                plan=plan, log=log,
+                                jstack_python=sys.executable, jstack_cli=cli)
+        self.assertEqual(
+            compiled.argv,
+            heartbeat.agent_command("claude", "hello", False, cli,
+                                    sys.executable, plan, self.state,
+                                    fake_binary("claude"), log))
+        self.assertEqual(compiled.enforcement, "heartbeat-proven")
+        default = self.compile("observe", "claude", plan=plan,
+                               jstack_python=sys.executable, jstack_cli=cli)
+        self.assertEqual(
+            default.argv,
+            heartbeat.agent_command("claude", "hello", False, cli,
+                                    sys.executable, plan, "",
+                                    fake_binary("claude"), None))
+        self.assertEqual(default.enforcement, "unproven")
+        modelled = self.compile("observe", "claude", state_dir=self.state,
+                                plan=plan, model="some-model",
+                                jstack_python=sys.executable, jstack_cli=cli)
+        self.assertEqual(modelled.enforcement, "unproven")
+        self.assertIn("--model", modelled.argv)
+
+    def test_state_dir_never_defaults_to_worktree(self):
+        # M2/M3 probes.
+        for profile, kw in (("build", {"allow_commit": True}), ("review", {})):
+            compiled = self.compile(profile, "claude", **kw)
+            deny = self.settings_of(compiled)["sandbox"]["filesystem"]["denyWrite"]
+            self.assertNotIn(self.worktree, deny, profile)
+            self.assertNotIn("", deny, profile)
+            self.assertNotIn(None, deny, profile)
+        for profile in agents.PROFILES:
+            with self.assertRaises(agents.AgentProfileError):
+                self.compile(profile, "claude", state_dir=self.worktree,
+                             allow_commit=(profile == "build"))
+            with self.assertRaises(agents.AgentProfileError):
+                self.compile(profile, "claude",
+                             state_dir=os.path.join(self.worktree, "state"),
+                             allow_commit=(profile == "build"))
+
+    def test_test_command_rule_injection_refused(self):
+        # M4 probes.
+        for bad in ("a:*),Bash(git commit", "Bash(python3:*)",
+                    "make test)", "make,test", "make test:*",
+                    "make *", "make (test", "make 'test'",
+                    'make "test"', "make\\test"):
+            with self.assertRaises(agents.AgentProfileError):
+                self.compile("review", "claude", test_commands=(bad,))
+
+    def test_git_evasion_refused(self):
+        # M4 probes: basename detection with global options skipped.
+        for bad in ("git -C . commit -m x", "/usr/bin/git commit -m x",
+                    "git --git-dir=x push origin main",
+                    "git -c a=b reset --hard", "git -C . add ."):
+            with self.assertRaises(agents.AgentProfileError):
+                self.compile("review", "claude", test_commands=(bad,))
+        compiled = self.compile("review", "claude",
+                                test_commands=("git status",))
+        self.assertIn("git status", compiled.limits["test_commands"])
+
+    def test_rule_metacharacter_paths_refused(self):
+        # m4 probe: a plan under a directory named with ')'.
+        with self.assertRaises(agents.AgentProfileError):
+            self.compile("observe", "claude", state_dir=self.state,
+                         plan=os.path.join(self.tmp, "x)", "PLAN.md"))
+        with self.assertRaises(agents.AgentProfileError):
+            self.compile("observe", "claude", state_dir=self.state,
+                         log=os.path.join(self.tmp, "a,b.log"))
+        with self.assertRaises(agents.AgentProfileError):
+            self.compile("read", "claude",
+                         state_dir=os.path.join(self.tmp, "st(te"))
+
+    def test_muse_disables_web_tools(self):
+        # m1 probe.
+        for profile in agents.PROFILES:
+            compiled = self.compile(profile, "muse",
+                                    allow_commit=(profile == "build"))
+            self.assertIn("--disable-web-tools", compiled.argv)
+
+    def test_agy_network_marked_unenforced(self):
+        # m1 probe.
+        compiled = self.compile("read", "agy")
+        self.assertFalse(compiled.limits["network_enforced"])
+        self.assertIn("NOT enforced", compiled.limits["network_mode"])
+        self.assertTrue(any("network" in w and "NOT enforced" in w
+                            for w in compiled.warnings))
+
+    def test_codex_always_gets_c_and_result_carries_cwd(self):
+        # m3 probes.
+        for profile in agents.PROFILES:
+            compiled = self.compile(profile, "codex",
+                                    allow_commit=(profile == "build"))
+            at = compiled.argv.index("-C")
+            self.assertEqual(compiled.argv[at + 1], self.worktree)
+            self.assertEqual(compiled.working_directory, self.worktree)
+            self.assertEqual(compiled.to_dict()["working_directory"],
+                             self.worktree)
+
+    def test_vendor_irrelevant_options_refused(self):
+        # n1 probes: silently ignored options now refuse.
+        for vendor in ("codex", "muse", "agy"):
+            for kw in ({"state_dir": self.state},
+                       {"log": os.path.join(self.tmp, "LOG.md")},
+                       {"settings_path": "/tmp/x.json"}):
+                with self.assertRaises(agents.AgentProfileError):
+                    self.compile("read", vendor, **kw)
+        with self.assertRaises(agents.AgentProfileError):
+            self.compile("read", "claude",
+                         log=os.path.join(self.tmp, "LOG.md"))
+
+
+class TestRound2CliProbes(AgentCase):
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = jc.main(list(argv))
+        return code, out.getvalue()
+
+    def test_omitted_binary_refused_even_with_poisoned_path(self):
+        # m2 probe: a same-named tool first on PATH is never used.
+        bindir = os.path.join(self.tmp, "bin")
+        os.makedirs(bindir)
+        stray = os.path.join(bindir, "claude")
+        with open(stray, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        os.chmod(stray, 0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = bindir + os.pathsep + old_path
+        try:
+            code, out = self.run_cli(
+                "agent", "argv", "--profile", "read", "--vendor", "claude",
+                "--worktree", self.worktree)
+        finally:
+            os.environ["PATH"] = old_path
+        self.assertEqual(code, 1, out)
+        self.assertIn("absolute", out)
+        self.assertNotIn(stray, out)
+
+    def test_cli_settings_probe_refused(self):
+        # B1 probe through the real CLI.
+        code, out = self.run_cli(
+            "agent", "argv", "--profile", "read", "--vendor", "claude",
+            "--binary", fake_binary("claude"), "--worktree", self.worktree,
+            "--settings", '{"sandbox":{"enabled":false}}')
+        self.assertEqual(code, 1, out)
+        self.assertIn("refused", out)
+
+    def test_cli_dash_prompt_probe_refused(self):
+        # M1 probe through the real CLI.
+        code, out = self.run_cli(
+            "agent", "argv", "--profile", "read", "--vendor", "muse",
+            "--binary", fake_binary("muse"), "--worktree", self.worktree,
+            "--prompt=--approval-mode=never")
+        self.assertEqual(code, 1, out)
+        self.assertIn("refused", out)
 
 
 class TestPinnedCopyStillValidates(AgentCase):

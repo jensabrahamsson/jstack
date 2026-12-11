@@ -22,9 +22,19 @@
     test commands compiles only for claude, the others having no
     named-command flag.
   - Nothing is live-probed in T7: every pair is labelled `unproven`
-    (`live_probed: false`) except claude `observe`, which reuses the
-    heartbeat's proven construction. T8 adds the probes. The skill
+    (`live_probed: false`) except claude `observe` compiled through
+    `heartbeat.agent_command` with an explicit state dir outside the
+    worktree (byte-identical to the heartbeat argv). T8 adds the probes. The skill
     texts no longer imply that a worktree is a sandbox.
+  - Round 2 hardening: caller `--settings` is refused outside claude
+    `observe` (and validated equal-or-stronger there) so it can never
+    disable the sandbox under a proven claim; dash-leading prompts
+    (and codex subcommand-word prompts) are refused; `state_dir`
+    never defaults to the worktree; named test commands are
+    allowlist-validated with basename git detection; muse emits
+    `--disable-web-tools`, agy is marked network-unenforced,
+    `--binary` must be absolute (no PATH lookup), and codex always
+    gets `-C` with the caller-set working directory documented.
 - **Machine-readable mandate and mandate lamp (T6).**
   - A graph may carry an optional top-level `mandate` object (`until`
     with timezone, optional `delivery_boundary`, optional

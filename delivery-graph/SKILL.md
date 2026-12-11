@@ -326,12 +326,18 @@ are shown separately, in text and in value, never filled from each
 other.
 
 **Agent profiles.** `jstack agent argv --profile P --vendor V
-[--binary ABS] [--prompt T] [--worktree DIR] [--model M]
+--binary <absolute path, required> [--prompt T] [--worktree DIR] [--model M]
 [--allow-commit] [--test-command C ...] [--json]` compiles one
 (profile, vendor) pair to the exact headless argv in `agents.py`, or
 refuses it (exit 1, reason named, nothing written) when the pair's
 limits cannot be expressed with flags that vendor's CLI actually
-offers. `jstack agent profiles` prints the whole matrix. A worktree
+offers. `jstack agent profiles` prints the whole matrix. The
+**caller sets the working directory**: run the compiled argv inside
+the worktree (`--json` carries it as `working_directory`) until T13
+owns execution; codex also gets `-C <worktree>` explicitly, muse
+gets `--workspace`, and agy has no worktree flag at all. A `--state-dir`
+must be outside the worktree and never defaults to it (defaulting it
+there would deny writes to the whole worktree). A worktree
 is not a sandbox: a linked worktree shares the common `.git` and the
 process runs as the same OS user, so only the vendor argv below is a
 boundary, and only where it is proven. Profiles are fixed in code:
@@ -339,7 +345,12 @@ boundary, and only where it is proven. Profiles are fixed in code:
 the gates rely on), `read` (read the worktree, never write files),
 `review` (read, plus the named test commands only; never write code
 or `.git`), and `build` (write only inside the own worktree; tests
-allowed). Every profile declares network off in T7. `build` writes
+allowed). Every profile declares network off in T7, with one gap
+stated next to the claim: **agy network-off is not enforced** — no
+agy flag in `agy --help` expresses a network limit, so agy pairs
+carry `network_enforced: false` and a warning (muse expresses it
+with `--sandbox-network restricted` plus `--disable-web-tools`).
+`build` writes
 the shared `.git` (commit on the own branch) only with an explicit
 `--allow-commit`, and the compiled output then says so in words
 (`commit: explicitly allowed`); codex, muse and agy cannot deny
@@ -351,16 +362,29 @@ refuses for them. No profile ever compiles a permission-bypass flag
 (`--dangerously-*`, `--yolo`, `--disable-sandbox`,
 `--disable-approval`, `danger-full-access`, `bypassPermissions`):
 `read` and `observe` can never produce one, and the finished argv is
-audited against the banned list for every profile. The vendor binary
-must be an absolute path (`--binary`, or resolved once to an absolute
-path); argv[0] is never a bare PATH lookup. `--json` also returns the
-registry note (`profile`, `argv0`, `argv_origin`) for `jstack run
-register --profile/--argv0`. **Enforcement is unproven in T7**: every
+audited against the banned list for every profile. A prompt starting
+with `-` is refused for every vendor (no vendor `--help` proves a
+`--` separator), as is a codex prompt starting with a codex
+subcommand word. A caller `--settings` is refused for `read`,
+`review` and `build`, and for every non-claude vendor (as are
+`--log`/`--state-dir` there); for claude `observe` it is read and
+must equal or strictly strengthen the heartbeat sandbox settings.
+Named test commands are allowlist-validated (no `)`, `,`, `:` or `*`
+can appear), and git-mutating verbs are detected by basename with
+global options skipped. The vendor binary
+must be an absolute `--binary`; it is required, never resolved from
+PATH, so argv[0] is never a bare PATH lookup. `--json` also returns
+the registry note (`profile`, `argv0`, `argv_origin`): `profile` and
+`argv0` are recordable via `jstack run register --profile/--argv0`,
+but **there is no field for `argv_origin` yet — recording it is a
+T13 gap**, so the note is returned for T13, not recorded today.
+**Enforcement is unproven in T7**: every
 pair is labelled `unproven` in code and in this text, and
-`live_probed` is false throughout, except claude `observe`, whose
-construction (dontAsk, heartbeat tool rules, sandbox settings with no
-network and `.git` writes denied) is copied from the heartbeat that
-already runs it — still not a live probe of the profile. T8 adds the
+`live_probed` is false throughout, except claude `observe` compiled
+through `heartbeat.agent_command` with an explicit state dir outside
+the worktree and no model or caller-settings override, which is
+byte-identical to the heartbeat argv for the same inputs — still not
+a live probe of the profile. T8 adds the
 live probes; until a pair passes them, call it a request, not a
 boundary. A profile governs what a process may do while it runs; it
 never makes a transition valid — scope, review and verification gates

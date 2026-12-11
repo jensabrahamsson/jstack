@@ -173,9 +173,17 @@ since replaced.
   boundary. `read` and `observe` never compile a permission-bypass
   flag; `build` commits only with an explicit `--allow-commit`, which
   the output then states in words. Every profile pair is labelled
-  unproven until the T8 live probes pass (claude `observe` reuses the
-  heartbeat construction above); never describe an unproven pair as
-  sandboxed, enforced or isolated. Profiles govern the process while
+  unproven until the T8 live probes pass (claude `observe` with an
+  explicit state dir outside the worktree and no overrides is
+  byte-identical to the heartbeat construction — `heartbeat.agent_command`
+  — and only that form carries that label); never describe an
+  unproven pair as sandboxed, enforced or isolated. The caller sets
+  the working directory (the compiled `working_directory`) until T13
+  owns execution, and `--binary` must be an absolute path, never a
+  PATH lookup. Network-off is declared for every profile but is
+  **not enforced for agy** (no agy flag expresses it; muse expresses
+  it with `--sandbox-network restricted` + `--disable-web-tools`).
+  Profiles govern the process while
   it runs; they never satisfy a gate.
 - **Resume rule.** On start or resume, run `jstack heartbeat status`
   before scheduling anything. If one is installed, do not install another;

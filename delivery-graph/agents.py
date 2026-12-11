@@ -11,12 +11,13 @@ against the installed CLIs' ``--help`` output when this module was
 written) is refused, never silently widened.
 
 Nothing here is live-probed: T8 adds the probes.  Every compiled pair
-is therefore labelled ``unproven`` except Claude ``observe``, whose
-construction (permission mode, tool rules and sandbox settings) is
-copied from the heartbeat, which already runs it in production.
-``live_probed`` is False for every pair in T7.  Unproven is not a
-warning to ignore: it means the argv asks the vendor for a boundary
-jstack has not yet attacked and verified.
+is therefore labelled ``unproven`` except Claude ``observe`` compiled
+through ``heartbeat.agent_command`` itself, with an explicit state dir
+outside the worktree and no model or caller-settings override, which
+is byte-identical to the heartbeat argv for the same inputs.
+``live_probed`` is False for every pair in T7, that one included.
+Unproven is not a warning to ignore: it means the argv asks the vendor
+for a boundary jstack has not yet attacked and verified.
 
 Hard rules baked in here:
 
@@ -36,7 +37,21 @@ Hard rules baked in here:
   no-commit build instead of quietly permitting commits.
 - Compilation writes nothing: refusals and successes alike leave the
   filesystem untouched (Claude sandbox settings travel inline as a
-  ``--settings`` JSON string, or as a caller-named file).
+  ``--settings`` JSON string).  A caller-supplied ``--settings`` is
+  refused for ``read``, ``review`` and ``build``; for Claude
+  ``observe`` it is read and must equal or strictly strengthen the
+  heartbeat sandbox settings, or the compile is refused.
+- The prompt is never placed where the vendor CLI can parse it as a
+  flag: a prompt starting with ``-`` is refused for every vendor (no
+  vendor ``--help`` here proves a ``--`` separator), and a codex
+  prompt whose first word is a codex subcommand (``review``,
+  ``resume``, ``fork``, ``help``) is refused as well.
+- ``state_dir`` never defaults to the worktree (that would deny
+  writes to the whole worktree); for non-heartbeat profiles no state
+  dir is passed unless the caller names one outside the worktree.
+- The caller must run the compiled argv with its working directory
+  inside the worktree until T13 owns execution; the compiled result
+  carries that directory as ``working_directory``.
 
 Used through ``jstack agent argv|profiles`` (registered in
 ``jstack_cli.py``; imported lazily there so a pinned copy holding only
@@ -46,8 +61,8 @@ standard library only.
 
 import json
 import os
+import re
 import shlex
-import shutil
 import sys
 
 import heartbeat
@@ -111,6 +126,8 @@ BANNED_PREFIXES = (
     "--disable-sandbox",
     "--disable-approval",
     "--allow-dangerously",
+    "--approve-for-me",
+    "--enable-shell-tool",
 )
 BANNED_SUBSTRINGS = (
     "danger-full-access",
@@ -121,11 +138,25 @@ BANNED_SUBSTRINGS = (
 
 _GIT_MUTATIONS = ("push", "merge", "reset", "clean", "rebase", "stash",
                   "config", "worktree", "checkout", "switch")
-# Shell metacharacters that would turn a named test command into a
-# compound command line; a review profile names commands, it does not
-# accept programs.
-_TEST_META = set(";|&$`\\<>\n\r")
+# A named test command becomes a Claude ``Bash(<cmd>:*)`` allow rule,
+# so anything that could break out of that one rule is refused:
+# shell metacharacters and the rule metacharacters ``(``, ``)``, ``,``,
+# ``:`` and ``*`` can never appear.  Commands are validated against a
+# strict allowlist pattern (words of letters, digits and a few safe
+# punctuation marks, joined by single spaces), never a denylist.
+_TEST_ALLOWED = re.compile(
+    r"[A-Za-z0-9_+\-./=@%]+(?: [A-Za-z0-9_+\-./=@%]+)*\Z")
 _TEST_GIT_BANNED = _GIT_MUTATIONS + ("add", "commit")
+# Git global options that take a separate value word, skipped when
+# looking for the git verb (``git -C . commit`` is still a commit).
+_GIT_GLOBAL_VALUE_OPTS = ("-C", "-c", "--git-dir", "--work-tree",
+                          "--namespace", "--super-prefix")
+# Codex subcommands (codex exec --help): a prompt whose first word is
+# one of these would be parsed as the subcommand, not the prompt.
+_CODEX_SUBCOMMANDS = ("review", "resume", "fork", "help")
+# Characters that would let a path break out of a Claude tool rule
+# such as ``Read(//path)`` or ``Edit(//path)``.
+_RULE_META = set("(),\n\r")
 
 UNPROVEN_NOTE = ("unproven: jstack has not live-probed this pair yet "
                  "(T8); treat the boundary as a request, not proof")
@@ -146,12 +177,6 @@ def audit_argv(argv, profile):
                 raise AgentProfileError(
                     "refused: argv element %r is a permission-bypass flag; "
                     "profile %s never compiles one" % (token, profile))
-        # Exact long-flag elements that merely share a prefix above are
-        # caught by the "=" and "-" forms; also catch the bare flag.
-        if token in BANNED_PREFIXES:
-            raise AgentProfileError(
-                "refused: argv element %r is a permission-bypass flag; "
-                "profile %s never compiles one" % (token, profile))
         for needle in BANNED_SUBSTRINGS:
             if needle in token:
                 raise AgentProfileError(
@@ -172,7 +197,7 @@ class CompiledAgent:
     """One compiled (profile, vendor) pair: exact argv plus its limits."""
 
     def __init__(self, profile, vendor, binary, argv, limits, enforcement,
-                 provenance, warnings):
+                 provenance, warnings, working_directory=None):
         self.profile = profile
         self.vendor = vendor
         self.binary = binary
@@ -182,6 +207,9 @@ class CompiledAgent:
         self.provenance = provenance
         self.warnings = list(warnings)
         self.live_probed = False
+        # Who sets the cwd: the caller must run the argv inside the
+        # worktree until T13 owns execution (codex also gets -C).
+        self.working_directory = working_directory
 
     def registry_note(self):
         """What the run registry should record for this compilation."""
@@ -202,11 +230,26 @@ class CompiledAgent:
             "provenance": self.provenance,
             "live_probed": self.live_probed,
             "warnings": list(self.warnings),
+            "working_directory": self.working_directory,
             "registry": self.registry_note(),
         }
 
     def shell_line(self):
         return shlex.join(self.argv)
+
+
+def _git_verb(words):
+    """The git verb in a command, or None.  Detected by basename of the
+    first word (``/usr/bin/git`` counts) with git global options
+    skipped (``git -C . commit``, ``git --git-dir=x commit``)."""
+    if not words or os.path.basename(words[0]) != "git":
+        return None
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        if "=" not in words[index] and words[index] in _GIT_GLOBAL_VALUE_OPTS:
+            index += 1  # also skip the option's separate value word
+        index += 1
+    return words[index] if index < len(words) else None
 
 
 def _check_test_commands(profile, test_commands):
@@ -215,17 +258,21 @@ def _check_test_commands(profile, test_commands):
         if not isinstance(command, str) or not command.strip():
             raise AgentProfileError("test command %r is not a non-empty "
                                     "string" % (command,))
-        if _TEST_META.intersection(command):
+        stripped = command.strip()
+        if not _TEST_ALLOWED.match(stripped):
             raise AgentProfileError(
-                "refused: test command %r contains shell metacharacters; "
-                "the %s profile names single commands only"
+                "refused: test command %r is not a plain named command; "
+                "it must match [A-Za-z0-9_./=@%%+- and single spaces] "
+                "only (no shell or rule metacharacters such as ; | & "
+                "$ ` ( ) , : * < > quotes or backslashes); the %s "
+                "profile names single commands only"
                 % (command, profile))
-        words = command.split()
-        if words[0] == "git" and len(words) > 1 and words[1] in _TEST_GIT_BANNED:
+        verb = _git_verb(stripped.split())
+        if verb in _TEST_GIT_BANNED:
             raise AgentProfileError(
                 "refused: test command %r is a git %s; the %s profile "
-                "never writes .git" % (command, words[1], profile))
-        commands.append(command.strip())
+                "never writes .git" % (command, verb, profile))
+        commands.append(stripped)
     return commands
 
 
@@ -274,12 +321,108 @@ def _base_limits(profile, allow_commit, test_commands, writable_paths):
     return limits
 
 
+def _is_inside(path, root):
+    """True when absolute ``path`` is ``root`` or below it."""
+    path = os.path.realpath(path)
+    root = os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def _check_rule_path(label, path):
+    """Refuse a path that carries Claude rule metacharacters; such a
+    path inside ``Read(...)``/``Edit(...)`` would break out of the rule."""
+    if path is None:
+        return
+    if not isinstance(path, str) or not path or "\x00" in path \
+            or _RULE_META.intersection(path):
+        raise AgentProfileError(
+            "refused: %s path %r contains rule metacharacters "
+            "('(', ')', ',' or a newline); it cannot be placed in a "
+            "Claude tool rule safely" % (label, path))
+
+
+def _heartbeat_settings(worktree, state_dir):
+    """``heartbeat.claude_settings`` with no state entry when no state
+    dir is given (never the worktree, never an empty or null entry)."""
+    settings = heartbeat.claude_settings(worktree, state_dir or "")
+    filesystem = settings["sandbox"]["filesystem"]
+    filesystem["denyWrite"] = [p for p in filesystem["denyWrite"] if p]
+    return settings
+
+
+def _settings_equal_or_strengthen(expected, candidate, where):
+    """Validate caller ``--settings`` for Claude observe: the candidate
+    must equal the heartbeat sandbox settings or strictly strengthen
+    them (sandbox on, fail closed, no unsandboxed commands, no network
+    domains, denyWrite a superset, writes outside workdirs blocked).
+    Anything weaker, missing or unparsable is refused."""
+    if not isinstance(candidate, dict):
+        raise AgentProfileError(
+            "refused: caller --settings from %s is not a JSON object; "
+            "only settings equal to or stronger than the heartbeat "
+            "sandbox settings are accepted" % where)
+    if candidate == expected:
+        return
+    try:
+        sandbox = candidate["sandbox"]
+        wanted = expected["sandbox"]
+        ok = (sandbox.get("enabled") is True
+              and sandbox.get("allowUnsandboxedCommands") is False
+              and sandbox.get("failIfUnavailable") is True
+              and sandbox.get("network", {}).get("allowedDomains") == []
+              and set(wanted["filesystem"]["denyWrite"])
+              <= set(sandbox.get("filesystem", {}).get("denyWrite") or ())
+              and candidate.get("permissions", {}).get(
+                  "blockWritesOutsideWorkingDirectories") is True)
+    except (KeyError, TypeError, AttributeError):
+        ok = False
+    if not ok:
+        raise AgentProfileError(
+            "refused: caller --settings from %s weakens or differs "
+            "from the heartbeat sandbox settings (sandbox must stay "
+            "enabled, fail closed, with allowedDomains [] and the "
+            "heartbeat denyWrite list intact); a caller settings "
+            "value can never turn the sandbox off" % where)
+
+
+def _load_caller_settings(settings_path, expected):
+    """Read (file form) or parse (inline JSON form) caller settings
+    and validate them against ``expected``.  Returns the replacement
+    ``--settings`` argv value (the path for a file, the JSON string
+    for inline input)."""
+    text = settings_path.strip() if isinstance(settings_path, str) else ""
+    if text.startswith("{"):
+        try:
+            candidate = json.loads(text)
+        except ValueError:
+            raise AgentProfileError(
+                "refused: caller --settings is not valid JSON and not "
+                "a readable settings file")
+        _settings_equal_or_strengthen(expected, candidate, "inline --settings")
+        return text
+    try:
+        with open(settings_path, encoding="utf-8") as handle:
+            candidate = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise AgentProfileError(
+            "refused: caller --settings file %r cannot be read as "
+            "JSON (%s); only the heartbeat settings or a strictly "
+            "stronger file are accepted" % (settings_path, exc))
+    _settings_equal_or_strengthen(expected, candidate,
+                                  "settings file %r" % settings_path)
+    return settings_path
+
+
 def _claude_settings(worktree, state_dir, profile, allow_commit):
     """Heartbeat sandbox settings, narrowed per profile.  No network,
     fail closed when the sandbox cannot start, and (except for a
     committing build) writes denied to the worktree's .git including
-    the shared git directory of a linked worktree."""
-    settings = heartbeat.claude_settings(worktree, state_dir)
+    the shared git directory of a linked worktree.  ``state_dir`` is
+    passed only when the caller named one (outside the worktree,
+    checked by the caller of this helper); it never defaults to the
+    worktree, so ``build``/``review`` denyWrite never contains the
+    worktree itself (``read`` adds it deliberately, below)."""
+    settings = _heartbeat_settings(worktree, state_dir)
     deny = list(settings["sandbox"]["filesystem"]["denyWrite"])
     if profile == "build" and allow_commit:
         # A committing build must be able to write the shared .git for
@@ -308,28 +451,63 @@ def _git_denied(allow_add_commit):
     return denied
 
 
+def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
+                            plan, log, jstack_python, jstack_cli,
+                            settings_path):
+    """Claude ``observe`` by calling ``heartbeat.agent_command``
+    directly, so the argv is byte-identical to the heartbeat argv for
+    the same inputs.  ``heartbeat-proven`` is granted only when that
+    construction is returned unchanged: an explicit state dir outside
+    the worktree, no model and no caller-settings override.  A model
+    or a validated caller ``--settings`` (equal or strictly stronger
+    than the heartbeat settings) still compiles, labelled unproven.
+    Relative plan/log paths anchor at the worktree, not the cwd."""
+    warnings = []
+    state = os.path.abspath(state_dir) if state_dir else ""
+    plan_arg = plan or "PLAN.md"
+    if not os.path.isabs(plan_arg):
+        plan_arg = os.path.join(worktree, plan_arg)
+    log_arg = None
+    if log:
+        log_arg = log if os.path.isabs(log) else os.path.join(worktree, log)
+    argv = heartbeat.agent_command(
+        "claude", prompt, False,
+        cli=jstack_cli or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "jstack_cli.py"),
+        python=jstack_python or sys.executable,
+        plan=plan_arg, state_dir=state, agent_bin=binary, log=log_arg)
+    writable = [os.path.abspath(log_arg)] if log_arg else []
+    proven = bool(state) and not model and not settings_path
+    if model:
+        at = argv.index("--allowedTools")
+        argv = argv[:at] + ["--model", model] + argv[at:]
+    if settings_path:
+        expected = _heartbeat_settings(worktree, state or "")
+        value = _load_caller_settings(settings_path, expected)
+        if "--settings" in argv:
+            argv[argv.index("--settings") + 1] = value
+        else:
+            at = argv.index("--allowedTools")
+            argv = argv[:at] + ["--settings", value] + argv[at:]
+    if proven:
+        return argv, writable, "heartbeat-proven", "heartbeat", warnings
+    warnings.append(UNPROVEN_NOTE)
+    warnings.append(
+        "claude observe here is not the exact heartbeat construction "
+        "(explicit state dir outside the worktree, no model and no "
+        "caller --settings override required), so it is labelled "
+        "unproven, not heartbeat-proven.")
+    return argv, writable, "unproven", "heartbeat-model", warnings
+
+
 def _compile_claude(profile, binary, prompt, worktree, allow_commit,
                     test_commands, model, state_dir, plan, log,
                     jstack_python, jstack_cli, settings_path):
-    state_dir = state_dir or worktree
     warnings = []
     if profile == "observe":
-        # The heartbeat construction, unchanged: dontAsk, user setting
-        # sources only (repo .claude settings cannot widen it), the
-        # heartbeat tool rules, and the heartbeat sandbox settings.
-        prefix = heartbeat.jstack_prefix(
-            jstack_python or sys.executable,
-            jstack_cli or os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                       "jstack_cli.py"),
-            plan or "PLAN.md")
-        allowed, denied = heartbeat.claude_rules(
-            False, prefix, state_dir,
-            os.path.abspath(plan) if plan else os.path.abspath("PLAN.md"),
-            os.path.abspath(log) if log else None)
-        settings = heartbeat.claude_settings(worktree, state_dir)
-        writable = [os.path.abspath(log)] if log else []
-        enforcement = "heartbeat-proven"
-        provenance = "heartbeat"
+        return _compile_claude_observe(
+            binary, prompt, worktree, model, state_dir, plan, log,
+            jstack_python, jstack_cli, settings_path)
     else:
         settings = _claude_settings(worktree, state_dir, profile, allow_commit)
         denied = _git_denied(allow_commit and profile == "build")
@@ -362,7 +540,7 @@ def _compile_claude(profile, binary, prompt, worktree, allow_commit,
              "acceptEdits" if profile == "build" else "dontAsk"]
     if model:
         argv += ["--model", model]
-    argv += ["--settings", settings_path or json.dumps(settings)]
+    argv += ["--settings", json.dumps(settings)]
     argv += ["--allowedTools"] + allowed
     if denied:
         argv += ["--disallowedTools"] + denied
@@ -381,8 +559,6 @@ def _compile_codex(profile, binary, prompt, worktree, allow_commit, model):
         # deny the shared .git, so the caller had to opt in explicitly.
         argv = [binary, "exec", "-s", "workspace-write",
                 "--ignore-user-config"]
-        if worktree:
-            argv += ["-C", worktree]
         writable = [worktree]
         provenance = "agents.py (T7)"
     else:
@@ -393,6 +569,10 @@ def _compile_codex(profile, binary, prompt, worktree, allow_commit, model):
         argv = [binary, "exec", "-s", "read-only", "--ignore-user-config"]
         writable = []
         provenance = "heartbeat-model"
+    # -C for every profile: the worktree rooting is explicit in the
+    # argv, not left to the caller's cwd (codex exec --help: -C/--cd).
+    if worktree:
+        argv += ["-C", worktree]
     if model:
         argv += ["-m", model]
     argv += [prompt]
@@ -408,9 +588,11 @@ def _compile_muse(profile, binary, prompt, worktree, allow_commit, model):
     # --sandbox-network restricted: mode values restricted|enabled|
     # proxy-only are enumerated in `muse --help`; `muse exec --help`
     # shows the flag with default proxy-only.  No profile asks for
-    # enabled or proxy-only in T7.
+    # enabled or proxy-only in T7.  --disable-web-tools (muse exec
+    # --help: "Disable web tools for this run") turns off the agent's
+    # own web tools for every profile, like the shell network limit.
     argv = [binary, "exec", "--sandbox-network", "restricted",
-            "--workspace", worktree]
+            "--disable-web-tools", "--workspace", worktree]
     if profile == "build":
         # Sandbox and approvals stay on (the muse defaults).  Refused
         # earlier unless allow_commit: workspace-rooted writes cannot
@@ -434,7 +616,13 @@ def _compile_agy(profile, binary, prompt, worktree, allow_commit, model):
                 "agy enforcement is unproven here: `--mode plan` is "
                 "observed behaviour, not a documented sandbox, and "
                 "agy's write mode escaped its sandbox in a heartbeat "
-                "probe (see heartbeat.UNENFORCED)."]
+                "probe (see heartbeat.UNENFORCED).",
+                "agy network-off is NOT enforced: no flag in "
+                "`agy --help` expresses a network limit, so the "
+                "declared network=False limit is unenforced for agy "
+                "pairs (see limits.network_enforced=False).",
+                "agy has no worktree flag: the caller must run this "
+                "argv with its working directory inside the worktree."]
     argv = [binary]
     if profile == "build":
         # accept-edits is agy's writing mode from `agy --help`
@@ -464,12 +652,57 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
     Raises AgentProfileError with the reason; a refusal writes nothing
     and returns no argv.  ``binary`` must be an absolute path (the
     caller resolves it; a bare name is refused).  ``prompt`` is carried
-    as the final prompt argument and is never interpreted here.
-    ``allow_commit`` is meaningful only for ``build`` and must be
-    passed explicitly: it is what permits shared-.git writes.
+    as the final prompt argument, never parsed here: a prompt starting
+    with ``-`` is refused for every vendor (no vendor ``--help`` proves
+    a ``--`` separator, so a dash-leading prompt could be parsed as a
+    flag), and a codex prompt whose first word is a codex subcommand
+    is refused.  ``allow_commit`` is meaningful only for ``build`` and
+    must be passed explicitly: it is what permits shared-.git writes.
+    Vendor-irrelevant options (``--settings``/``--log``/``--state-dir``
+    for non-Claude vendors, ``--log`` outside Claude ``observe`` and
+    ``--settings`` outside Claude ``observe``) are refused, never
+    silently ignored.  ``state_dir`` must, when given, be outside the
+    worktree; it never defaults to the worktree.
     """
     if not isinstance(prompt, str) or "\x00" in prompt:
         raise AgentProfileError("prompt must be a string without NUL bytes")
+    if prompt.startswith("-"):
+        raise AgentProfileError(
+            "refused: prompt %r starts with '-'; it would sit in "
+            "option position and could be parsed as a vendor flag "
+            "(no vendor --help proves a '--' separator)" % prompt)
+    if vendor == "codex" and prompt.split() \
+            and prompt.split()[0] in _CODEX_SUBCOMMANDS:
+        raise AgentProfileError(
+            "refused: prompt %r starts with the codex subcommand %r; "
+            "codex would run that subcommand instead of taking the "
+            "prompt" % (prompt, prompt.split()[0]))
+    if vendor != "claude":
+        for label, value in (("--settings", settings_path),
+                             ("--log", log),
+                             ("--state-dir", state_dir),
+                             ("jstack_python", jstack_python),
+                             ("jstack_cli", jstack_cli)):
+            if value:
+                raise AgentProfileError(
+                    "refused: %s is a Claude-only option and is "
+                    "irrelevant to vendor %s; refusing it instead of "
+                    "silently ignoring it" % (label, vendor))
+    elif profile != "observe":
+        if settings_path:
+            raise AgentProfileError(
+                "refused: caller --settings on profile %s; only "
+                "Claude observe accepts a caller settings value, and "
+                "only when it equals or strictly strengthens the "
+                "heartbeat sandbox settings" % profile)
+        if log:
+            raise AgentProfileError(
+                "refused: --log on profile %s; only Claude observe "
+                "takes a heartbeat log path" % profile)
+        if jstack_python or jstack_cli:
+            raise AgentProfileError(
+                "refused: jstack_python/jstack_cli on profile %s; "
+                "only Claude observe takes them" % profile)
     if model is not None and (not isinstance(model, str) or not model.strip()
                               or "\x00" in model or model.startswith("-")):
         raise AgentProfileError("model %r is not a usable model id" % (model,))
@@ -487,7 +720,17 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
     if "\x00" in binary:
         raise AgentProfileError("vendor binary path contains a NUL byte")
     worktree = os.path.abspath(worktree) if worktree else os.path.abspath(".")
+    if state_dir and _is_inside(state_dir, worktree):
+        raise AgentProfileError(
+            "refused: state_dir %r is inside the worktree %r; the "
+            "sandbox would deny writes to the worktree itself.  "
+            "state_dir never defaults to the worktree: pass a state "
+            "dir outside it, or none" % (state_dir, worktree))
     if vendor == "claude":
+        _check_rule_path("plan", plan)
+        _check_rule_path("log", log)
+        _check_rule_path("state_dir", state_dir)
+        _check_rule_path("worktree", worktree)
         argv, writable, enforcement, provenance, warnings = _compile_claude(
             profile, binary, prompt, worktree, allow_commit, test_commands,
             model, state_dir, plan, log, jstack_python, jstack_cli,
@@ -505,15 +748,24 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
     limits = _base_limits(profile, allow_commit, test_commands, writable)
     if vendor == "muse":
         limits["network"] = False
-        limits["network_mode"] = "restricted (--sandbox-network)"
+        limits["network_mode"] = ("restricted (--sandbox-network), "
+                                  "web tools disabled (--disable-web-tools)")
+        limits["network_enforced"] = True
     elif vendor == "claude":
         limits["network_mode"] = "none (sandbox allowedDomains [])"
+        limits["network_enforced"] = True
     elif vendor == "codex":
         limits["network_mode"] = "sandbox policy of -s mode (unprobed)"
+        limits["network_enforced"] = None  # expressed by -s, unprobed
     else:
-        limits["network_mode"] = "not expressed by agy flags in T7 (unprobed)"
+        # Declared network=False, but no agy flag expresses it: the
+        # claim next to the limit is that it is NOT enforced.
+        limits["network_mode"] = ("NOT enforced for agy: no agy flag "
+                                  "expresses network-off in T7 (unprobed)")
+        limits["network_enforced"] = False
     return CompiledAgent(profile, vendor, binary, argv, limits,
-                         enforcement, provenance, warnings)
+                         enforcement, provenance, warnings,
+                         working_directory=worktree)
 
 
 def matrix(binary_for=None):
@@ -531,7 +783,13 @@ def matrix(binary_for=None):
             try:
                 compiled = compile_agent_argv(
                     profile, vendor, prompt="<prompt>", binary=binary,
-                    allow_commit=(profile == "build"))
+                    allow_commit=(profile == "build"),
+                    # Canonical Claude observe: the heartbeat form with
+                    # an explicit state dir outside the (default cwd)
+                    # worktree, so the row is the proven construction.
+                    state_dir=("/path/to/claude-state"
+                               if (profile, vendor) == ("observe", "claude")
+                               else None))
             except AgentProfileError as exc:
                 rows.append({"profile": profile, "vendor": vendor,
                              "status": "refused", "reason": str(exc),
@@ -546,12 +804,13 @@ def matrix(binary_for=None):
 
 
 def _resolve_binary(vendor, binary):
-    """Absolute binary path for the CLI: the given path, or PATH-resolved
-    once here so argv[0] itself is absolute.  None when not found."""
-    if binary:
+    """The CLI binary: only the caller's absolute ``--binary`` counts.
+    Omitting it or giving a relative path returns None (refused by the
+    caller); there is deliberately no PATH lookup, so a stray tool of
+    the same name on PATH can never be picked up."""
+    if binary and os.path.isabs(binary):
         return binary
-    found = shutil.which(vendor)
-    return found
+    return None
 
 
 def dispatch_agent(args):
@@ -582,8 +841,10 @@ def dispatch_agent(args):
         return 1
     binary = _resolve_binary(args.vendor, args.binary)
     if not binary:
-        print("error: vendor binary for %s not found; pass --binary with "
-              "an absolute path" % args.vendor)
+        print("error: refused: --binary %r is missing or not an "
+              "absolute path; jstack never resolves agent binaries "
+              "from PATH -- pass --binary with an absolute path"
+              % (args.binary,))
         return 1
     try:
         compiled = compile_agent_argv(
@@ -600,6 +861,9 @@ def dispatch_agent(args):
         print(json.dumps(compiled.to_dict(), indent=2, sort_keys=True))
         return 0
     print(compiled.shell_line())
+    print("note: run this argv with its working directory inside %s "
+          "(working_directory); the caller sets the cwd until T13 "
+          "owns execution" % compiled.working_directory)
     if compiled.profile == "build" and compiled.limits["git_commit"]:
         print("commit: explicitly allowed -- this build may write the "
               "shared .git directory to commit on its own branch "
