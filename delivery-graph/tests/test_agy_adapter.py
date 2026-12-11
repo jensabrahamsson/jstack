@@ -12,6 +12,7 @@ snapshot JSON or the rendered HTML.
 import json
 import os
 import shutil
+import threading
 import sqlite3
 import sys
 import tempfile
@@ -215,8 +216,7 @@ class TestVerifiedInstruments(AgyCase):
         self.assertEqual(obs["model"], "gemini-test-1")
         self.assertEqual(obs["workspace"], "/tmp/ws")
         self.assertEqual(obs["cwd"], "/tmp/ws/sub")
-        self.assertEqual(obs["started_at"], obs["started_at"])  # present
-        self.assertIsNotNone(obs["started_at"])
+        self.assertEqual(obs["started_at"], "2025-12-11T08:00:00+00:00")
         self.assertIsNotNone(obs["ended_at"])
         self.assertGreater(obs["ended_at"], obs["started_at"])
         self.assertEqual(obs["conversation_status"], "done")
@@ -363,6 +363,226 @@ class TestMatching(AgyCase):
                             agy.ENV_DIR, old))
         obs = agy.observe_run(self.record())
         self.assertEqual(obs["status"], "ok")
+
+
+def _with_timeout(fn, seconds=5):
+    """Run fn() in a thread; fail if it does not finish in time."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # surfaced by the asserting test
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return thread.is_alive(), box
+
+
+class TestRound2Regressions(AgyCase):
+    """Each test fails on c55062d (the round-1 tip)."""
+
+    def _break_step(self, idx):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE steps SET metadata=? WHERE idx=?",
+                     (b"\xff\xff\xff", idx))
+        conn.commit()
+        conn.close()
+
+    def _assert_unknown_instruments(self, obs):
+        for key in ("tool_calls", "files_read", "files_edited",
+                    "token_usage", "command_cwds", "cwd"):
+            self.assertIsNone(obs[key], key)
+
+    # Blocker: a FIFO must never be opened (open would block forever).
+    def test_fifo_direct_read_is_unknown_quickly(self):
+        fifo = os.path.join(self.tmp, "fifo.db")
+        os.mkfifo(fifo)
+        alive, box = _with_timeout(lambda: agy.read_conversation(fifo))
+        self.assertFalse(alive, "read_conversation blocked on a FIFO")
+        self.assertEqual(box["value"]["status"], "unknown")
+
+    def test_fifo_stem_match_is_unknown_and_cockpit_path_answers(self):
+        fifo = os.path.join(self.agy_dir, CONV_ID + ".db")
+        os.unlink(self.db_path)
+        os.mkfifo(fifo)
+        alive, box = _with_timeout(
+            lambda: agy.observe_run(self.record(), agy_dir=self.agy_dir))
+        self.assertFalse(alive, "observe_run blocked on a FIFO")
+        self.assertEqual(box["value"]["status"], "unknown")
+
+    def test_fifo_candidate_scan_is_unknown_quickly(self):
+        os.unlink(self.db_path)
+        os.mkfifo(os.path.join(self.agy_dir, "decoy.db"))
+        alive, box = _with_timeout(
+            lambda: agy.observe_run(
+                self.record(vendor_session_id="absent-id"),
+                agy_dir=self.agy_dir))
+        self.assertFalse(alive, "candidate scan blocked on a FIFO")
+        self.assertEqual(box["value"]["status"], "unknown")
+
+    def test_symlinked_db_is_rejected(self):
+        target = os.path.join(self.tmp, "elsewhere.db")
+        build_conversation_db(target)
+        link = os.path.join(self.agy_dir, CONV_ID + ".db")
+        os.unlink(self.db_path)
+        os.symlink(target, link)
+        if not os.path.islink(link):
+            self.skipTest("symlinks unavailable")
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["status"], "unknown")
+        self.assertEqual(agy.read_conversation(link)["status"], "unknown")
+
+    # Major 1: cwd is never invented from the workspace.
+    def test_cwd_unknown_when_no_cwd_observed(self):
+        conn = sqlite3.connect(self.db_path)
+        meta = _metadata(CREATED + 6, CREATED + 7,
+                         _tool_call("run_command",
+                                    {"CommandLine": "ls"}),
+                         None)
+        conn.execute("UPDATE steps SET metadata=? WHERE idx=3", (meta,))
+        conn.execute(
+            "UPDATE steps SET step_payload=? WHERE idx=3",
+            (_generic_payload(132, 3, {"CommandLine": "ls"}),))
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["workspace"], "/tmp/ws")
+        self.assertEqual(obs["command_cwds"], [])
+        self.assertIsNone(obs["cwd"])
+
+    def test_cwd_unknown_when_several_cwds_observed(self):
+        conn = sqlite3.connect(self.db_path)
+        meta = _metadata(CREATED + 10, CREATED + 11,
+                         _tool_call("run_command",
+                                    {"Cwd": "/tmp/ws/other"}), None)
+        conn.execute(
+            "INSERT INTO steps VALUES (?,?,?,?,?,?,?,?,?,?,0)",
+            (5, 132, 3, 0, meta, None, None, None, None,
+             _generic_payload(132, 3, {"Cwd": "/tmp/ws/other"})))
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["command_cwds"],
+                         ["/tmp/ws/other", "/tmp/ws/sub"])
+        self.assertIsNone(obs["cwd"])
+
+    # Major 2: conservative termination mapping.
+    def test_max_token_budget_is_aborted_not_done(self):
+        build_conversation_db(self.db_path, termination=11)
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["termination_reason"],
+                         "MAX_TOKEN_BUDGET_EXCEEDED")
+        self.assertEqual(obs["conversation_status"], "aborted")
+
+    def test_early_continue_with_done_step_is_unknown_not_done(self):
+        build_conversation_db(self.db_path, termination=7)
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["termination_reason"], "EARLY_CONTINUE")
+        self.assertIsNone(obs["conversation_status"])
+
+    def test_early_continue_with_running_step_is_running(self):
+        build_conversation_db(self.db_path, termination=7)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE steps SET status=2 WHERE idx=4")
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["conversation_status"], "running")
+
+    def test_user_canceled_is_canceled_not_done(self):
+        build_conversation_db(self.db_path, termination=2)
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["conversation_status"], "canceled")
+
+    def test_error_termination_is_error_not_done(self):
+        build_conversation_db(self.db_path, termination=1)
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["conversation_status"], "error")
+
+    # Major 3: exact case-sensitive Path/Cwd whitelist.
+    def test_lowercase_path_and_cwd_never_leak(self):
+        conn = sqlite3.connect(self.db_path)
+        meta = _metadata(
+            CREATED + 2, CREATED + 3,
+            _tool_call("read_file",
+                       {"path": "/tmp/" + CANARY,
+                        "cwd": "/tmp/" + CANARY}),
+            _usage(100, 20, 0, 300, 5, 15))
+        conn.execute("UPDATE steps SET metadata=? WHERE idx=1", (meta,))
+        conn.execute(
+            "UPDATE steps SET step_payload=? WHERE idx=1",
+            (_generic_payload(132, 3, {"path": "/tmp/" + CANARY,
+                                       "cwd": "/tmp/" + CANARY}),))
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertNotIn(CANARY, json.dumps(obs, ensure_ascii=False))
+        self.assertEqual(obs["files_read"], [])
+        self.assertEqual(obs["command_cwds"], ["/tmp/ws/sub"])
+        self.assertEqual(obs["cwd"], "/tmp/ws/sub")
+
+    # Major 4: one bad step makes step-derived totals unknown.
+    def test_one_malformed_step_makes_totals_unknown(self):
+        self._break_step(2)  # the edit_file step
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self._assert_unknown_instruments(obs)
+
+    def test_all_malformed_steps_are_unknown_not_empty(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE steps SET metadata=?", (b"\xff\xff\xff",))
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["status"], "ok")
+        self._assert_unknown_instruments(obs)
+
+    # Minor 1: unverified sources stay unknown / unclassified.
+    def test_model_field21_only_is_unknown(self):
+        conn = sqlite3.connect(self.db_path)
+        chat = _intf(3, 1526) + _strf(21, "gemini-display-only")
+        conn.execute("UPDATE gen_metadata SET data=?",
+                     (_bytesf(1, chat),))
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertIsNone(obs["model"])
+
+    def test_view_and_create_file_are_not_classified(self):
+        conn = sqlite3.connect(self.db_path)
+        for idx, name, at in ((1, "view_file", CREATED + 2),
+                              (2, "create_file", CREATED + 4)):
+            meta = _metadata(
+                at, at + 1,
+                _tool_call(name, {"Path": "/tmp/ws/x.md"}), None)
+            conn.execute("UPDATE steps SET metadata=? WHERE idx=?",
+                         (meta, idx))
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["files_read"], [])
+        self.assertEqual(obs["files_edited"], [])
+        self.assertEqual(obs["tool_calls"]["view_file"], 1)
+        self.assertEqual(obs["tool_calls"]["create_file"], 1)
+
+    # Minor 2: step_format and exact column sets gate the schema.
+    def test_nonzero_step_format_is_unknown(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE steps SET step_format=99 WHERE idx=0")
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["status"], "unknown")
+
+    def test_extra_column_is_unknown(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("ALTER TABLE steps ADD COLUMN extra INT")
+        conn.commit()
+        conn.close()
+        obs = agy.observe_run(self.record(), agy_dir=self.agy_dir)
+        self.assertEqual(obs["status"], "unknown")
 
 
 if __name__ == "__main__":

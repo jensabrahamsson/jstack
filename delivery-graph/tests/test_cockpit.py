@@ -1607,6 +1607,69 @@ class TestAgyObservedContext(CockpitCase):
             col.snapshot(refresh=True)
             self.assertEqual(len(calls), 3)
 
+    def test_fifo_conversation_is_unknown_and_snapshot_answers(self):
+        fixture, agy_dir, plan = self._agy_setup()
+        db_path = os.path.join(agy_dir, fixture.CONV_ID + ".db")
+        os.unlink(db_path)
+        os.mkfifo(db_path)
+        col = self.collector(plan, agy_dir=agy_dir)
+        holder = {}
+
+        def collect():
+            holder["snap"] = col.snapshot()
+
+        worker = threading.Thread(target=collect, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(),
+                         "snapshot blocked on a FIFO conversation")
+        snap = holder["snap"]
+        self.assertEqual(snap["runs"][0]["agy"]["status"], "unknown")
+        self.assertIn("okänt", cockpit.render_html(snap))
+
+    def test_unknown_file_lists_render_unknown_not_none(self):
+        fixture, agy_dir, plan = self._agy_setup()
+        import sqlite3 as _s3
+        db_path = os.path.join(agy_dir, fixture.CONV_ID + ".db")
+        conn = _s3.connect(db_path)
+        conn.execute("UPDATE steps SET metadata=?", (b"\xff\xff\xff",))
+        conn.execute("DELETE FROM executor_metadata")
+        conn.commit()
+        conn.close()
+        snap = self.collector(plan, agy_dir=agy_dir).snapshot()
+        obs = snap["runs"][0]["agy"]
+        self.assertEqual(obs["status"], "ok")
+        self.assertIsNone(obs["files_read"])
+        self.assertIsNone(obs["skills_loaded"])
+        page = cockpit.render_html(snap)
+        self.assertIn('list==null?"okänt"', page)
+        self.assertIn('a.skills_loaded==null?"okänt"', page)
+        self.assertNotIn('(a.skills_loaded||[]).join', page)
+
+    def test_inner_id_path_lookup_cached_per_run(self):
+        fixture, agy_dir, plan = self._agy_setup()
+        db_path = os.path.join(agy_dir, fixture.CONV_ID + ".db")
+        os.rename(db_path, os.path.join(agy_dir, "renamed.db"))
+        for name in ("decoy-1.db", "decoy-2.db"):
+            fixture.build_conversation_db(
+                os.path.join(agy_dir, name),
+                conv_id="decoy-" + name)
+        import agy_adapter as adapter_mod
+        real_find = adapter_mod.find_conversation
+        calls = []
+
+        def counting(sid, agy_dir=None, home=None):
+            calls.append(sid)
+            return real_find(sid, agy_dir=agy_dir, home=home)
+
+        col = self.collector(plan, agy_dir=agy_dir)
+        with mock.patch.object(adapter_mod, "find_conversation", counting):
+            col.snapshot()
+            col.snapshot()
+            self.assertEqual(len(calls), 1)
+            col.snapshot(refresh=True)
+            self.assertEqual(len(calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

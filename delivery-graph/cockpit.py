@@ -1878,14 +1878,28 @@ class Collector:
                     if 0 <= age < GIT_TTL_SECONDS:
                         out[run_id] = neg["obs"]
                         continue
-                path = mod.find_conversation(
-                    sid, agy_dir=self.agy_dir, home=self.home)
+                # Cache the resolved path per run so a poll never
+                # re-walks or re-opens candidate DBs (inner-id scan).
+                # Only a manual refresh or a vanished file re-finds.
+                path_key = (sid, self.agy_dir or "", "__path__")
+                path_entry = self._agy_cache.get(path_key)
+                path = None
+                if path_entry is not None and not refresh:
+                    cached_path = path_entry.get("path")
+                    if mod.conversation_sig(cached_path) is not None:
+                        path = cached_path
+                if path is None:
+                    path = mod.find_conversation(
+                        sid, agy_dir=self.agy_dir, home=self.home)
                 if path is None:
                     obs = _unknown_agy("conversation file not found")
                     self._agy_cache[neg_key] = {"obs": obs,
                                                 "fetched_at": moment}
+                    self._agy_cache.pop(path_key, None)
                     out[run_id] = obs
                     continue
+                self._agy_cache[path_key] = {"path": path,
+                                             "fetched_at": moment}
                 self._agy_cache.pop(neg_key, None)
                 sig = mod.conversation_sig(path)
                 key = (sid, path)
@@ -2853,7 +2867,7 @@ function agySection(r){
   const tools=Object.keys(a.tool_calls||{}).map(k=>k+" × "+a.tool_calls[k]).join(", ");
   const tu=a.token_usage;
   const tok=tu? ("in "+n(tu.input_tokens)+" · ut "+n(tu.output_tokens)+" · cacheläsning "+n(tu.cache_read_tokens)+" · cacheskrivning "+n(tu.cache_write_tokens)+" · tänkande "+n(tu.thinking_output_tokens)+" · svar "+n(tu.response_output_tokens)+" · steg "+n(tu.steps_with_usage)):"okänt";
-  const paths=list=>list&&list.length?list.map(x=>esc(x)).join("<br>"):"inga";
+  const paths=list=>list==null?"okänt":(list.length?list.map(x=>esc(x)).join("<br>"):"inga");
   return '<section><h3>Agy observerad kontext</h3><dl class="kv">' +
    '<dt>Modell (observerad)</dt><dd>'+esc(a.model||"okänt")+'</dd>' +
    '<dt>Workspace</dt><dd class="mono">'+esc(a.workspace||"okänt")+'</dd>' +
@@ -2865,7 +2879,7 @@ function agySection(r){
    '<dt>Tokenanvändning</dt><dd>'+esc(tok)+'</dd></dl>' +
    '<p class="faint">Filer lästa av filverktyg (undre gräns — run_command-bieffekter syns inte):</p><p class="mono">'+paths(a.files_read)+'</p>' +
    '<p class="faint">Filer ändrade av filverktyg (undre gräns):</p><p class="mono">'+paths(a.files_edited)+'</p>' +
-   '<p><span class="tag obs">LADDADE SKILLS (visas separat, aldrig som anropade)</span></p><p class="muted">'+esc((a.skills_loaded||[]).join(", ")||"inga laddade i källan")+'</p>' +
+   '<p><span class="tag obs">LADDADE SKILLS (visas separat, aldrig som anropade)</span></p><p class="muted">'+esc(a.skills_loaded==null?"okänt":(a.skills_loaded.join(", ")||"inga laddade i källan"))+'</p>' +
    '<p><span class="tag obs">ANROPADE SKILLS</span></p><p class="muted">'+esc(a.skills_invoked_note||"okänt")+'</p></section>';
 }
 function drawerRun(idx){

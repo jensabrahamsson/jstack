@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import struct
 import urllib.parse
 from collections import Counter
@@ -53,14 +54,21 @@ EXPECTED_TABLES = frozenset({
     "trajectory_meta", "steps", "gen_metadata", "executor_metadata",
     "parent_references", "trajectory_metadata_blob", "battle_mode_infos",
 })
-REQUIRED_COLUMNS = {
+# Exact column sets from the report's schema table; any extra or
+# missing column is a schema mismatch (unknown), never a best effort.
+EXPECTED_COLUMNS = {
     "trajectory_meta": {"trajectory_id", "cascade_id",
                         "trajectory_type", "source"},
-    "steps": {"idx", "step_type", "status", "metadata", "step_payload"},
-    "gen_metadata": {"idx", "data"},
+    "steps": {"idx", "step_type", "status", "has_subtrajectory",
+              "metadata", "error_details", "permissions", "task_details",
+              "render_info", "step_payload", "step_format"},
+    "gen_metadata": {"idx", "data", "size"},
     "executor_metadata": {"idx", "data"},
+    "parent_references": {"idx", "data"},
     "trajectory_metadata_blob": {"id", "data"},
+    "battle_mode_infos": {"idx", "data"},
 }
+SUPPORTED_STEP_FORMAT = 0
 ENV_DIR = "JSTACK_AGY_DIR"
 SOURCE = "agy-adapter"
 SKILLS_INVOKED_NOTE = (
@@ -80,8 +88,10 @@ TERMINATION = {0: "UNSPECIFIED", 1: "ERROR", 2: "USER_CANCELED",
                8: "TERMINAL_STEP_TYPE", 9: "TERMINAL_CUSTOM_HOOK",
                10: "INJECTED_RESPONSE", 11: "MAX_TOKEN_BUDGET_EXCEEDED",
                12: "CHAINED"}
-READ_TOOLS = frozenset({"read_file", "view_file"})
-WRITE_TOOLS = frozenset({"write_file", "edit_file", "create_file"})
+# Only the tool names sampled in the report; unverified names
+# (view_file, create_file) are shown as unknown, never classified.
+READ_TOOLS = frozenset({"read_file"})
+WRITE_TOOLS = frozenset({"write_file", "edit_file"})
 # GENERIC step type; its args map (Step field 140, args field 1) carries
 # string Path/Cwd keys duplicating arguments_json in the samples.
 GENERIC_STEP_TYPE = 132
@@ -277,6 +287,22 @@ def unknown_observation(reason="unknown"):
     }
 
 
+def _regular_file_stat(path):
+    """lstat result only for a plain regular file, else None.
+
+    Checked BEFORE any open: FIFOs, devices, sockets and symlinks are
+    rejected, because opening a FIFO blocks until a writer appears and
+    a symlink could lead out of the agy directory.
+    """
+    try:
+        result = os.lstat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    if not stat.S_ISREG(result.st_mode):
+        return None
+    return result
+
+
 def _open_ro(path):
     """Open a conversation DB read-only and immutable (never locks it)."""
     uri = "file:" + urllib.parse.quote(os.path.abspath(path)) \
@@ -293,11 +319,17 @@ def _schema_ok(conn):
         row = conn.execute("PRAGMA user_version").fetchone()
         if row is None or row[0] != SUPPORTED_USER_VERSION:
             return False
-        for table, columns in REQUIRED_COLUMNS.items():
+        for table, columns in EXPECTED_COLUMNS.items():
             present = {r[1] for r in conn.execute(
                 "PRAGMA table_info(%s)" % table)}
-            if not columns.issubset(present):
+            if present != columns:
                 return False
+        row = conn.execute(
+            "SELECT COUNT(*) FROM steps "
+            "WHERE COALESCE(step_format, 0) != ?",
+            (SUPPORTED_STEP_FORMAT,)).fetchone()
+        if row is None or row[0] != 0:
+            return False
         return True
     except sqlite3.Error:
         return False
@@ -317,20 +349,38 @@ def _meta_ids(conn):
             row[1] if isinstance(row[1], str) else None)
 
 
+# Terminations that abort a run for budget or invocation limits.
+_ABORTED_TERMINATIONS = frozenset({
+    "MAX_TOKEN_BUDGET_EXCEEDED", "MAX_INVOCATIONS",
+    "MAX_FORCED_INVOCATIONS"})
+_RUNNING_STEP_STATUSES = frozenset({
+    "RUNNING", "GENERATING", "PENDING", "QUEUED", "WAITING"})
+
+
 def _derived_status(termination, last_step_status):
-    """Conversation status derived from verified per-step/termination
-    values only. Unknown enums derive to None (unknown), never a guess."""
-    if termination == "USER_CANCELED" or termination == "CANCELED":
+    """Conversation status from proven combinations only.
+
+    The report proves two finished conversations: NO_TOOL_CALL with a
+    final DONE step (clean completion) and USER_CANCELED with CANCELED
+    steps. Error and budget terminations are never "done"; a running
+    last step is "running"; every other combination is None (unknown).
+    """
+    if termination == "USER_CANCELED":
         return "canceled"
     if termination == "ERROR":
         return "error"
-    if termination in TERMINATION.values() and termination != "UNSPECIFIED":
+    if termination in _ABORTED_TERMINATIONS:
+        return "aborted"
+    if termination == "NO_TOOL_CALL" and last_step_status == "DONE":
         return "done"
-    return {
-        "DONE": "done", "CANCELED": "canceled", "ERROR": "error",
-        "RUNNING": "running", "GENERATING": "running",
-        "PENDING": "running", "QUEUED": "running", "WAITING": "running",
-    }.get(last_step_status)
+    if last_step_status in _RUNNING_STEP_STATUSES:
+        return "running"
+    if termination in (None, "UNSPECIFIED"):
+        if last_step_status == "ERROR":
+            return "error"
+        if last_step_status == "CANCELED":
+            return "canceled"
+    return None
 
 
 def _count_usage(metadata_fields, totals):
@@ -358,14 +408,11 @@ def _tool_paths(arguments_json, generic_args):
         except (ValueError, TypeError):
             obj = None
         if isinstance(obj, dict):
-            for key in ("Path", "path"):
-                if isinstance(obj.get(key), str):
-                    path = obj[key]
-                    break
-            for key in ("Cwd", "cwd"):
-                if isinstance(obj.get(key), str):
-                    cwd = obj[key]
-                    break
+            # Exact, case-sensitive whitelist: only the verified keys.
+            if isinstance(obj.get("Path"), str):
+                path = obj["Path"]
+            if isinstance(obj.get("Cwd"), str):
+                cwd = obj["Cwd"]
     if path is None:
         path = generic_args.get("Path")
     if cwd is None:
@@ -438,9 +485,9 @@ def _section_model(conn, obs):
         ok = True
         fields = _parse(bytes(data))
         for chat in _sub(fields, 1, 0):  # ChatModelMetadata
-            # Field 19 response_model string; field 21 display name is
-            # a fallback. Enum-only rows prove no readable model name.
-            name = _name(_first_str(chat, 19) or _first_str(chat, 21))
+            # Field 19 response_model string only; field 21 was never
+            # exercised in the samples. Enum-only rows stay unknown.
+            name = _name(_first_str(chat, 19))
             if name:
                 models[name] += 1
     if ok and models:
@@ -482,39 +529,39 @@ def _section_steps(conn, obs):
             last_status = STEP_STATUS[status]
         else:
             last_status = None
-        if not _bounded(metadata):
-            continue
         try:
+            if not _bounded(metadata):
+                raise _ProtoError("unbounded step metadata")
             fields = _parse(bytes(metadata))
-        except _ProtoError:
-            steps_ok = False
-            continue
-        created = _timestamp(fields, 1, 0)
-        if created and (first_at is None or created < first_at):
-            first_at = created
-        completed = _timestamp(fields, 8, 0)
-        if completed and (last_at is None or completed > last_at):
-            last_at = completed
-        usage_steps += _count_usage(fields, usage_totals)
-        for call in _sub(fields, 4, 0):  # ChatToolCall
-            name = _name(_first_str(call, 2))
-            if not name:
-                continue
-            tool_counts[name] += 1
-            try:
+            created = _timestamp(fields, 1, 0)
+            if created and (first_at is None or created < first_at):
+                first_at = created
+            completed = _timestamp(fields, 8, 0)
+            if completed and (last_at is None or completed > last_at):
+                last_at = completed
+            usage_steps += _count_usage(fields, usage_totals)
+            for call in _sub(fields, 4, 0):  # ChatToolCall
+                name = _name(_first_str(call, 2))
+                if not name:
+                    continue
+                tool_counts[name] += 1
                 generic_args = _generic_args(payload, step_type)
-            except _ProtoError:
-                generic_args = {}
-            touched, cwd = _tool_paths(_first_str(call, 3), generic_args)
-            if cwd:
-                cwds.add(cwd)
-            if touched and name in READ_TOOLS:
-                files_read.add(touched)
-            elif touched and name in WRITE_TOOLS:
-                files_edited.add(touched)
-            if len(tool_counts) > MAX_DISTINCT:
-                steps_ok = False
-    if not steps_ok and not tool_counts and usage_steps == 0:
+                touched, cwd = _tool_paths(_first_str(call, 3),
+                                           generic_args)
+                if cwd:
+                    cwds.add(cwd)
+                if touched and name in READ_TOOLS:
+                    files_read.add(touched)
+                elif touched and name in WRITE_TOOLS:
+                    files_edited.add(touched)
+                if len(tool_counts) > MAX_DISTINCT:
+                    steps_ok = False
+        except _ProtoError:
+            # One undecodable step makes every step-derived total
+            # partial; partial totals are published as unknown.
+            steps_ok = False
+    obs["last_step_status"] = last_status
+    if not steps_ok:
         return
     if obs["started_at"] is None:
         obs["started_at"] = first_at
@@ -547,12 +594,11 @@ def read_conversation(path, expect_id=None):
         if not isinstance(path, str) or not path.endswith(".db"):
             obs["reason"] = "not an agy sqlite conversation file"
             return obs
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            obs["reason"] = "conversation file not readable"
+        existing = _regular_file_stat(path)
+        if existing is None:
+            obs["reason"] = "conversation file not a regular file"
             return obs
-        if size > MAX_DB_BYTES:
+        if existing.st_size > MAX_DB_BYTES:
             obs["reason"] = "conversation file too large"
             return obs
         conn = _open_ro(path)
@@ -574,9 +620,11 @@ def read_conversation(path, expect_id=None):
                     pass  # that instrument stays unknown
         finally:
             conn.close()
-        if obs["cwd"] is None:
-            cwds = obs.get("command_cwds") or []
-            obs["cwd"] = cwds[0] if cwds else obs["workspace"]
+        # Never invent a cwd: only a single distinct observed Cwd
+        # value is a cwd. With none (or several) it stays unknown;
+        # the workspace remains a separate instrument.
+        cwds = obs.get("command_cwds") or []
+        obs["cwd"] = cwds[0] if len(cwds) == 1 else None
         obs["conversation_status"] = _derived_status(
             obs["termination_reason"], obs["last_step_status"])
         obs["status"] = "ok"
@@ -616,10 +664,10 @@ def find_conversation(session_id, agy_dir=None, home=None):
     if not isinstance(base, str) or not base:
         return None
     try:
-        if os.path.isfile(base):
+        if _regular_file_stat(base) is not None:
             return base if base.endswith(".db") else None
         direct = os.path.join(base, sid + ".db")
-        if os.path.isfile(direct):
+        if _regular_file_stat(direct) is not None:
             return direct
         candidates = []
         dirs_seen = files_seen = 0
@@ -639,10 +687,13 @@ def find_conversation(session_id, agy_dir=None, home=None):
                     break
                 if not filename.endswith(".db"):
                     continue
+                candidate = os.path.join(root, filename)
+                if _regular_file_stat(candidate) is None:
+                    continue
                 if os.path.splitext(filename)[0] == sid:
-                    return os.path.join(root, filename)
+                    return candidate
                 if len(candidates) < MAX_SCAN_FILES:
-                    candidates.append(os.path.join(root, filename))
+                    candidates.append(candidate)
         for candidate in candidates:
             try:
                 conn = _open_ro(candidate)
@@ -662,11 +713,10 @@ def find_conversation(session_id, agy_dir=None, home=None):
 
 def conversation_sig(path):
     """(mtime_ns, size) cache signature for a conversation file, or None."""
-    try:
-        stat = os.stat(path)
-    except (OSError, TypeError, ValueError):
+    existing = _regular_file_stat(path)
+    if existing is None:
         return None
-    return (stat.st_mtime_ns, stat.st_size)
+    return (existing.st_mtime_ns, existing.st_size)
 
 
 def observe_run(record, agy_dir=None, home=None):
