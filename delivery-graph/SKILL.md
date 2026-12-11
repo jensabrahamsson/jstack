@@ -348,6 +348,33 @@ never green, and no agent is ever called sandboxed or isolated. The
 eleven warning lamps carry shape, colour and word together.
 `cockpit --html FILE` writes the same page as a static snapshot.
 
+**Agy observed context (adapter).** For a run registered with vendor
+`agy`, the cockpit optionally reads that conversation's local agy
+SQLite store through `delivery-graph/agy_adapter.py` (stdlib only,
+read-only `mode=ro&immutable=1`, bounded bytes/rows/nesting, no
+network) and shows, in the agent drawer, only the instruments the
+reverse-engineering report verifies: observed model, workspace and
+cwd, start/end times, conversation status derived from the verified
+termination reason and last step status, tool call counts, files read
+and edited by file tools (a lower bound — `run_command` side effects
+are invisible), token usage, and skills *loaded* (shown separately,
+never as invoked). Skills *invoked* were not found in agy storage and
+stay unknown. The adapter whitelists protobuf fields by number and
+extracts only Path/Cwd from tool arguments, so conversation text,
+prompts, thinking, tool outputs and file contents can never reach
+the snapshot; a test plants a canary in those fields and asserts its
+absence from the snapshot, its JSON and the rendered HTML. A schema
+or `user_version` mismatch, a malformed blob, or a missing file
+yields unknown for the affected instruments and never an error page.
+Attribution requires the run's vendor session id to match the
+conversation id inside the file. The storage directory defaults to
+`~/.gemini` and is overridable with the `JSTACK_AGY_DIR` environment
+variable (tests point it at a temp directory). Observations are
+cached per conversation by mtime/size signature — unchanged files
+are not re-parsed on a poll, and a manual refresh re-parses. Legacy
+`.pb` (ProtoStore) files are opaque and always unknown. Declared
+context and agy observed context stay separate and labelled.
+
 **Mandate (machine-readable, optional).** A graph may carry a
 top-level `mandate` object: `until` (ISO timestamp with timezone,
 required when the object is present), `delivery_boundary` (non-empty

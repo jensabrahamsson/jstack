@@ -1488,6 +1488,126 @@ class TestMultiProject(CockpitCase):
         self.assertIn("alpha", text)
 
 
+class TestAgyObservedContext(CockpitCase):
+    """T16: agy adapter feeds verified instruments only, fail-closed."""
+
+    def _agy_setup(self, user_version=1):
+        import test_agy_adapter as fixture
+        agy_dir = os.path.join(self.tmp, "agy")
+        db_path = os.path.join(agy_dir, fixture.CONV_ID + ".db")
+        fixture.build_conversation_db(db_path, user_version=user_version)
+        graph = make_graph(task("T1", status="in_progress",
+                                  branch="feat/t1"))
+        plan = write_plan(self.tmp, graph)
+        runs.write_run(self.runs_dir, run_record(
+            vendor="agy", vendor_session_id=fixture.CONV_ID,
+            model_observed=None))
+        return fixture, agy_dir, plan
+
+    def test_agy_instruments_in_snapshot_without_canary(self):
+        fixture, agy_dir, plan = self._agy_setup()
+        snap = self.collector(plan, agy_dir=agy_dir).snapshot()
+        run = snap["runs"][0]
+        self.assertEqual(run["vendor"], "agy")
+        self.assertEqual(run["model_observed"], "gemini-test-1")
+        obs = run["agy"]
+        self.assertEqual(obs["status"], "ok")
+        self.assertEqual(obs["workspace"], "/tmp/ws")
+        self.assertEqual(obs["cwd"], "/tmp/ws/sub")
+        self.assertEqual(obs["conversation_status"], "done")
+        self.assertEqual(obs["tool_calls"]["read_file"], 1)
+        self.assertEqual(obs["files_read"], ["/tmp/ws/a.md"])
+        self.assertEqual(obs["files_edited"], ["/tmp/ws/b.ts"])
+        self.assertEqual(obs["skills_loaded"],
+                         ["skill-alpha", "skill-beta"])
+        # Loaded is not invoked: the observed-skills field stays
+        # unknown and the adapter reports invoked skills as unknown.
+        self.assertIsNone(run["skills_observed"])
+        self.assertIsNone(obs["skills_invoked"])
+        self.assertEqual(obs["token_usage"]["input_tokens"], 150)
+        blob = json.dumps(snap, ensure_ascii=False)
+        page = cockpit.render_html(snap)
+        self.assertNotIn(fixture.CANARY, blob)
+        self.assertNotIn(fixture.CANARY, page)
+        self.assertIn("gemini-test-1", blob)
+        self.assertIn("Agy observerad kontext", page)
+        self.assertNotIn('style="', page)
+
+    def test_schema_mismatch_is_unknown_and_page_still_renders(self):
+        fixture, agy_dir, plan = self._agy_setup(user_version=2)
+        snap = self.collector(plan, agy_dir=agy_dir).snapshot()
+        obs = snap["runs"][0]["agy"]
+        self.assertEqual(obs["status"], "unknown")
+        self.assertIsNone(obs["model"])
+        self.assertIsNone(obs["token_usage"])
+        page = cockpit.render_html(snap)
+        self.assertIn("Agy observerad kontext", page)
+        self.assertNotIn(fixture.CANARY, json.dumps(snap))
+
+    def test_missing_conversation_file_is_unknown(self):
+        graph = make_graph(task("T1", status="in_progress",
+                                  branch="feat/t1"))
+        plan = write_plan(self.tmp, graph)
+        runs.write_run(self.runs_dir, run_record(vendor="agy"))
+        snap = self.collector(
+            plan, agy_dir=os.path.join(self.tmp, "no-agy")).snapshot()
+        self.assertEqual(snap["runs"][0]["agy"]["status"], "unknown")
+
+    def test_missing_file_lookup_is_cached_for_one_ttl(self):
+        graph = make_graph(task("T1", status="in_progress",
+                                  branch="feat/t1"))
+        plan = write_plan(self.tmp, graph)
+        runs.write_run(self.runs_dir, run_record(vendor="agy"))
+        import agy_adapter as adapter_mod
+        real_find = adapter_mod.find_conversation
+        calls = []
+
+        def counting(sid, agy_dir=None, home=None):
+            calls.append(sid)
+            return real_find(sid, agy_dir=agy_dir, home=home)
+
+        col = self.collector(plan, agy_dir=os.path.join(self.tmp, "none"))
+        with mock.patch.object(adapter_mod, "find_conversation", counting):
+            col.snapshot()
+            col.snapshot()
+            self.assertEqual(len(calls), 1)
+            self.clock.advance(46)
+            col.snapshot()
+            self.assertEqual(len(calls), 2)
+
+    def test_non_agy_run_has_no_agy_observation(self):
+        graph = make_graph(task("T1", status="in_progress",
+                                  branch="feat/t1"))
+        plan = write_plan(self.tmp, graph)
+        runs.write_run(self.runs_dir, run_record())  # vendor muse
+        snap = self.collector(plan).snapshot()
+        self.assertIsNone(snap["runs"][0]["agy"])
+
+    def test_conversation_parsed_once_until_signature_changes(self):
+        fixture, agy_dir, plan = self._agy_setup()
+        import agy_adapter as adapter_mod
+        real_read = adapter_mod.read_conversation
+        calls = []
+
+        def counting(path, expect_id=None):
+            calls.append(path)
+            return real_read(path, expect_id=expect_id)
+
+        col = self.collector(plan, agy_dir=agy_dir)
+        with mock.patch.object(adapter_mod, "read_conversation", counting):
+            col.snapshot()
+            col.snapshot()
+            self.assertEqual(len(calls), 1)
+            db_path = os.path.join(agy_dir, fixture.CONV_ID + ".db")
+            st = os.stat(db_path)
+            os.utime(db_path, ns=(st.st_atime_ns,
+                                  st.st_mtime_ns + 1_000_000_000))
+            col.snapshot()
+            self.assertEqual(len(calls), 2)
+            col.snapshot(refresh=True)
+            self.assertEqual(len(calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
 

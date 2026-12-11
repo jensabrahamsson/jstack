@@ -194,6 +194,104 @@ def _heartbeat_mod():
         return None
 
 
+def _agy_mod():
+    """Return the sibling agy_adapter module, or None. The cockpit
+    works without it: every agy instrument then stays unknown."""
+    try:
+        import agy_adapter
+        return agy_adapter
+    except Exception:
+        return None
+
+
+def _unknown_agy(reason):
+    """The all-unknown agy observation shape (mirrors agy_adapter)."""
+    return {
+        "source": "agy-adapter", "status": "unknown", "reason": reason,
+        "model": None, "workspace": None, "cwd": None,
+        "started_at": None, "ended_at": None,
+        "conversation_status": None, "termination_reason": None,
+        "last_step_status": None, "tool_calls": None,
+        "files_read": None, "files_edited": None,
+        "skills_loaded": None, "skills_invoked": None,
+        "skills_invoked_note": (
+            "unknown - invoked skills not found in agy storage; "
+            "loaded skills are reported separately"),
+        "token_usage": None, "command_cwds": None,
+    }
+
+
+def _project_agy(obs):
+    """Defence-in-depth projection of one adapter observation.
+
+    Rebuilds the dict from whitelisted keys with cleaned scalars, so
+    even a misbehaving adapter cannot smuggle extra fields (or
+    conversation text) into the snapshot.
+    """
+    if not isinstance(obs, dict):
+        return _unknown_agy("unknown")
+
+    def strings(value):
+        if not isinstance(value, list):
+            return None
+        return [v[:4096] for v in value
+                if isinstance(v, str)][:512]
+
+    def counts(value):
+        if not isinstance(value, dict):
+            return None
+        out = {}
+        for key, item in value.items():
+            if isinstance(key, str) and isinstance(item, int) \
+                    and not isinstance(item, bool):
+                out[key[:128]] = item
+        return out or None
+
+    usage = obs.get("token_usage")
+    usage_out = None
+    if isinstance(usage, dict):
+        usage_out = {key: usage.get(key) for key in (
+            "steps_with_usage", "input_tokens", "output_tokens",
+            "cache_write_tokens", "cache_read_tokens",
+            "thinking_output_tokens", "response_output_tokens")}
+        usage_out = {k: v for k, v in usage_out.items()
+                     if isinstance(v, int) and not isinstance(v, bool)}
+        usage_out = usage_out or None
+    status = obs.get("status") if obs.get("status") in ("ok", "unknown") \
+        else "unknown"
+    projected = {
+        "source": "agy-adapter",
+        "status": status,
+        "model": _clean_str(obs.get("model")),
+        "workspace": _clean_str(obs.get("workspace")),
+        "cwd": _clean_str(obs.get("cwd")),
+        "started_at": _clean_str(obs.get("started_at")),
+        "ended_at": _clean_str(obs.get("ended_at")),
+        "conversation_status": _clean_str(obs.get("conversation_status")),
+        "termination_reason": _clean_str(obs.get("termination_reason")),
+        "last_step_status": _clean_str(obs.get("last_step_status")),
+        "tool_calls": counts(obs.get("tool_calls")),
+        "files_read": strings(obs.get("files_read")),
+        "files_edited": strings(obs.get("files_edited")),
+        "skills_loaded": strings(obs.get("skills_loaded")),
+        "skills_invoked": None,
+        "skills_invoked_note": _clean_str(obs.get("skills_invoked_note"))
+        or "unknown - invoked skills not found in agy storage; "
+           "loaded skills are reported separately",
+        "token_usage": usage_out,
+        "command_cwds": strings(obs.get("command_cwds")),
+    }
+    if status != "ok":
+        projected["reason"] = _clean_str(obs.get("reason")) or "unknown"
+        for key in ("model", "workspace", "cwd", "started_at", "ended_at",
+                    "conversation_status", "termination_reason",
+                    "last_step_status", "tool_calls", "files_read",
+                    "files_edited", "skills_loaded", "token_usage",
+                    "command_cwds"):
+            projected[key] = None
+    return projected
+
+
 def _integration_branch(graph, task=None):
     if task and isinstance(task.get("integration_branch"), str) \
             and task["integration_branch"].strip():
@@ -985,7 +1083,7 @@ def collect_quota(runner=None, cache=None, now=None):
 # Runs: whitelist projection (claims only, never file contents)
 # --------------------------------------------------------------------------
 
-def _project_run(record, moment, pid_alive=None, head_times=None):
+def _project_run(record, moment, pid_alive=None, head_times=None, agy=None):
     """Project one registry record to its cockpit shape.
 
     Only whitelisted scalar fields survive. Declared context files
@@ -1033,7 +1131,8 @@ def _project_run(record, moment, pid_alive=None, head_times=None):
         "role": _clean_str(record.get("role")),
         "vendor": _clean_str(record.get("vendor")),
         "model_requested": _clean_str(record.get("model_requested")),
-        "model_observed": _clean_str(record.get("model_observed")),
+        "model_observed": _clean_str(record.get("model_observed"))
+        or (agy.get("model") if isinstance(agy, dict) else None),
         "effort": _clean_str(record.get("effort")),
         "profile": _clean_str(record.get("profile")),
         "pid": record.get("pid") if isinstance(record.get("pid"), int) else None,
@@ -1058,6 +1157,11 @@ def _project_run(record, moment, pid_alive=None, head_times=None):
         "context_observed": None,
         "context_observed_note": "unknown in v1 - vendor observation arrives in cockpit v2",
         "sandbox_claim": None,
+        # Agy observed context (T16), present only for agy runs.
+        # skills_observed above stays None: agy proves skills *loaded*,
+        # never skills *invoked*, and the two are never merged.
+        "agy": _project_agy(agy) if record.get("vendor") == "agy"
+        else None,
     }
 
 
@@ -1551,7 +1655,8 @@ class Collector:
     def __init__(self, plan, repo=None, runs_dir=None, home=None,
                  runner=None, now=None, git_ttl=GIT_TTL_SECONDS,
                  quota_ttl=QUOTA_TTL_SECONDS, pid_alive=None,
-                 quota_cache=None, quota_lock=None, git_lock=None):
+                 quota_cache=None, quota_lock=None, git_lock=None,
+                 agy_dir=None):
         self.plan_path = os.path.abspath(plan) if plan else None
         # Resolve the repo and the runs directory exactly once, here,
         # through the injectable runner (nice + timeout in the default
@@ -1580,6 +1685,13 @@ class Collector:
             {"data": None, "fetched_at": None}
         self._quota_lock = quota_lock
         self._git_lock = git_lock
+        # Agy observed context (T16): directory override (env/default
+        # resolution lives in agy_adapter) plus a per-conversation
+        # cache keyed by file signature, so polls never re-parse an
+        # unchanged conversation database.
+        self.agy_dir = agy_dir
+        self._agy_cache = {}
+        self._agy_fetched_at = None
 
     # -- one-time resolution (through the runner, never per poll) ---------
 
@@ -1726,6 +1838,71 @@ class Collector:
         cache.update({"data": data, "fetched_at": moment})
         return data
 
+    def _load_agy(self, records, moment, refresh=False):
+        """Observations for agy runs, keyed by run_id. Never raises.
+
+        Cached per (session id, file) by (mtime_ns, size) signature:
+        an unchanged conversation file is not re-parsed on a poll;
+        a manual refresh re-parses. A missing adapter, file or
+        session id yields the all-unknown observation. Called under
+        the collector lock.
+        """
+        out = {}
+        mod = _agy_mod()
+        for record in records or []:
+            if not isinstance(record, dict) or record.get("vendor") != "agy":
+                continue
+            run_id = record.get("run_id")
+            if not isinstance(run_id, str):
+                continue
+            if mod is None:
+                out[run_id] = _unknown_agy("agy adapter unavailable")
+                continue
+            try:
+                sid = record.get("vendor_session_id")
+                if not isinstance(sid, str) or not sid:
+                    out[run_id] = _unknown_agy(
+                        "no usable vendor session id")
+                    continue
+                # Negative results are cached for one git TTL so a
+                # missing conversation does not re-walk the agy
+                # directory on every poll; a refresh retries.
+                neg_key = (sid, self.agy_dir or "", "__missing__")
+                neg = self._agy_cache.get(neg_key)
+                if (neg is not None and not refresh
+                        and neg.get("fetched_at") is not None):
+                    try:
+                        age = (moment - neg["fetched_at"]).total_seconds()
+                    except Exception:
+                        age = GIT_TTL_SECONDS
+                    if 0 <= age < GIT_TTL_SECONDS:
+                        out[run_id] = neg["obs"]
+                        continue
+                path = mod.find_conversation(
+                    sid, agy_dir=self.agy_dir, home=self.home)
+                if path is None:
+                    obs = _unknown_agy("conversation file not found")
+                    self._agy_cache[neg_key] = {"obs": obs,
+                                                "fetched_at": moment}
+                    out[run_id] = obs
+                    continue
+                self._agy_cache.pop(neg_key, None)
+                sig = mod.conversation_sig(path)
+                key = (sid, path)
+                cached = self._agy_cache.get(key)
+                if (cached is not None and not refresh
+                        and cached.get("sig") == sig and sig is not None):
+                    out[run_id] = cached["obs"]
+                    continue
+                obs = mod.read_conversation(path, expect_id=sid)
+                self._agy_cache[key] = {"sig": sig, "obs": obs,
+                                        "fetched_at": moment}
+                self._agy_fetched_at = moment
+                out[run_id] = obs
+            except Exception:
+                out[run_id] = _unknown_agy("parse failed")
+        return out
+
     # -- snapshot -----------------------------------------------------------
 
     def snapshot(self, refresh=False):
@@ -1738,12 +1915,13 @@ class Collector:
             git, git_error = self._load_git(graph, repo, moment, refresh)
             heartbeat = self._load_heartbeat(graph, repo, moment)
             quota = self._load_quota(moment)
+            agy = self._load_agy(records, moment, refresh=bool(refresh))
             return _build_snapshot(
                 plan_path=self.plan_path, repo=repo, graph=graph,
                 plan_error=plan_error, records=records, corrupt=corrupt,
                 runs_error=runs_error, git=git, git_error=git_error,
                 heartbeat=heartbeat, quota=quota, moment=moment,
-                collector=self, refresh=bool(refresh))
+                collector=self, refresh=bool(refresh), agy=agy)
 
     def source_ages(self, moment):
         def entry(cache, error=None):
@@ -1759,6 +1937,7 @@ class Collector:
             "heartbeat": entry(self._hb_cache),
             "git": entry(self._git_cache, self._git_cache.get("error")),
             "quota": entry(self._quota_cache),
+            "agy": entry({"fetched_at": self._agy_fetched_at}),
         }
 
 
@@ -1822,7 +2001,7 @@ def _mandate_snapshot(graph, moment):
 
 def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
                     runs_error, git, git_error, heartbeat, quota, moment,
-                    collector, refresh):
+                    collector, refresh, agy=None):
     graph = graph if isinstance(graph, dict) else {"tasks": []}
     cli = _cli()
     errors = []
@@ -1848,7 +2027,10 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
         if parsed and wt.get("path"):
             head_times[wt["path"]] = parsed
     pid_alive = getattr(collector, "pid_alive", None) if collector else None
-    runs_proj = [_project_run(r, moment, pid_alive=pid_alive, head_times=head_times)
+    runs_proj = [_project_run(r, moment, pid_alive=pid_alive,
+                              head_times=head_times,
+                              agy=(agy or {}).get(r.get("run_id"))
+                              if isinstance(r, dict) else None)
                  for r in records or []]
     git_tasks = (git or {}).get("tasks") or {}
     tasks_proj = []
@@ -1922,7 +2104,8 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
 
 
 def collect_snapshot(plan, repo=None, runs_dir=None, runner=None, now=None,
-                     home=None, pid_alive=None, refresh=False, collector=None):
+                     home=None, pid_alive=None, refresh=False, collector=None,
+                     agy_dir=None):
     """Build a full snapshot without writing anything.
 
     With no existing collector, a fresh one is used (so every source
@@ -1931,7 +2114,8 @@ def collect_snapshot(plan, repo=None, runs_dir=None, runner=None, now=None,
     """
     if collector is None:
         collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
-                              runner=runner, now=now, pid_alive=pid_alive)
+                              runner=runner, now=now, pid_alive=pid_alive,
+                              agy_dir=agy_dir)
     return collector.snapshot(refresh=refresh)
 
 
@@ -2055,7 +2239,7 @@ class MultiCollector:
 
     def __init__(self, registry=None, home=None, runner=None, now=None,
                  pid_alive=None, git_ttl=GIT_TTL_SECONDS,
-                 quota_ttl=QUOTA_TTL_SECONDS):
+                 quota_ttl=QUOTA_TTL_SECONDS, agy_dir=None):
         import projects as projects_mod
         self._projects_mod = projects_mod
         self.registry_file = projects_mod.registry_path(home=home, path=registry)
@@ -2065,6 +2249,7 @@ class MultiCollector:
         self.pid_alive = pid_alive
         self.git_ttl = git_ttl
         self.quota_ttl = quota_ttl
+        self.agy_dir = agy_dir
         self._lock = threading.RLock()
         self._collectors = {}
         self._entries = []
@@ -2100,7 +2285,8 @@ class MultiCollector:
                     runner=self.runner, now=self.now,
                     pid_alive=self.pid_alive, git_ttl=self.git_ttl,
                     quota_ttl=self.quota_ttl, quota_cache=self._quota_cache,
-                    quota_lock=self._quota_lock, git_lock=self._git_lock)
+                    quota_lock=self._quota_lock, git_lock=self._git_lock,
+                    agy_dir=self.agy_dir)
             self._collectors = collectors
             self._entries = entries
             self._reg_sig = sig
@@ -2526,7 +2712,7 @@ function panelAgents(p){
     "<dt>Senast sedd</dt><dd>"+fmtTime(r.last_seen_at)+"</dd>" +
     (r.quiet_minutes!=null && r.liveness==="live" ? "<dt>Tystnad</dt><dd>"+r.quiet_minutes+" min (heuristik)</dd>" : "") + "</dl>" +
     '<span class="skills">'+(r.skills_declared||[]).map(s=>'<span class="tag decl">deklarerad skill: '+esc(s)+"</span>").join("") +
-    '<span class="tag">'+((r.context_declared||[]).length)+' deklarerade kontextfiler</span><span class="tag obs">observerad kontext: '+(r.context_observed==null?"okänt":r.context_observed.length+" filer")+"</span></span></button>").join("");
+    '<span class="tag">'+((r.context_declared||[]).length)+' deklarerade kontextfiler</span><span class="tag obs">observerad kontext: '+(r.context_observed==null?"okänt":r.context_observed.length+" filer")+"</span>"+(r.agy?'<span class="tag obs">agy laddade skills: '+(r.agy.skills_loaded==null?"okänt":r.agy.skills_loaded.length)+"</span>":"")</span></button>").join("");
   return '<section class="panel span12"><header><h2>Agenter</h2><span class="src">&lt;git-common-dir&gt;/jstack/runs/*.json'+(p.runs_corrupt? " · "+p.runs_corrupt+" skadad(a) fil(er) hoppades över":"")+'</span></header>' +
     '<p class="faint mt0">Klicka på en agent för deklarerad och observerad kontext. Ingen agent påstås vara sandlådd eller isolerad utan bevis — sandlådeläget är okänt i v1.</p>' +
     '<div class="agents">'+cards+"</div></section>";
@@ -2556,7 +2742,7 @@ function panelEvidence(p){
     '<h3 class="mt14">Färdskrivare — tidslinje</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ Inga händelser i ögonblicksbilden.</span></li>')+"</ol></section>";
 }
 function sourceAges(p){
-  const s=p.sources||{}; const names={plan:"plan",registry:"register",heartbeat:"heartbeat",git:"git",quota:"kvot"};
+  const s=p.sources||{}; const names={plan:"plan",registry:"register",heartbeat:"heartbeat",git:"git",quota:"kvot",agy:"agy"};
   return '<div class="srcages">'+Object.keys(names).map(k=>{ const e=s[k]||{};
     return '<span class="tag" title="'+esc(e.error||"")+'">'+names[k]+': '+(e.age_seconds==null?"okänt":fmtAge(e.age_seconds))+'</span>'; }).join("")+"</div>";
 }
@@ -2660,6 +2846,28 @@ function fileList(files, kind){
   if(!files.length) return '<div class="notice">□ Inga filer observerade med nuvarande insamling.</div>';
   return '<ul class="filelist">'+files.map(f=>'<li><span class="mono">'+esc(f.path||"")+'</span><span class="faint">'+(f.bytes==null?"okänt":f.bytes+' byte')+" · sha256 "+esc(f.sha256_12||"okänt")+"… · "+kind+"</span></li>").join("")+"</ul>";
 }
+function agySection(r){
+  const a=r.agy; if(!a) return "";
+  if(a.status!=="ok") return '<section><h3>Agy observerad kontext</h3><div class="notice">□ Agy-adapter: okänt'+(a.reason? " — "+esc(a.reason):"")+'</div></section>';
+  const n=v=>v==null?"okänt":v;
+  const tools=Object.keys(a.tool_calls||{}).map(k=>k+" × "+a.tool_calls[k]).join(", ");
+  const tu=a.token_usage;
+  const tok=tu? ("in "+n(tu.input_tokens)+" · ut "+n(tu.output_tokens)+" · cacheläsning "+n(tu.cache_read_tokens)+" · cacheskrivning "+n(tu.cache_write_tokens)+" · tänkande "+n(tu.thinking_output_tokens)+" · svar "+n(tu.response_output_tokens)+" · steg "+n(tu.steps_with_usage)):"okänt";
+  const paths=list=>list&&list.length?list.map(x=>esc(x)).join("<br>"):"inga";
+  return '<section><h3>Agy observerad kontext</h3><dl class="kv">' +
+   '<dt>Modell (observerad)</dt><dd>'+esc(a.model||"okänt")+'</dd>' +
+   '<dt>Workspace</dt><dd class="mono">'+esc(a.workspace||"okänt")+'</dd>' +
+   '<dt>Cwd</dt><dd class="mono">'+esc(a.cwd||"okänt")+'</dd>' +
+   '<dt>Start</dt><dd>'+fmtTime(a.started_at)+'</dd><dt>Slut</dt><dd>'+fmtTime(a.ended_at)+'</dd>' +
+   '<dt>Status för konversationen</dt><dd>'+esc(a.conversation_status||"okänt")+(a.termination_reason? " (avslut: "+esc(a.termination_reason)+")" : "")+'</dd>' +
+   '<dt>Sista stegets status</dt><dd>'+esc(a.last_step_status||"okänt")+'</dd>' +
+   '<dt>Verktygsanrop</dt><dd>'+esc(tools||"okänt")+'</dd>' +
+   '<dt>Tokenanvändning</dt><dd>'+esc(tok)+'</dd></dl>' +
+   '<p class="faint">Filer lästa av filverktyg (undre gräns — run_command-bieffekter syns inte):</p><p class="mono">'+paths(a.files_read)+'</p>' +
+   '<p class="faint">Filer ändrade av filverktyg (undre gräns):</p><p class="mono">'+paths(a.files_edited)+'</p>' +
+   '<p><span class="tag obs">LADDADE SKILLS (visas separat, aldrig som anropade)</span></p><p class="muted">'+esc((a.skills_loaded||[]).join(", ")||"inga laddade i källan")+'</p>' +
+   '<p><span class="tag obs">ANROPADE SKILLS</span></p><p class="muted">'+esc(a.skills_invoked_note||"okänt")+'</p></section>';
+}
 function drawerRun(idx){
   const r=(SNAPSHOT.runs||[])[idx]; if(!r) return;
   openDrawer('<header><div><span class="faint">AGENT / KÖRNING</span><h2>'+esc(r.role||"okänt")+" — "+esc(r.vendor||"okänt")+'</h2><span class="mono faint">'+esc(r.run_id||"")+'</span><div class="mt6">'+livenessChip(r)+" "+chip("info","status: "+(r.status||"okänt"))+'</div></div><button class="xbtn" data-close aria-label="Stäng">✕</button></header>' +
@@ -2672,7 +2880,7 @@ function drawerRun(idx){
    '<section><h3>Skills</h3><p><span class="tag decl">DEKLARERADE VID START</span></p><p class="muted">'+esc((r.skills_declared||[]).join(", ")||"inga deklarerade")+"</p>" +
    '<p><span class="tag obs">OBSERVERADE I EFTERHAND</span></p><p class="muted">'+(r.skills_observed? esc(r.skills_observed.join(", ")) : "okänt — ingen enhetlig leverantörskälla bevisar anropade skills per session")+"</p></section>" +
    '<section><h3>Kontextfiler — deklarerade vid start</h3><p class="faint">Detta är den enda leverantörsöverskridande sanningen i v1: briefens deklaration, lagrad med hash i registret. Sökväg, storlek och hashens första 12 tecken visas — aldrig filinnehåll.</p>'+fileList(r.context_declared,"deklarerad")+"</section>" +
-   '<section><h3>Kontextfiler — observerade i efterhand</h3><p class="faint">'+esc(r.context_observed_note||"okänt")+"</p>"+fileList(r.context_observed,"observerad")+"</section>");
+   '<section><h3>Kontextfiler — observerade i efterhand</h3><p class="faint">'+esc(r.context_observed_note||"okänt")+"</p>"+fileList(r.context_observed,"observerad")+"</section>" + agySection(r));
 }
 /* Interaction: detail drawers + the locked lever. The lever never acts. */
 document.addEventListener("click", e=>{
@@ -2958,14 +3166,15 @@ def make_handler(snapshot_fn, overview_fn=None, project_fn=None):
 
 
 def make_server(plan, repo=None, runs_dir=None, port=0, runner=None,
-                home=None, now=None, pid_alive=None):
+                home=None, now=None, pid_alive=None, agy_dir=None):
     """Build (server, collector) bound to 127.0.0.1 without serving.
 
     ``port=0`` asks the OS for an ephemeral port (tests). The real
     serving path still binds the literal host ``127.0.0.1``.
     """
     collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
-                          runner=runner, now=now, pid_alive=pid_alive)
+                          runner=runner, now=now, pid_alive=pid_alive,
+                          agy_dir=agy_dir)
     server = ThreadingHTTPServer(("127.0.0.1", port),
                                  make_handler(collector.snapshot))
     server.daemon_threads = True
@@ -2973,7 +3182,7 @@ def make_server(plan, repo=None, runs_dir=None, port=0, runner=None,
 
 
 def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
-          home=None, now=None, pid_alive=None, collector=None):
+          home=None, now=None, pid_alive=None, collector=None, agy_dir=None):
     """Serve the cockpit in the foreground until interrupted.
 
     Binds ``ThreadingHTTPServer`` to the literal ``127.0.0.1`` and
@@ -2981,7 +3190,8 @@ def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
     """
     if collector is None:
         collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
-                              runner=runner, now=now, pid_alive=pid_alive)
+                              runner=runner, now=now, pid_alive=pid_alive,
+                              agy_dir=agy_dir)
     server = ThreadingHTTPServer(("127.0.0.1", port),
                                  make_handler(collector.snapshot))
     server.daemon_threads = True
@@ -2997,11 +3207,11 @@ def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
 
 
 def make_server_multi(registry=None, home=None, port=0, runner=None,
-                      now=None, pid_alive=None):
+                      now=None, pid_alive=None, agy_dir=None):
     """Build (server, multi_collector) for the machine-wide cockpit,
     bound to 127.0.0.1 without serving (``port=0`` is ephemeral)."""
     multi = MultiCollector(registry=registry, home=home, runner=runner,
-                           now=now, pid_alive=pid_alive)
+                           now=now, pid_alive=pid_alive, agy_dir=agy_dir)
     server = ThreadingHTTPServer(
         ("127.0.0.1", port),
         make_handler(multi.snapshot, overview_fn=multi.overview,
@@ -3011,13 +3221,13 @@ def make_server_multi(registry=None, home=None, port=0, runner=None,
 
 
 def serve_multi(registry=None, home=None, port=DEFAULT_PORT, runner=None,
-                now=None, pid_alive=None, multi=None):
+                now=None, pid_alive=None, multi=None, agy_dir=None):
     """Serve the machine-wide cockpit until interrupted: overview at
     ``/``, one cockpit per registered project at ``/p/<id>/``, all on
     the one loopback port."""
     if multi is None:
         multi = MultiCollector(registry=registry, home=home, runner=runner,
-                               now=now, pid_alive=pid_alive)
+                               now=now, pid_alive=pid_alive, agy_dir=agy_dir)
     server = ThreadingHTTPServer(
         ("127.0.0.1", port),
         make_handler(multi.snapshot, overview_fn=multi.overview,
