@@ -1065,6 +1065,167 @@ def _apply_record(args, task):
     return ""
 
 
+def _run_git_full(repo, *args):
+    """(returncode, stdout, stderr) for git; (None, '', message) on failure to run."""
+    try:
+        proc = subprocess.run(["git", "-C", repo] + list(args),
+                              capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "", str(exc)
+    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+
+
+def _resolve_worktree_path(repo, path):
+    """Canonical absolute form of a worktree path argument.
+
+    Relative paths resolve against the repo, matching `git -C <repo>`
+    argument handling. `realpath` makes `/tmp` and `/private/tmp`
+    spellings of the same directory compare equal.
+    """
+    if not isinstance(path, str) or not path.strip():
+        return None
+    expanded = os.path.expanduser(path)
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(repo or os.getcwd(), expanded)
+    return os.path.realpath(os.path.normpath(expanded))
+
+
+def _branch_ref_error(branch):
+    """Refuse branch names git would reject or read as an option.
+
+    A leading '-' is refused before the name is ever an argv element
+    for git, so no flag injection is possible; the remaining checks
+    mirror `git check-ref-format` (also run against the repo later).
+    """
+    if not isinstance(branch, str) or not branch.strip():
+        return "--branch must not be empty"
+    if branch != branch.strip():
+        return "--branch must not have leading or trailing whitespace"
+    if branch.startswith("-"):
+        return "--branch must not start with '-'"
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in branch):
+        return "--branch must not contain whitespace or control characters"
+    if any(ch in branch for ch in "~^:?*[\\") or ".." in branch or "@{" in branch:
+        return "--branch %r is not a valid branch name" % branch
+    if branch == "@" or branch.startswith("/") or branch.endswith(("/", ".")):
+        return "--branch %r is not a valid branch name" % branch
+    for part in branch.split("/"):
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            return "--branch %r is not a valid branch name" % branch
+    return None
+
+
+def _worktree_path_error(repo, raw):
+    """Path-shape refusals shared by both start modes; None when shaped ok."""
+    if not isinstance(raw, str) or not raw.strip():
+        return "--worktree must not be empty"
+    if raw != raw.strip():
+        return "--worktree must not have leading or trailing whitespace"
+    if raw.startswith("-"):
+        return "--worktree must not start with '-'"
+    if "\x00" in raw:
+        return "--worktree must not contain NUL"
+    resolved = _resolve_worktree_path(repo, raw)
+    if resolved == os.sep:
+        return "--worktree must not be the filesystem root"
+    if repo:
+        repo_real = os.path.realpath(repo)
+        if resolved == repo_real or repo_real.startswith(resolved + os.sep):
+            return "--worktree must not be the repository or contain it"
+    return None
+
+
+def _branch_ref_head(repo, branch):
+    """Head of refs/heads/<branch>, or None. The refs/heads/ prefix keeps
+    the argument from ever being read as a git option."""
+    if not repo or not branch:
+        return None
+    got = run_git(repo, "rev-parse", "--verify", "refs/heads/%s^{commit}" % branch)
+    return got[1] if got and got[0] == 0 else None
+
+
+def _live_run_errors(repo, tid, resolved_worktree):
+    """Multi-project rule: a worktree with a live run (T1 registry) cannot
+    be started again. Liveness comes from runs.run_liveness (status plus
+    pid probe plus recorded start sanity), never from a pid alone, and
+    runs.py is imported lazily so pinned copies without it still work.
+    """
+    if not repo or not resolved_worktree:
+        return []
+    try:
+        import runs
+    except ImportError:
+        return []
+    try:
+        directory = runs.runs_dir_for(repo)
+    except Exception:
+        return []
+    try:
+        records, _corrupt = runs.read_runs(directory)
+    except Exception:
+        return []
+    errors = []
+    for record in records:
+        state, reason = runs.run_liveness(record)
+        if state != "live":
+            continue
+        recorded = _resolve_worktree_path(repo, record.get("worktree") or "")
+        if recorded == resolved_worktree:
+            errors.append("%s: worktree %s has live run %s (%s); "
+                          "a worktree with a live run cannot be restarted"
+                          % (tid, resolved_worktree, record.get("run_id"), reason))
+    return errors
+
+
+def _start_mode_errors(task, args, repo):
+    """Prove (without --create) or preflight (--create) branch and worktree.
+
+    Runs inside the plan lock (main holds it for `start`), writes nothing,
+    and refuses before any git or plan write when it returns errors.
+    """
+    tid = task["id"]
+    create = bool(getattr(args, "create", False))
+    resolved = _resolve_worktree_path(repo, args.worktree)
+    entries = worktrees(repo)
+    by_path = {}
+    for entry in entries:
+        if entry.get("path"):
+            by_path[os.path.realpath(entry["path"])] = entry
+    errors = []
+    if create:
+        if resolved and os.path.lexists(resolved):
+            errors.append("%s: worktree %s already exists; --create refuses to overwrite it"
+                          % (tid, args.worktree))
+        elif resolved in by_path:
+            errors.append("%s: worktree %s is already a registered worktree; "
+                          "--create refuses to overwrite it" % (tid, args.worktree))
+        if _branch_ref_head(repo, args.branch) is not None:
+            errors.append("%s: branch %s already exists; --create refuses to overwrite it"
+                          % (tid, args.branch))
+        return errors
+    entry = by_path.get(resolved)
+    if entry is None:
+        errors.append("%s: worktree %s does not exist as a worktree of this repo; "
+                      "create it first or pass --create" % (tid, args.worktree))
+        return errors
+    if not os.path.isdir(resolved):
+        errors.append("%s: worktree %s is missing on disk" % (tid, args.worktree))
+        return errors
+    if entry.get("branch") != args.branch:
+        errors.append("%s: worktree %s holds branch %s, not %s"
+                      % (tid, args.worktree, entry.get("branch") or "no branch", args.branch))
+        return errors
+    head = _branch_ref_head(repo, args.branch)
+    if head is None:
+        errors.append("%s: branch %s does not exist" % (tid, args.branch))
+        return errors
+    if _norm(head) != _norm(args.base):
+        errors.append("%s: branch %s head %s is not at base %s; "
+                      "start proves a worktree on the given base"
+                      % (tid, args.branch, head, args.base))
+    return errors
+
+
 def start_errors(graph, task, args, repo):
     """All refusals for `start`; the plan is untouched when any exist."""
     tid = task["id"]
@@ -1072,14 +1233,19 @@ def start_errors(graph, task, args, repo):
     if task.get("status") != "ready":
         errors.append("%s: start needs status ready (is %s); use transition for "
                       "review/repairing, which keep their branch" % (tid, task.get("status")))
+    resolved = _resolve_worktree_path(repo, args.worktree)
     for other in graph["tasks"]:
-        if other["id"] != tid and other.get("worktree") == args.worktree \
-                and other.get("status") in ("ready", "in_progress", "review", "repairing"):
+        if other["id"] == tid or other.get("status") not in ("ready", "in_progress", "review", "repairing"):
+            continue
+        if args.worktree and other.get("worktree") \
+                and _resolve_worktree_path(repo, other["worktree"]) == resolved:
             errors.append("%s: worktree %s already used by %s" % (tid, args.worktree, other["id"]))
-    if not args.branch.strip():
-        errors.append("%s: --branch must not be empty" % tid)
-    if not args.worktree.strip():
-        errors.append("%s: --worktree must not be empty" % tid)
+    branch_error = _branch_ref_error(args.branch)
+    if branch_error:
+        errors.append("%s: %s" % (tid, branch_error))
+    path_error = _worktree_path_error(repo, args.worktree)
+    if path_error:
+        errors.append("%s: %s" % (tid, path_error))
     if not _valid_sha(args.base):
         errors.append("%s: --base must be a full 40-hex SHA" % tid)
         return errors
@@ -1096,9 +1262,36 @@ def start_errors(graph, task, args, repo):
             if not anc or anc[0] != 0:
                 errors.append("%s: base %s does not contain blocker %s landing %s"
                               % (tid, args.base, dep, landing))
+    if not branch_error:
+        checked = run_git(repo, "check-ref-format", "--branch", args.branch)
+        if not checked or checked[0] != 0:
+            errors.append("%s: --branch %r is not a valid branch name" % (tid, args.branch))
+    if not branch_error and not path_error:
+        errors.extend(_start_mode_errors(task, args, repo))
+        errors.extend(_live_run_errors(repo, tid, resolved))
     task_view = dict(task, branch=args.branch)
     errors.extend(transition_errors(graph, task_view, "in_progress", repo))
     return errors
+
+
+def _rollback_created_worktree(repo, branch, resolved_worktree):
+    """Undo a --create this call performed: remove worktree, then branch.
+
+    Safe only for paths/branches proven absent before creation. Returns
+    a list of rollback failure strings (empty when fully rolled back).
+    """
+    failures = []
+    got = run_git(repo, "worktree", "remove", "--force", "--", resolved_worktree)
+    if got and got[0] != 0 and os.path.lexists(resolved_worktree):
+        try:
+            shutil.rmtree(resolved_worktree)
+        except OSError as exc:
+            failures.append("worktree %s remains: %s" % (resolved_worktree, exc))
+    run_git(repo, "worktree", "prune")
+    got = run_git(repo, "branch", "-D", "--", branch)
+    if got and got[0] != 0 and _branch_ref_head(repo, branch) is not None:
+        failures.append("branch %s remains" % branch)
+    return failures
 
 
 def _join_dash_float_values(argv):
@@ -1151,6 +1344,9 @@ def main(argv=None):
     start_p.add_argument("task"); start_p.add_argument("--branch", required=True)
     start_p.add_argument("--base", required=True, help="full 40-hex base SHA")
     start_p.add_argument("--worktree", required=True)
+    start_p.add_argument("--create", action="store_true",
+                         help="create the branch and worktree at --base under the plan lock "
+                              "(without it, both must already exist on that base)")
     trans_p = sub.add_parser("transition", help="move a task to a new status, with guards")
     trans_p.add_argument("task")
     trans_p.add_argument("new_status")
@@ -1454,12 +1650,39 @@ def _run(args):
         print("%s: %s" % (task["id"], summary))
         return 0
     if args.command == "start":
+        # The plan lock is held by main for the whole dispatch, so every
+        # check above, the creation below and the plan write are one
+        # serialized check-and-write: no decision is made outside it.
         errors = validate(graph) + start_errors(graph, task, args, repo)
         if errors:
             return report_errors(errors)
+        created = False
+        resolved = _resolve_worktree_path(repo, args.worktree)
+        if getattr(args, "create", False):
+            rc, _out, err = _run_git_full(
+                repo, "worktree", "add", "-b", args.branch, "--", resolved, args.base)
+            if rc != 0:
+                failures = _rollback_created_worktree(repo, args.branch, resolved)
+                detail = err or _out or "git worktree add failed"
+                print("error: %s: --create failed: %s" % (task["id"], detail))
+                for failure in failures:
+                    print("error: %s: rollback incomplete: %s" % (task["id"], failure))
+                return 1
+            created = True
         task["branch"], task["base_sha"], task["worktree"] = args.branch, args.base, args.worktree
         task["status"] = "in_progress"
-        save_plan(args.plan, text, graph)
+        try:
+            save_plan(args.plan, text, graph)
+        except Exception as exc:
+            if created:
+                failures = _rollback_created_worktree(repo, args.branch, resolved)
+                print("error: %s: plan write failed after --create (%s); "
+                      "rolled back worktree and branch" % (task["id"], exc))
+                for failure in failures:
+                    print("error: %s: rollback incomplete: %s" % (task["id"], failure))
+            else:
+                print("error: %s: plan write failed: %s" % (task["id"], exc))
+            return 1
         print("%s: in_progress (branch %s, base %s)" % (task["id"], args.branch, args.base))
         return 0
     if args.command == "transition":
