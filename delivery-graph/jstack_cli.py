@@ -1155,6 +1155,45 @@ def main(argv=None):
                        help="recorded process start time in machinelock probe format (required for a pid-only holder when one is recorded)")
     rel_p.add_argument("--lock-dir", default=None,
                        help="shared lock directory (default: ~/.local/share/jstack)")
+    # Message queue (messages.py): parser registration only here, imported
+    # lazily in the dispatch branch below. Msg commands carry messages,
+    # never authority: they load the plan read-only to check a task, never
+    # take the plan lock, and never write the plan.
+    msg_p = sub.add_parser("msg", help="message queue on run-registry identity (carries messages, never authority; never touches the plan)")
+    msg_sub = msg_p.add_subparsers(dest="msg_command", required=True)
+    send_p = msg_sub.add_parser("send", help="queue one validated message (sender is a registered run)")
+    send_p.add_argument("--task", required=True)
+    send_p.add_argument("--from-run", required=True,
+                        help="sender run id from the run registry (its recorded role and task must match)")
+    send_p.add_argument("--from-role", default=None,
+                        help="claimed sender role (must match the run record when given)")
+    send_p.add_argument("--to", required=True, help="recipient role or expert:<name>")
+    send_p.add_argument("--type", required=True,
+                        help="question|answer|blocked|progress|done-claim")
+    body_group = send_p.add_mutually_exclusive_group(required=True)
+    body_group.add_argument("--body", default=None, help="message body text (data, never executed)")
+    body_group.add_argument("--body-file", default=None, help="file holding the message body (UTF-8)")
+    send_p.add_argument("--tip", default=None, help="full 40-hex tip SHA the message refers to")
+    send_p.add_argument("--base", default=None, help="full 40-hex base SHA the message refers to")
+    send_p.add_argument("--reply-to", default=None, help="id of the queued message this answers")
+    send_p.add_argument("--msg-dir", default=None,
+                        help="queue directory (default: <git-common-dir>/jstack/messages)")
+    send_p.add_argument("--runs-dir", default=None,
+                        help="run registry directory (default: <git-common-dir>/jstack/runs)")
+    msg_list_p = msg_sub.add_parser("list", help="list queued messages")
+    msg_list_p.add_argument("--to", default=None); msg_list_p.add_argument("--task", default=None)
+    msg_list_p.add_argument("--unacked", action="store_true")
+    msg_list_p.add_argument("--json", action="store_true")
+    msg_list_p.add_argument("--msg-dir", default=None,
+                            help="queue directory (default: <git-common-dir>/jstack/messages)")
+    msg_show_p = msg_sub.add_parser("show", help="show one queued message (body escaped as JSON)")
+    msg_show_p.add_argument("msg_id"); msg_show_p.add_argument("--json", action="store_true")
+    msg_show_p.add_argument("--msg-dir", default=None)
+    msg_ack_p = msg_sub.add_parser("ack", help="acknowledge a message (idempotent for the same party)")
+    msg_ack_p.add_argument("msg_id"); msg_ack_p.add_argument("--by", required=True,
+                                                              help="acking role or registered run id")
+    msg_ack_p.add_argument("--msg-dir", default=None)
+    msg_ack_p.add_argument("--runs-dir", default=None)
     heartbeat.add_parsers(sub)
     args = parser.parse_args(_join_dash_float_values(
         list(argv) if argv is not None else sys.argv[1:]))
@@ -1177,6 +1216,18 @@ def main(argv=None):
     if args.command == "lock":
         import machinelock  # lazy: pinned copies without machinelock.py never reach this branch
         return machinelock.dispatch_lock(args, default_plan=args.plan)
+    if args.command == "msg":
+        import messages  # lazy: pinned copies without messages.py never reach this branch
+        graph = None
+        if args.msg_command == "send":
+            # Read-only load to check the task: msg never saves the plan,
+            # so this branch runs before the plan-lock path below.
+            try:
+                _text, graph = load_plan(args.plan)
+            except PlanError as exc:
+                print("error: %s" % exc)
+                return 1
+        return messages.dispatch_msg(args, graph, git_repo_for(args.plan, args.repo), args.plan)
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:
