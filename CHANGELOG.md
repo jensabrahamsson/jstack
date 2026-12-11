@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+- **Machine-wide heavy-work lock (T4).**
+  - `jstack lock acquire|show|release` serialises heavy tests and GPU
+    work across all jstack projects on one machine: one heavy job at
+    a time per machine, not per repo. The holder record (project,
+    run_id, pid, pid start time where capturable, label, acquisition
+    time) lives at `~/.local/share/jstack/heavy-lock.json`.
+  - Check-and-take, check-and-release and stale cleanup run in one
+    critical section under a guard flock, so racing processes cannot
+    both take the lock or lose an update. A second acquire waits up
+    to `--timeout`, then refuses naming the holder.
+  - A dead holder is replaced only after the pid probe and the
+    acquisition-time check both prove it dead, or after a recorded
+    process start time proves the pid was reused; a live or unknown
+    holder is never replaced and a corrupt record is never silently
+    overwritten. Release is only as the recorded holder. No lock
+    command touches any plan file. The CLI never records its own
+    short-lived pid by default.
+
 ### Fixed
 - **Projects registry and machine-wide cockpit review round 2:**
   - Registry registration and unregistration now hold one advisory

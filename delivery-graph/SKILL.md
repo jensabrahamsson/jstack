@@ -134,6 +134,9 @@ from the repo root).
 | `jstack project register [PLAN] [--name NAME]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
 | `jstack project list [--json]` | List registered projects; broken entries are flagged and counted, never fatal |
 | `jstack project unregister ID` | Remove one project by registry id (writes the registry file only; unknown id exits 1) |
+| `jstack lock acquire [--project NAME] [--run-id ID] [--pid N] [--label TEXT] [--timeout SECONDS]` | Take the machine-wide heavy-work lock (below): one heavy job per machine, not per repo. Waits up to `--timeout`, then refuses with exit 1 naming the holder |
+| `jstack lock show [--json]` | Show the current lock holder and its honest liveness (`live`/`dead`/`unknown`/`corrupt`); read-only, creates nothing |
+| `jstack lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; a wrong identity exits 1 and removes nothing |
 | `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit ever writes |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
@@ -184,6 +187,45 @@ moves no task, and declared context is not observed context. The
 heartbeat never writes the registry. Unknown task, role or vendor, a
 base that is not a full 40-hex SHA, or a refused declared file exits 1
 and writes no file.
+
+**Machine-wide heavy-work lock.** `jstack lock` serialises heavy
+tests, GPU work and similar heavy jobs across every jstack project
+on the machine — one heavy job at a time on the whole machine, not
+per repo. The holder record lives at
+`~/.local/share/jstack/heavy-lock.json` (override the directory
+with `--lock-dir`): the holder's project, `run_id`, pid, the pid's
+process start time where it can be captured, an optional label,
+and the acquisition time. Each check-and-take, check-and-release
+and stale cleanup runs in one critical section under an advisory
+flock on the sibling guard file `.heavy.guard`; waiting happens
+outside that guard, and the guard is never nested. `acquire`
+records no pid unless `--pid` is passed, because the acquiring CLI
+process exits at once while the heavy job keeps running under
+another pid; library callers holding the lock in-process
+(`machinelock.heavy_lock`) record their own pid. `show` prints the
+same holder line a cockpit can render. A second acquire waits up
+to `--timeout` seconds, then refuses with exit 1 naming the holder
+(project, run, pid, since when). A holder is replaced only after
+it is provably dead: the pid probe says the pid is gone and the
+recorded acquisition time is a provable past timestamp, or the
+pid is alive but its current process start time provably differs
+from the recorded one (pid reuse, so the original holder is gone).
+A live holder is never replaced, a holder whose liveness is
+`unknown` (no pid recorded, unprovable time or start time) is
+never treated as stale, and a corrupt holder record is never
+silently overwritten — the operator removes that one file by hand.
+Where no start time is recorded or observable, pid reuse is not
+excluded and the holder line says so in words; `live` is never
+proof that the original process is running. Release is only as
+the holder: the recorded `run_id` when present, otherwise the
+recorded pid (plus its start time when both sides know it); a
+reused pid does not inherit the holder's rights. No `lock` command
+reads or writes any plan file or takes the plan lock, and holding
+the lock moves no task. This lock enforces no time-of-day rule:
+the operator's no-GPU window (21:30–07:00) is not in the T4 spec
+and stays an open question, as do the cockpit lamp for the holder
+line and any `nice`/RAM wiring, which belong to the jobs that
+acquire the lock rather than to the lock itself.
 
 **Cockpit.** `jstack cockpit` serves one read-only page for this
 project at `http://127.0.0.1:7654/` (override with `--port`; never use
@@ -329,7 +371,7 @@ Start a ready task next to others only when every row holds:
 | Dependencies | Every blocker is merged into its base | Wait |
 | Write scope | No overlap with any running task | Serialize, or merge the two tasks |
 | Shared artifacts | No lockfile, migration number, generated fixture, snapshot, checksum, changelog or registry that a running task also touches | One task owns the artifact, or the coordinator writes it at integration |
-| Machine | Its tests can wait behind the machine-wide heavy-job lock (§4) | Fewer builders. Parallel builders still test one at a time |
+| Machine | Its tests can wait behind the machine-wide heavy-work lock (`jstack lock`) | Fewer builders. Parallel builders still test one at a time |
 | Routing and review | The recorded AI routing and quota allow it, and you can review each branch when it reports | Queue it |
 
 Two or three builders at once is a practical ceiling. More branches than
