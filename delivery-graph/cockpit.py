@@ -1415,12 +1415,46 @@ def warning_lights(snapshot):
                                "%.0f percent remaining in the tightest group" % (frac * 100)))
 
     mandate = snapshot.get("mandate") or {}
-    # v1 stays grey until C3 provides a validated machine-readable
-    # mandate: a non-empty graph mandate object alone never turns
-    # this lamp green, and its `until` is not parsed as a mandate.
-    lamps.append(_lamp("mandate", "unknown", "Mandat",
-                       "no validated machine-readable mandate in v1 (grey until C3); "
-                       "heartbeat expiry shown separately, not as the mandate"))
+    # Real since T6, but only a snapshot that carries a *validated*
+    # mandate (`valid` true, built by _mandate_snapshot from
+    # jstack_cli.mandate_info) can move this lamp. A bare mandate
+    # object or a lone `mandate_until` string stays grey unknown:
+    # its value was never validated against the graph shape.
+    hb_effective = (snapshot.get("heartbeat") or {}).get("effective_until")
+    hb_text = ("heartbeat expiry %s is separate" % hb_effective if hb_effective
+               else "heartbeat expiry, if any, is separate")
+    if mandate.get("valid") is not True:
+        if mandate.get("present") or mandate.get("graph_object_present"):
+            detail = ("mandate object invalid or unvalidated - unknown; %s, "
+                      "not as the mandate" % hb_text)
+        else:
+            detail = ("no machine-readable mandate in graph - unknown (grey); "
+                      "%s, not as the mandate" % hb_text)
+        lamps.append(_lamp("mandate", "unknown", "Mandat", detail))
+    else:
+        until_dt = _parse_iso(mandate.get("until") or mandate.get("mandate_until"))
+        if until_dt is None:
+            lamps.append(_lamp("mandate", "unknown", "Mandat",
+                               "mandate until unparseable - unknown; %s" % hb_text))
+        else:
+            until_text = mandate.get("until") or mandate.get("mandate_until")
+            remaining = (until_dt - _resolve_now(snapshot.get("generated_at"))).total_seconds()
+            if remaining <= 0 or mandate.get("expired"):
+                lamps.append(_lamp(
+                    "mandate", "red", "Mandat",
+                    "MANDATE EXPIRED at %s (mandate end); %s" % (until_text, hb_text)))
+            elif remaining <= 24 * 3600 or mandate.get("near_expiry"):
+                lamps.append(_lamp(
+                    "mandate", "amber", "Mandat",
+                    "warning: mandate near expiry, ends at %s (mandate end); %s"
+                    % (until_text, hb_text)))
+            else:
+                lamps.append(_lamp(
+                    "mandate", "green", "Mandat",
+                    "mandate valid until %s; delivery_boundary %s; "
+                    "advance_allowed %s (mandate end); %s"
+                    % (until_text, mandate.get("delivery_boundary") or "not stated",
+                       mandate.get("advance_allowed"), hb_text)))
     return lamps
 
 
@@ -1710,6 +1744,64 @@ class Collector:
         }
 
 
+def _mandate_snapshot(graph, moment):
+    """Snapshot mandate section from the validated graph mandate (T6).
+
+    Absent stays grey unknown; a present but invalid object stays
+    unknown with its validation errors named. The mandate end is
+    never filled from the heartbeat record, and plan text such as
+    `delivery_boundary` is carried as data for the page's escaper.
+    """
+    cli = _cli()
+    raw = graph.get("mandate") if isinstance(graph, dict) else None
+    present = isinstance(graph, dict) and "mandate" in graph
+    if cli is not None and hasattr(cli, "mandate_info"):
+        info = cli.mandate_info(graph, moment)
+    else:
+        info = {"valid": False, "state": "invalid" if present else "absent",
+                "errors": ["jstack_cli mandate validation unavailable"],
+                "until": None, "delivery_boundary": None,
+                "advance_allowed": None, "seconds_remaining": None,
+                "expired": False, "near_expiry": False}
+    valid = bool(info.get("valid"))
+    until = _clean_str(info.get("until"))
+    boundary = _clean_str(info.get("delivery_boundary"))
+    advance = info.get("advance_allowed") if isinstance(
+        info.get("advance_allowed"), bool) else None
+    if not present:
+        note = ("no machine-readable mandate in graph (grey unknown); "
+                "the heartbeat expiry shown separately is not the mandate")
+    elif not valid:
+        note = ("mandate object invalid: %s; heartbeat expiry, if any, is "
+                "separate and is not the mandate"
+                % "; ".join(str(e) for e in info.get("errors") or ["unvalidated"]))
+    elif info.get("state") == "expired":
+        note = ("MANDATE EXPIRED at %s (mandate end); heartbeat expiry, if "
+                "any, is separate" % until)
+    elif info.get("state") == "near_expiry":
+        note = ("mandate near expiry: ends at %s within 24 hours (mandate "
+                "end); heartbeat expiry is separate" % until)
+    else:
+        note = ("mandate until %s; heartbeat expiry, if any, is separate "
+                "and is not the mandate end" % until)
+    return {
+        "present": present,
+        "valid": valid,
+        "machine_readable": valid,
+        "graph_object_present": bool(isinstance(raw, dict) and raw),
+        "state": "absent" if not present else info.get("state") or "invalid",
+        "until": until,
+        "mandate_until": until,
+        "delivery_boundary": boundary,
+        "advance_allowed": advance,
+        "expired": bool(info.get("expired")),
+        "near_expiry": bool(info.get("near_expiry")),
+        "seconds_remaining": info.get("seconds_remaining"),
+        "errors": [str(e) for e in info.get("errors") or []],
+        "note": note,
+    }
+
+
 def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
                     runs_error, git, git_error, heartbeat, quota, moment,
                     collector, refresh):
@@ -1764,7 +1856,6 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
                 "proposed_command": _clean_str(item.get("proposed_command")),
                 "note": _clean_str(item.get("note")),
             })
-    mandate_rec = graph.get("mandate") if isinstance(graph.get("mandate"), dict) else {}
     snapshot = {
         "v": 1,
         "generated_at": _iso(moment),
@@ -1787,14 +1878,7 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
         "plan_error": plan_error,
         "git_available": bool((git or {}).get("available")),
         "git_error": git_error,
-        "mandate": {
-            "machine_readable": False,
-            "graph_object_present": bool(mandate_rec),
-            "mandate_until": _clean_str(mandate_rec.get("until") or mandate_rec.get("mandate_until")),
-            "note": "no validated machine-readable mandate in v1 (grey until C3); "
-                    "a graph mandate object is not parsed as a mandate, and the shown "
-                    "time is the heartbeat expiry, not the mandate",
-        },
+        "mandate": _mandate_snapshot(graph, moment),
         "validation_errors": validation,
         "warnings": {"size": size_warns, "review_rounds": round_warns,
                      "restart": restart_warns},
@@ -1881,9 +1965,14 @@ def _broken_project_snapshot(entry, quota, moment):
         "plan_error": "broken project entry: %s" % (entry.get("error") or "malformed"),
         "git_available": False,
         "git_error": "broken project entry",
-        "mandate": {"machine_readable": False, "graph_object_present": False,
-                    "mandate_until": None,
-                    "note": "no validated machine-readable mandate in v1 (grey until C3)"},
+        "mandate": {"present": False, "valid": False, "machine_readable": False,
+                    "graph_object_present": False, "state": "absent",
+                    "until": None, "mandate_until": None,
+                    "delivery_boundary": None, "advance_allowed": None,
+                    "expired": False, "near_expiry": False,
+                    "seconds_remaining": None, "errors": [],
+                    "note": "no machine-readable mandate (grey unknown); "
+                            "broken project entry"},
         "validation_errors": [], "warnings": {"size": [], "review_rounds": [],
                                                "restart": []},
         "frontier": [], "tasks": [], "runs": [], "runs_corrupt": 0,
@@ -2265,9 +2354,10 @@ function lampHtml(l){ return '<span class="lamp '+l.level+'" title="'+esc(l.deta
   '</span><span class="nm">'+esc(l.label)+'</span><span class="lvl">'+LWORD[l.level]+"</span></span>"; }
 function toast(msg){ toastEl.textContent=msg; toastEl.classList.add("show"); clearTimeout(toast._t); toast._t=setTimeout(()=>toastEl.classList.remove("show"),4200); }
 /* Instrument gauge: semicircular SVG arc. pct=null renders an honest "okänt" dial. */
-function gauge(pct, label, sub, valueText){
+function gauge(pct, label, sub, valueText, level){
   const r=52, c=Math.PI*r, shown = pct==null ? 0 : Math.max(0,Math.min(100,pct));
-  const col = pct==null ? "#3a4654" : (pct>=95 ? "#f87171" : pct>=80 ? "#fbbf24" : "#5fd4e6");
+  const lvlCol = {red:"#f87171", amber:"#fbbf24", green:"#4ade80", unknown:"#3a4654"};
+  const col = lvlCol[level] || (pct==null ? "#3a4654" : (pct>=95 ? "#f87171" : pct>=80 ? "#fbbf24" : "#5fd4e6"));
   let ticks=""; for(let i=0;i<=10;i++){ const a=Math.PI*(1-i/10), x1=70+62*Math.cos(a), y1=66-62*Math.sin(a), x2=70+56*Math.cos(a), y2=66-56*Math.sin(a);
     ticks += '<line x1="'+x1.toFixed(1)+'" y1="'+y1.toFixed(1)+'" x2="'+x2.toFixed(1)+'" y2="'+y2.toFixed(1)+'" stroke="#46586b" stroke-width="1"/>'; }
   const na = Math.PI*(1-shown/100), nx=70+44*Math.cos(na), ny=66-44*Math.sin(na);
@@ -2320,10 +2410,22 @@ function quotaGauges(p){
     gauge(null,"Claude-kvot","inget lokalt usage-kommando — okänt, inte noll","okänt") +
     gauge(null,"Codex-kvot","inget lokalt usage-kommando; kostnad mäts separat (openai-usage)","okänt");
 }
+function mandateGauge(p){
+  const m=p.mandate||{};
+  if(!m.valid || !m.until) return gauge(null,"Mandat — dagar kvar","inget giltigt maskinläsbart mandat i grafen — okänt (grått); heartbeatens slut visas separat och är inte mandatets slut","okänt","unknown");
+  const leftMs = new Date(m.until)-new Date(p.generated_at);
+  const days = Math.ceil(leftMs/86400000);
+  const pct = Math.max(0,Math.min(100,days));
+  const lvl = m.expired ? "red" : (m.near_expiry ? "amber" : "green");
+  const val = m.expired ? "MANDATE EXPIRED" : (days+" dagar");
+  const sub = "fram till mandatets slut "+fmtTime(m.until)+" · leveransgräns: "+(m.delivery_boundary||"ej angiven")+" · advance_allowed: "+(m.advance_allowed==null?"okänt":(m.advance_allowed?"ja":"nej"))+" · heartbeatens slut är separat";
+  return gauge(pct,"Mandat — dagar kvar",sub,val,lvl);
+}
 function panelAutopilot(p){
   const hb=p.heartbeat||{};
   if(!hb.installed) return '<section class="panel span7"><header><h2>Schema och autopilot</h2><span class="src">heartbeat.json</span></header>' +
     '<div class="notice">□ Ingen heartbeat är installerad för detta projekt. Autopilotläget är därför <strong>okänt</strong>, inte avstängt med säkerhet.</div>' +
+    '<div class="gauges mt8">'+mandateGauge(p)+'</div>' +
     '<p class="faint">'+esc(p.mandate.note)+"</p></section>";
   const ticks = (hb.recent_ticks||[]).map(t=>{ const bad = typeof t.exit==="number" && t.exit!==0;
     return '<div class="tick'+(bad?" bad":"")+'" title="'+esc((t.at||"")+" — "+(t.outcome||""))+'"><span>'+esc(String(t.at||"").slice(11,16))+"</span></div>"; }).join("");
@@ -2335,13 +2437,16 @@ function panelAutopilot(p){
     "<dt>Intervall</dt><dd>"+(hb.interval_seconds? (hb.interval_seconds/60)+" min" : "okänt")+"</dd>" +
     "<dt>Senaste tick</dt><dd>"+(hb.last_tick? fmtTime(hb.last_tick.at)+" · "+esc(hb.last_tick.outcome||"")+" · exit "+esc(String(hb.last_tick.exit??"okänt")) : "okänt")+"</dd>" +
     "<dt>Nästa tick (ungefär)</dt><dd>"+fmtTime(hb.next_tick_approx)+"</dd>" +
-    "<dt>Effektivt slut</dt><dd>"+fmtTime(hb.effective_until)+"</dd>" +
+    "<dt>Effektivt slut (heartbeat)</dt><dd>"+fmtTime(hb.effective_until)+"</dd>" +
+    "<dt>Mandatets slut</dt><dd>"+((p.mandate&&p.mandate.valid)? fmtTime(p.mandate.until) : "okänt")+"</dd>" +
+    "<dt>Leveransgräns (mandat)</dt><dd>"+esc((p.mandate&&p.mandate.delivery_boundary)||"okänt")+"</dd>" +
+    "<dt>advance_allowed (mandat)</dt><dd>"+((p.mandate&&p.mandate.advance_allowed!=null)? (p.mandate.advance_allowed?"ja":"nej") : "okänt")+"</dd>" +
     "<dt>Schemaläggare laddad</dt><dd>"+(hb.scheduler_loaded==null?"okänt":hb.scheduler_loaded?"ja":"nej")+"</dd>" +
     "<dt>Sessionslås</dt><dd>"+(hb.session_live==null?"okänt":hb.session_live?"levande koordinatorssession":"inget levande")+"</dd>" +
     "<dt>Pågående tick</dt><dd>"+(hb.run_lock_pid? "pid "+hb.run_lock_pid : "nej")+"</dd></dl>" +
     '<h3 class="mt14">Körschema — senaste tick</h3><div class="sched">'+ticks+next+'</div><p class="faint mt16">Streckad stapel är nästa ungefärliga tick. Enbart tickens fält visas (tid, utfall, exit, SHA, läge) — aldrig logginnehåll i övrigt. Heartbeaten startar aldrig cockpiten och skriver aldrig i registret.</p></div>' +
-    '<div class="side210">'+gauge(leftPct==null?null:Math.min(100,leftPct),"Autopilot — dagar kvar*","fram till heartbeatens slut "+fmtTime(hb.effective_until), leftPct==null?"okänt":leftPct+" dagar") +
-    '<p class="faint">* Detta är <strong>heartbeatens</strong> giltighet, inte mandatets. '+esc(p.mandate.note)+"</p>" +
+    '<div class="side210">'+mandateGauge(p)+gauge(leftPct==null?null:Math.min(100,leftPct),"Autopilot — dagar kvar*","fram till heartbeatens slut "+fmtTime(hb.effective_until), leftPct==null?"okänt":leftPct+" dagar") +
+    '<p class="faint">* Detta är <strong>heartbeatens</strong> giltighet, inte mandatets. Mandatmätaren ovan visar mandatets slut; de två sluten är skiljda i text och värde. '+esc(p.mandate.note)+"</p>" +
     (hb.last_run_out? '<p class="faint">last-run.out visas inte som innehåll i v1, bara storlek ('+hb.last_run_out.bytes+' byte) och ändringstid.</p>' : "") + "</div></div></section>";
 }
 function leverHtml(r){

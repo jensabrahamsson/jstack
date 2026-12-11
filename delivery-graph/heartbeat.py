@@ -504,6 +504,28 @@ UNENFORCED = {"agy": "`agy --mode plan` is best effort, not a documented sandbox
                        "the sandbox) may play a part. The heartbeat has no other boundary for codex."}
 
 
+def mandate_install_error(graph, when, until_text):
+    """Refusal text when a heartbeat end passes the mandate end, else None.
+
+    The two ends are named separately in every message, so a heartbeat
+    expiry can never be read as the mandate end (T6-AC3). An invalid
+    mandate object also refuses: its end is unknown, so no heartbeat end
+    can be shown to stay inside it. Absent mandate: no constraint.
+    """
+    jc = _jc()
+    errors = jc.mandate_errors(graph) if hasattr(jc, "mandate_errors") else []
+    if errors:
+        return ("plan mandate is invalid (%s); refusing heartbeat install "
+                "until its mandate end is known" % "; ".join(errors))
+    info = jc.mandate_info(graph) if hasattr(jc, "mandate_info") else {}
+    mandate_until = info.get("until_dt") if info else None
+    if mandate_until is not None and when > mandate_until:
+        return ("heartbeat --until %s is after mandate until %s; refusing "
+                "install (heartbeat end must not pass the mandate end)"
+                % (until_text, info.get("until") or mandate_until.isoformat()))
+    return None
+
+
 def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
             allow_unenforced=False):
     interval = parse_interval(every)
@@ -513,6 +535,9 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
     if when <= ctx.now():
         raise HeartbeatError("--until %s is already in the past" % until)
     _, graph = _jc().load_plan(plan)  # the plan must exist and hold a graph block
+    mandate_refusal = mandate_install_error(graph, when, until)
+    if mandate_refusal:
+        raise HeartbeatError(mandate_refusal)  # before any write, dry-run included
     agent_bin = ctx.which(agent)
     if not agent_bin and not dry_run:
         raise HeartbeatError("agent %r not found on PATH; install it first" % agent)
@@ -536,11 +561,20 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
     if dry_run:
         _print_dry_run(ctx, spec)
         return 0
+    def record_heartbeat(g):
+        # Re-checked under the plan lock, inside _update_graph's
+        # read-through-write section, so a mandate shortened since the
+        # first check still refuses before the plan is saved.
+        refusal = mandate_install_error(g, when, until)
+        if refusal:
+            raise HeartbeatError(refusal)
+        g["heartbeat"] = _record_of(spec)
+
     if _is_installed(ctx, spec):
         old = _load_config(spec["state_dir"]) or {}
         if all(old.get(k) == spec[k] for k in SAME_KEYS):
             print("already installed: %s (same configuration; nothing changed)" % spec["label"])
-            _update_graph(plan, lambda g: g.setdefault("heartbeat", _record_of(spec)))
+            _update_graph(plan, record_heartbeat)
             return 0
         print("already installed with a different configuration: updating %s" % spec["label"])
         _remove_job(ctx, spec)
@@ -562,7 +596,11 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
             _remove_job(ctx, spec)  # roll back: a retry must not see a phantom install
             raise HeartbeatError("%s failed (rc=%s): %s; rolled back"
                                  % (shlex.join(cmd), rc, out.strip()))
-    _update_graph(plan, lambda g: g.__setitem__("heartbeat", _record_of(spec)))
+    try:
+        _update_graph(plan, record_heartbeat)
+    except HeartbeatError:
+        _remove_job(ctx, spec)  # mandate moved under us: roll back, plan untouched
+        raise
     print("installed %s (every %ds until %s); wrapper %s" % (spec["label"], interval, until, spec["wrapper"]))
     return 0
 
