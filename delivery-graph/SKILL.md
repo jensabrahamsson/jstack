@@ -232,16 +232,22 @@ serves newline-delimited JSON-RPC 2.0 on stdio: `initialize`, `ping`,
 `tools/list` and `tools/call`, with notifications ignored (never
 answered). It is a thin adapter with no logic of its own: each tool
 call runs the equivalent CLI argv through `jstack_cli.main` and
-returns its stdout as MCP text content, so the MCP text and the CLI
-text are identical for the same input, and a failing read returns the
-same text with `isError: true`. Only read tools exist —
+returns its combined stdout plus stderr as MCP text content, so the
+MCP text and the CLI text are identical for the same input, and a
+failing read returns the same text with `isError: true`. Only read tools exist —
 `jstack_validate`, `jstack_ready`, `jstack_status`, `jstack_check`,
 `jstack_run_list`, `jstack_run_show`, `jstack_project_list`,
 `jstack_msg_list`, `jstack_msg_show` — and no write tool exists at
 any role: a write attempt (for example `jstack_transition`) is an
 unknown-tool JSON-RPC error (`-32602`) and writes nothing. The role
 is fixed at server start from `--role` and is never read from a tool
-call (a `role` argument is refused as unknown); an unknown role
+call (a `role` argument is refused as unknown); the same holds for
+the runs directory, message queue directory and projects registry
+file, which are operator choices at server start (`--runs-dir`,
+`--msg-dir`, `--registry`) and are never accepted as tool arguments
+(`runs_dir`, `msg_dir` and `registry` tool arguments are refused as
+unknown), so a caller cannot steer a read outside the
+operator-chosen scope; an unknown role
 falls back to the read role, which changes nothing because the tool
 set is read-only either way. There is no network transport, the
 heartbeat never uses the server, the server holds no lock between

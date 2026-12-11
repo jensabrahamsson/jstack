@@ -9,10 +9,12 @@ import contextlib
 import io
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -84,7 +86,8 @@ class McpClient:
     """A real subprocess stdio client for the MCP server."""
 
     def __init__(self, plan, role="read", home=None, via_cli=False,
-                 extra_env=None):
+                 extra_env=None, runs_dir=None, msg_dir=None,
+                 registry=None):
         env = dict(os.environ)
         if home:
             env["HOME"] = home
@@ -96,6 +99,13 @@ class McpClient:
             argv = [sys.executable, SERVER, "--plan", plan]
         if role is not None:
             argv += ["--role", role]
+        # Path overrides are operator choices at server start only.
+        if runs_dir is not None:
+            argv += ["--runs-dir", runs_dir]
+        if msg_dir is not None:
+            argv += ["--msg-dir", msg_dir]
+        if registry is not None:
+            argv += ["--registry", registry]
         self.proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=env)
@@ -105,7 +115,10 @@ class McpClient:
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
-            self.proc.wait(timeout=10)
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
         finally:
             if self.proc.poll() is None:
                 self.proc.kill()
@@ -125,13 +138,37 @@ class McpClient:
     def send(self, obj):
         self.send_raw(json.dumps(obj) + "\n")
 
-    def read_response(self):
+    def read_line(self):
         line = self.proc.stdout.readline()
         if not line:
             raise AssertionError(
                 "server closed stdout (stderr: %s)"
                 % self.proc.stderr.read().decode("utf-8", "replace"))
-        return json.loads(line.decode("utf-8"))
+        return line
+
+    def read_response(self):
+        return json.loads(self.read_line().decode("utf-8"))
+
+    def read_response_with_timeout(self, timeout=5.0):
+        """One response line, or AssertionError after ``timeout`` sec.
+
+        Used where a broken server would block forever (a FIFO), so
+        the test fails fast instead of hanging.
+        """
+        fd = self.proc.stdout.fileno()
+        deadline = time.time() + timeout
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise AssertionError(
+                    "no response within %.1fs (server may be blocked)"
+                    % timeout)
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if ready:
+                return self.read_response()
+            raise AssertionError(
+                "no response within %.1fs (server may be blocked)"
+                % timeout)
 
     def request(self, method, params=None):
         self.next_id += 1
@@ -243,7 +280,8 @@ class McpServerTests(unittest.TestCase):
         run_id = self.seed_run()
         registry = self.seed_project_registry()
         msg_id = self.seed_message(run_id)
-        client = self.client()
+        # The registry override is an operator choice at server start.
+        client = self.client(registry=registry)
         client.request("initialize", {})
 
         cases = [
@@ -255,9 +293,9 @@ class McpServerTests(unittest.TestCase):
             ("jstack_run_list", {"json": True}, ["run", "list", "--json"]),
             ("jstack_run_show", {"run_id": run_id},
              ["run", "show", run_id]),
-            ("jstack_project_list", {"registry": registry},
+            ("jstack_project_list", {},
              ["project", "list", "--registry", registry]),
-            ("jstack_project_list", {"registry": registry, "json": True},
+            ("jstack_project_list", {"json": True},
              ["project", "list", "--json", "--registry", registry]),
             ("jstack_msg_list", {}, ["msg", "list"]),
             ("jstack_msg_list", {"to": "coordinator"},
@@ -455,6 +493,248 @@ class McpServerTests(unittest.TestCase):
                                 ("jstack_ready", {})):
             response = client.call(name, arguments)
             self.assertNotIn(secret, json.dumps(response))
+
+    def assert_ping_alive(self, client):
+        response = client.request("ping")
+        self.assertEqual(response["result"], {})
+
+    def test_ac1_real_cli_subprocess_matches_mcp_text(self):
+        # One parity case against a real CLI subprocess (not the
+        # in-process capture), including stderr in the compared text.
+        client = self.client()
+        response = client.call("jstack_validate")
+        env = dict(os.environ)
+        env["HOME"] = self.home
+        proc = subprocess.run(
+            [sys.executable, CLI, "--plan", self.plan, "validate"],
+            capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(client.tool_text(response),
+                         proc.stdout + proc.stderr)
+        self.assertEqual(response["result"]["isError"],
+                         proc.returncode != 0)
+
+    # Round 2, M1: lone surrogates and NaN/Infinity must never crash
+    # the server or produce invalid JSON output.
+    def test_m1_lone_surrogates_never_crash_server(self):
+        client = self.client()
+        probes = [
+            ({"jsonrpc": "2.0", "id": 9001, "method": "\ud800"}, -32601),
+            ({"jsonrpc": "2.0", "id": "\ud800", "method": "ping"}, None),
+            ({"jsonrpc": "2.0", "id": 9003, "method": "tools/call",
+              "params": {"name": "\ud800tool", "arguments": {}}}, -32602),
+            ({"jsonrpc": "2.0", "id": 9004, "method": "initialize",
+              "params": {"protocolVersion": "\ud800"}}, None),
+            ({"jsonrpc": "2.0", "id": 9005, "method": "tools/call",
+              "params": {"name": "jstack_check",
+                         "arguments": {"task": "\ud800"}}}, None),
+        ]
+        for obj, expected_code in probes:
+            with self.subTest(obj=obj.get("method")):
+                client.send_raw(
+                    json.dumps(obj, ensure_ascii=True) + "\n")
+                response = client.read_response()
+                if obj["method"] == "initialize":
+                    self.assertEqual(
+                        response["result"]["protocolVersion"],
+                        mcp_server.DEFAULT_PROTOCOL)
+                elif expected_code is None:
+                    self.assertIn("result", response)
+                else:
+                    self.assertEqual(response["error"]["code"],
+                                     expected_code)
+                self.assert_ping_alive(client)
+
+    def test_m1_nan_and_infinity_rejected_never_echoed(self):
+        client = self.client()
+        lines = [
+            '{"jsonrpc":"2.0","id":NaN,"method":"ping"}\n',
+            '{"jsonrpc":"2.0","id":Infinity,"method":"ping"}\n',
+            '{"jsonrpc":"2.0","id":-Infinity,"method":"ping"}\n',
+            '{"jsonrpc":"2.0","id":1e999,"method":"ping"}\n',
+            '{"jsonrpc":"2.0","id":9105,"method":"tools/call",'
+            '"params":{"name":"jstack_check",'
+            '"arguments":{"task":NaN}}}\n',
+        ]
+        for line in lines:
+            with self.subTest(line=line[:40]):
+                client.send_raw(line)
+                raw = client.read_line()
+                self.assertNotIn(b"NaN", raw)
+                self.assertNotIn(b"Infinity", raw)
+                response = json.loads(raw.decode("utf-8"))
+                self.assertIn(response["error"]["code"],
+                              (-32700, -32600))
+                self.assert_ping_alive(client)
+
+    def test_m1_invalid_id_forms_are32600_with_null_id(self):
+        client = self.client()
+        for id_literal in ("true", '{"a": 1}', "[1, 2]"):
+            with self.subTest(id=id_literal):
+                client.send_raw(
+                    '{"jsonrpc":"2.0","id":%s,"method":"ping"}\n'
+                    % id_literal)
+                response = client.read_response()
+                self.assertEqual(response["error"]["code"], -32600)
+                self.assertIsNone(response["id"])
+                self.assert_ping_alive(client)
+
+    # Round 2, M2: deeply nested JSON is a parse error, not a crash.
+    def test_m2_deep_nesting_is_parse_error_and_server_survives(self):
+        client = self.client()
+        client.send_raw("[" * 10000 + "]" * 10000 + "\n")
+        response = client.read_response()
+        self.assertEqual(response["error"]["code"], -32700)
+        self.assert_ping_alive(client)
+        client.send_raw(
+            '{"jsonrpc":"2.0","id":' + "[" * 5000 + "]" * 5000
+            + ',"method":"ping"}\n')
+        response = client.read_response()
+        self.assertEqual(response["error"]["code"], -32700)
+        self.assert_ping_alive(client)
+
+    # Round 2, M3: per-call path arguments are refused entirely, so
+    # a caller cannot read outside the operator-chosen scope or hang
+    # the server with a FIFO. Server-start overrides still work.
+    def test_m3_per_call_path_arguments_refused(self):
+        external = os.path.join(self.dir, "external")
+        os.makedirs(external)
+        ext_runs = os.path.join(external, "runs")
+        code, text = run_cli(
+            "--plan", self.plan, "run", "register", "--task", "T1",
+            "--role", "builder", "--vendor", "claude",
+            "--model", "external-marker-model", "--branch", "feat/x",
+            "--base", self.head, "--runs-dir", ext_runs)
+        self.assertEqual(code, 0, text)
+        ext_run_id = text.split()[0].split(":")[0]
+        ext_msg_dir = os.path.join(external, "messages")
+        ext_msg = messages.new_message(
+            "T1", "builder", ext_run_id, "coordinator", "question",
+            "external-marker-body")
+        messages.write_message(ext_msg_dir, ext_msg)
+        ext_registry = os.path.join(external, "projects.json")
+        code, text = run_cli(
+            "--plan", self.plan, "project", "register", self.plan,
+            "--registry", ext_registry)
+        self.assertEqual(code, 0, text)
+
+        client = self.client()
+        for tool in client.tools():
+            props = set(tool["inputSchema"]["properties"])
+            self.assertTrue(
+                props.isdisjoint({"runs_dir", "msg_dir", "registry"}),
+                (tool["name"], props))
+        cases = [
+            ("jstack_run_list", {"runs_dir": ext_runs},
+             "external-marker-model"),
+            ("jstack_run_show",
+             {"run_id": ext_run_id, "runs_dir": ext_runs},
+             "external-marker-model"),
+            ("jstack_msg_list", {"msg_dir": ext_msg_dir},
+             "external-marker-body"),
+            ("jstack_msg_show",
+             {"msg_id": ext_msg["id"], "msg_dir": ext_msg_dir},
+             "external-marker-body"),
+            ("jstack_project_list", {"registry": ext_registry},
+             ext_registry),
+            ("jstack_run_list",
+             {"runs_dir": "~/external-marker-runs"},
+             "external-marker"),
+            ("jstack_project_list",
+             {"registry": "~/external-marker-projects.json"},
+             "external-marker"),
+        ]
+        for name, arguments, marker in cases:
+            with self.subTest(tool=name, args=arguments):
+                response = client.call(name, arguments)
+                self.assertEqual(response["error"]["code"], -32602,
+                                 response)
+                self.assertIn("unknown argument",
+                              response["error"]["message"])
+                self.assertNotIn(marker, json.dumps(response))
+        self.assert_ping_alive(client)
+
+        fifo = os.path.join(external, "registry-fifo")
+        os.mkfifo(fifo)
+        client.send({"jsonrpc": "2.0", "id": 777001,
+                     "method": "tools/call",
+                     "params": {"name": "jstack_project_list",
+                                "arguments": {"registry": fifo}}})
+        response = client.read_response_with_timeout(timeout=5.0)
+        self.assertEqual(response["id"], 777001)
+        self.assertEqual(response["error"]["code"], -32602)
+        # The server never blocked: a later ping still answers.
+        self.assert_ping_alive(client)
+
+        # The same paths chosen by the operator at server start work.
+        operator = self.client(runs_dir=ext_runs, msg_dir=ext_msg_dir,
+                               registry=ext_registry)
+        response = operator.call("jstack_run_list")
+        code, cli_text = run_cli(
+            "--plan", self.plan, "run", "list", "--runs-dir", ext_runs)
+        self.assertEqual(operator.tool_text(response), cli_text)
+        self.assertIn(ext_run_id, cli_text)
+        response = operator.call("jstack_run_list", {"json": True})
+        code, cli_text = run_cli(
+            "--plan", self.plan, "run", "list", "--json",
+            "--runs-dir", ext_runs)
+        self.assertEqual(operator.tool_text(response), cli_text)
+        self.assertIn("external-marker-model", cli_text)
+        response = operator.call("jstack_msg_list")
+        code, cli_text = run_cli(
+            "--plan", self.plan, "msg", "list", "--msg-dir", ext_msg_dir)
+        self.assertEqual(operator.tool_text(response), cli_text)
+        response = operator.call("jstack_project_list")
+        code, cli_text = run_cli(
+            "--plan", self.plan, "project", "list",
+            "--registry", ext_registry)
+        self.assertEqual(operator.tool_text(response), cli_text)
+
+    # Round 2, m1: a message with no id never gets a reply, even when
+    # it is malformed in some other way.
+    def test_m1_malformed_notification_gets_no_reply(self):
+        client = self.client()
+        client.send({"jsonrpc": "1.0", "method": "ping"})
+        client.send({"jsonrpc": "2.0"})
+        client.send({"method": "tools/list"})
+        # If any line above produced a response, this would read it
+        # instead of the ping answer (and the id would not match).
+        self.assert_ping_alive(client)
+
+    # Round 2, m2: initialize negotiates from the supported set; an
+    # unsupported client version gets the default, never an echo.
+    def test_m2_initialize_negotiates_protocol_version(self):
+        client = self.client()
+        result = client.request("initialize", {
+            "protocolVersion": "2099-99-99"})["result"]
+        self.assertEqual(result["protocolVersion"],
+                         mcp_server.DEFAULT_PROTOCOL)
+        result = client.request("initialize", {
+            "protocolVersion": "2024-11-05"})["result"]
+        self.assertEqual(result["protocolVersion"], "2024-11-05")
+        result = client.request("initialize", {})["result"]
+        self.assertEqual(result["protocolVersion"],
+                         mcp_server.DEFAULT_PROTOCOL)
+
+    # Round 2, m3: the line bound measures content bytes, excluding
+    # the newline, so exactly 1 MiB of content is accepted.
+    def test_m3_exact_line_bound_excludes_newline(self):
+        client = self.client()
+        base = '{"jsonrpc":"2.0","id":424242,"method":"ping"}'
+        content = base + " " * (mcp_server.MAX_LINE_BYTES - len(base))
+        self.assertEqual(len(content.encode("utf-8")),
+                         mcp_server.MAX_LINE_BYTES)
+        client.send_raw(content + "\n")
+        response = client.read_response()
+        self.assertEqual(response["id"], 424242)
+        self.assertEqual(response["result"], {})
+        base2 = '{"jsonrpc":"2.0","id":424243,"method":"ping"}'
+        content2 = base2 + " " * (mcp_server.MAX_LINE_BYTES + 1
+                                  - len(base2))
+        client.send_raw(content2 + "\n")
+        response = client.read_response()
+        self.assertEqual(response["error"]["code"], -32600)
+        self.assertIn("too large", response["error"]["message"])
+        self.assert_ping_alive(client)
 
     def test_normalize_role_unit(self):
         self.assertEqual(mcp_server.normalize_role("bogus"), "read")

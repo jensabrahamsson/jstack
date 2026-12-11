@@ -13,7 +13,12 @@ Read tools only. No write tool exists at any role: ``validate``,
 listings/shows, and the message queue listings/shows. The role is
 fixed at server start (``--role`` on the command line, never a tool
 argument); an unknown role falls back to the read role. Because no
-write tool is ever registered, the role cannot elevate anything.
+write tool is ever registered, the role cannot elevate anything. The
+same holds for path overrides: the runs directory, message queue
+directory and projects registry file are chosen by the operator at
+server start (``--runs-dir`` / ``--msg-dir`` / ``--registry``) and
+are never accepted as tool arguments, so a caller cannot steer a
+read outside the operator-chosen scope.
 
 Results are MCP text content. Nothing here reads environment values,
 so no secret can reach a result. The server holds no lock between
@@ -25,6 +30,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import sys
 
 try:
@@ -37,7 +43,14 @@ except ImportError:  # pragma: no cover - run as a script by path
 SERVER_NAME = "jstack"
 SERVER_VERSION = "1.0.0"
 DEFAULT_PROTOCOL = "2024-11-05"
+# The only protocol version this server speaks. ``initialize`` returns
+# it unless the client asked for a version in this set (negotiation
+# never echoes an unsupported client version back).
+SUPPORTED_PROTOCOLS = frozenset((DEFAULT_PROTOCOL,))
 MAX_LINE_BYTES = 1024 * 1024
+# JSON nesting bound enforced before parsing, so deeply nested input
+# is a parse error instead of a RecursionError in the parser.
+MAX_JSON_DEPTH = 100
 READ_ROLE = "read"
 
 # Roles follow the profiles (agents.PROFILES) and the registries
@@ -93,10 +106,13 @@ ARG_SPECS = {
     "json": ("boolean", False),
     "live": ("boolean", False),
     "unacked": ("boolean", False),
-    "runs_dir": ("string", False),
-    "msg_dir": ("string", False),
-    "registry": ("string", False),
 }
+
+# Path overrides (runs directory, message queue directory, projects
+# registry file) are operator choices made at server start via argv
+# flags (--runs-dir / --msg-dir / --registry), never tool arguments:
+# a caller-supplied path would let a tool call read records from any
+# directory the caller names, outside the operator-chosen scope.
 
 TOOLS = [
     {
@@ -130,9 +146,8 @@ TOOLS = [
             "task": _string("only runs for this task"),
             "live": _boolean("only live runs"),
             "json": _boolean("emit JSON like the CLI --json flag"),
-            "runs_dir": _string("registry directory (default: <git-common-dir>/jstack/runs)"),
         }),
-        "args": ("task", "live", "json", "runs_dir"),
+        "args": ("task", "live", "json"),
     },
     {
         "name": "jstack_run_show",
@@ -140,18 +155,16 @@ TOOLS = [
         "inputSchema": _schema({
             "run_id": _string("run id to show"),
             "json": _boolean("emit JSON like the CLI --json flag"),
-            "runs_dir": _string("registry directory (default: <git-common-dir>/jstack/runs)"),
         }, ("run_id",)),
-        "args": ("run_id", "json", "runs_dir"),
+        "args": ("run_id", "json"),
     },
     {
         "name": "jstack_project_list",
         "description": "List registered projects (same output as `jstack project list`).",
         "inputSchema": _schema({
             "json": _boolean("emit JSON like the CLI --json flag"),
-            "registry": _string("registry file (default: ~/.local/share/jstack/projects.json)"),
         }),
-        "args": ("json", "registry"),
+        "args": ("json",),
     },
     {
         "name": "jstack_msg_list",
@@ -161,9 +174,8 @@ TOOLS = [
             "task": _string("only messages for this task"),
             "unacked": _boolean("only unacknowledged messages"),
             "json": _boolean("emit JSON like the CLI --json flag"),
-            "msg_dir": _string("queue directory (default: <git-common-dir>/jstack/messages)"),
         }),
-        "args": ("to", "task", "unacked", "json", "msg_dir"),
+        "args": ("to", "task", "unacked", "json"),
     },
     {
         "name": "jstack_msg_show",
@@ -171,9 +183,8 @@ TOOLS = [
         "inputSchema": _schema({
             "msg_id": _string("message id to show"),
             "json": _boolean("emit JSON like the CLI --json flag"),
-            "msg_dir": _string("queue directory (default: <git-common-dir>/jstack/messages)"),
         }, ("msg_id",)),
-        "args": ("msg_id", "json", "msg_dir"),
+        "args": ("msg_id", "json"),
     },
 ]
 
@@ -214,8 +225,13 @@ def validate_arguments(tool, arguments):
     return None
 
 
-def build_cli_argv(tool_name, arguments, plan_path, repo):
-    """The exact CLI argv for one validated read tool call."""
+def build_cli_argv(tool_name, arguments, plan_path, repo, runs_dir=None,
+                   msg_dir=None, registry=None):
+    """The exact CLI argv for one validated read tool call.
+
+    ``runs_dir`` / ``msg_dir`` / ``registry`` come only from the
+    server-start flags (operator choice), never from tool arguments.
+    """
     argv = ["--plan", plan_path]
     if repo:
         argv += ["--repo", repo]
@@ -236,20 +252,20 @@ def build_cli_argv(tool_name, arguments, plan_path, repo):
             argv += ["--live"]
         if args.get("json"):
             argv += ["--json"]
-        if args.get("runs_dir"):
-            argv += ["--runs-dir", args["runs_dir"]]
+        if runs_dir:
+            argv += ["--runs-dir", runs_dir]
     elif tool_name == "jstack_run_show":
         argv += ["run", "show", args["run_id"]]
         if args.get("json"):
             argv += ["--json"]
-        if args.get("runs_dir"):
-            argv += ["--runs-dir", args["runs_dir"]]
+        if runs_dir:
+            argv += ["--runs-dir", runs_dir]
     elif tool_name == "jstack_project_list":
         argv += ["project", "list"]
         if args.get("json"):
             argv += ["--json"]
-        if args.get("registry"):
-            argv += ["--registry", args["registry"]]
+        if registry:
+            argv += ["--registry", registry]
     elif tool_name == "jstack_msg_list":
         argv += ["msg", "list"]
         if args.get("to"):
@@ -260,14 +276,14 @@ def build_cli_argv(tool_name, arguments, plan_path, repo):
             argv += ["--unacked"]
         if args.get("json"):
             argv += ["--json"]
-        if args.get("msg_dir"):
-            argv += ["--msg-dir", args["msg_dir"]]
+        if msg_dir:
+            argv += ["--msg-dir", msg_dir]
     elif tool_name == "jstack_msg_show":
         argv += ["msg", "show", args["msg_id"]]
         if args.get("json"):
             argv += ["--json"]
-        if args.get("msg_dir"):
-            argv += ["--msg-dir", args["msg_dir"]]
+        if msg_dir:
+            argv += ["--msg-dir", msg_dir]
     return argv
 
 
@@ -300,25 +316,54 @@ def _error(request_id, code, message):
             "error": {"code": code, "message": message}}
 
 
-def handle_request(request, plan_path, repo, role):
+def _valid_id(value):
+    """A JSON-RPC id: a string, a finite number or null (never bool)."""
+    if value is None or isinstance(value, str):
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
+def _safe_id(request):
+    if isinstance(request, dict) and "id" in request \
+            and _valid_id(request["id"]):
+        return request["id"]
+    return None
+
+
+def handle_request(request, plan_path, repo, role, runs_dir=None,
+                   msg_dir=None, registry=None):
     """Handle one parsed JSON-RPC message; None means no response."""
     if not isinstance(request, dict):
         return _error(None, -32600, "invalid request: message must be an object")
+    if "id" not in request:
+        # Notification: decided first, so a message with no id never
+        # gets a reply, even when it is malformed in some other way.
+        return None
+    if not _valid_id(request.get("id")):
+        return _error(None, -32600,
+                      "invalid request: id must be a string, a finite "
+                      "number or null")
+    request_id = request.get("id")
     if request.get("jsonrpc") != "2.0":
-        return _error(request.get("id"), -32600,
+        return _error(request_id, -32600,
                       "invalid request: jsonrpc must be \"2.0\"")
     method = request.get("method")
     if not isinstance(method, str) or not method:
-        return _error(request.get("id"), -32600,
+        return _error(request_id, -32600,
                       "invalid request: method must be a non-empty string")
-    if "id" not in request:
-        return None  # notification: never answered, whatever the method
-    request_id = request.get("id")
     params = request.get("params")
     if method == "initialize":
+        # Negotiate from the supported set; an unsupported client
+        # version gets our default, never an echo of its own value.
         protocol = DEFAULT_PROTOCOL
-        if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str) \
-                and params["protocolVersion"]:
+        if isinstance(params, dict) \
+                and params.get("protocolVersion") in SUPPORTED_PROTOCOLS:
             protocol = params["protocolVersion"]
         return _result(request_id, {
             "protocolVersion": protocol,
@@ -334,11 +379,14 @@ def handle_request(request, plan_path, repo, role):
                   "inputSchema": t["inputSchema"]} for t in TOOLS]
         return _result(request_id, {"tools": tools})
     if method == "tools/call":
-        return _call_tool(request_id, params, plan_path, repo)
+        return _call_tool(request_id, params, plan_path, repo,
+                          runs_dir=runs_dir, msg_dir=msg_dir,
+                          registry=registry)
     return _error(request_id, -32601, "method not found: %s" % method)
 
 
-def _call_tool(request_id, params, plan_path, repo):
+def _call_tool(request_id, params, plan_path, repo, runs_dir=None,
+               msg_dir=None, registry=None):
     if not isinstance(params, dict):
         return _error(request_id, -32602, "invalid params: tools/call needs an object")
     name = params.get("name")
@@ -356,7 +404,9 @@ def _call_tool(request_id, params, plan_path, repo):
     if problem:
         return _error(request_id, -32602, "invalid params: %s" % problem)
     try:
-        code, text = run_cli(build_cli_argv(name, arguments or {}, plan_path, repo))
+        code, text = run_cli(build_cli_argv(
+            name, arguments or {}, plan_path, repo, runs_dir=runs_dir,
+            msg_dir=msg_dir, registry=registry))
     except Exception:
         return _error(request_id, -32603, "internal error running tool %s" % name)
     result = {
@@ -367,67 +417,167 @@ def _call_tool(request_id, params, plan_path, repo):
 
 
 def _write_response(outstream, response):
-    line = json.dumps(response, ensure_ascii=False) + "\n"
+    """Write one response line, whatever the response contains.
+
+    ``ensure_ascii=True`` escapes lone surrogates (and all non-ASCII),
+    so encoding can never raise UnicodeEncodeError, and
+    ``allow_nan=False`` makes NaN/Infinity unrepresentable. A response
+    that still cannot be encoded falls back to a sanitized internal
+    error with a null id.
+    """
     try:
-        outstream.write(line.encode("utf-8"))
+        line = json.dumps(response, ensure_ascii=True,
+                          allow_nan=False) + "\n"
+    except (ValueError, TypeError, RecursionError):
+        line = json.dumps(_error(None, -32603, "internal error"),
+                          ensure_ascii=True) + "\n"
+    data = line.encode("utf-8")
+    try:
+        outstream.write(data)
     except TypeError:
         outstream.write(line)
     outstream.flush()
 
 
-def serve(plan_path="PLAN.md", repo=None, role=None, instream=None, outstream=None):
+def _reject_constant(value):
+    raise ValueError("non-standard JSON constant: %s" % value)
+
+
+def _parse_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite JSON number: %s" % text)
+    return value
+
+
+def _check_depth(text, limit=MAX_JSON_DEPTH):
+    """Raise ValueError when brackets nest deeper than ``limit``.
+
+    Brackets inside strings do not count. Runs before the parser, so
+    deeply nested input never reaches the recursive JSON parser.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                raise ValueError("JSON nesting too deep")
+        elif char in "]}":
+            depth -= 1
+    return text
+
+
+def _parse_request(text):
+    _check_depth(text)
+    return json.loads(text, parse_constant=_reject_constant,
+                      parse_float=_parse_float)
+
+
+def _readline_bytes(instream, limit):
+    chunk = instream.readline(limit)
+    if isinstance(chunk, str):
+        chunk = chunk.encode("utf-8", "surrogatepass")
+    return chunk
+
+
+def _send(outstream, response):
+    """Write a response; False only when the output pipe is gone."""
+    try:
+        _write_response(outstream, response)
+    except (BrokenPipeError, OSError):
+        return False
+    except Exception:
+        try:
+            _write_response(outstream,
+                            _error(None, -32603, "internal error"))
+        except Exception:
+            return False
+    return True
+
+
+def serve(plan_path="PLAN.md", repo=None, role=None, runs_dir=None,
+          msg_dir=None, registry=None, instream=None, outstream=None):
     """Serve newline-delimited JSON-RPC on stdin/stdout until EOF.
 
-    The input line size is bounded by MAX_LINE_BYTES. An oversized
-    line is drained to its newline and answered with one structured
-    error, so the next line is read cleanly. Returns 0 at EOF.
+    The input line size is bounded by MAX_LINE_BYTES content bytes,
+    excluding the newline. An oversized line is drained to its
+    newline and answered with one structured error, so the next line
+    is read cleanly. Each request is wrapped in a catch-all: any
+    unexpected failure becomes a sanitized -32603 and the server
+    stays alive. Returns 0 at EOF.
     """
     role = normalize_role(role)
     if instream is None:
         instream = getattr(sys.stdin, "buffer", sys.stdin)
     if outstream is None:
         outstream = getattr(sys.stdout, "buffer", sys.stdout)
+    read_cap = MAX_LINE_BYTES + 2  # content + CRLF, one readline
     while True:
-        chunk = instream.readline(MAX_LINE_BYTES + 1)
+        chunk = _readline_bytes(instream, read_cap)
         if not chunk:
             return 0
-        if isinstance(chunk, str):
-            chunk = chunk.encode("utf-8")
-        oversized = len(chunk) > MAX_LINE_BYTES
-        line = chunk.rstrip(b"\r\n")
-        if oversized or not chunk.endswith(b"\n"):
-            # A chunk without a newline is either a final line at EOF
-            # (short enough to process) or one piece of an oversized
-            # line (drain the rest before answering).
-            while not chunk.endswith(b"\n"):
-                more = instream.readline(MAX_LINE_BYTES + 1)
-                if not more:
-                    break
-                if isinstance(more, str):
-                    more = more.encode("utf-8")
-                chunk = more
-                if len(more) > MAX_LINE_BYTES:
-                    oversized = True
-            if oversized:
-                _write_response(outstream, _error(
-                    None, -32600, "invalid request: line too large"))
-                continue
-            line = chunk.rstrip(b"\r\n")
+        pieces = [chunk]
+        total = len(chunk)
+        # A chunk that fills the cap without a newline is one piece
+        # of a longer line: drain to its newline, keeping only the
+        # total length (content past the bound is never stored).
+        while not chunk.endswith(b"\n") and total >= read_cap:
+            chunk = _readline_bytes(instream, read_cap)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total <= read_cap:
+                pieces.append(chunk)
+        raw = b"".join(pieces) if total <= read_cap else b""
+        content_len = total
+        if raw.endswith(b"\n"):
+            content_len -= 1
+            if raw.endswith(b"\r\n"):
+                content_len -= 1
+        elif raw.endswith(b"\r"):
+            content_len -= 1
+        if content_len > MAX_LINE_BYTES:
+            if not _send(outstream, _error(
+                    None, -32600, "invalid request: line too large")):
+                return 0
+            continue
+        line = raw.rstrip(b"\r\n")
         if not line.strip():
             continue
         try:
             text = line.decode("utf-8")
         except UnicodeDecodeError:
-            _write_response(outstream, _error(None, -32700, "parse error"))
+            if not _send(outstream, _error(None, -32700, "parse error")):
+                return 0
             continue
         try:
-            request = json.loads(text)
-        except ValueError:
-            _write_response(outstream, _error(None, -32700, "parse error"))
+            request = _parse_request(text)
+        except (ValueError, RecursionError):
+            if not _send(outstream, _error(None, -32700, "parse error")):
+                return 0
             continue
-        response = handle_request(request, plan_path, repo, role)
-        if response is not None:
-            _write_response(outstream, response)
+        try:
+            response = handle_request(
+                request, plan_path, repo, role, runs_dir=runs_dir,
+                msg_dir=msg_dir, registry=registry)
+            if response is not None \
+                    and not _send(outstream, response):
+                return 0
+        except Exception:
+            if not _send(outstream, _error(
+                    _safe_id(request), -32603, "internal error")):
+                return 0
 
 
 def main(argv=None):
@@ -441,8 +591,22 @@ def main(argv=None):
     parser.add_argument("--role", default=None,
                         help="server-start role (never set by tool calls; "
                              "unknown gives the read role)")
+    parser.add_argument("--runs-dir", default=None,
+                        help="run registry directory chosen by the "
+                             "operator (never a tool argument; default: "
+                             "<git-common-dir>/jstack/runs)")
+    parser.add_argument("--msg-dir", default=None,
+                        help="message queue directory chosen by the "
+                             "operator (never a tool argument; default: "
+                             "<git-common-dir>/jstack/messages)")
+    parser.add_argument("--registry", default=None,
+                        help="projects registry file chosen by the "
+                             "operator (never a tool argument; default: "
+                             "~/.local/share/jstack/projects.json)")
     args = parser.parse_args(argv)
-    return serve(plan_path=args.plan, repo=args.repo, role=args.role)
+    return serve(plan_path=args.plan, repo=args.repo, role=args.role,
+                 runs_dir=args.runs_dir, msg_dir=args.msg_dir,
+                 registry=args.registry)
 
 
 if __name__ == "__main__":

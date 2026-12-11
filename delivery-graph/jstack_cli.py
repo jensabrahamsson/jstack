@@ -2412,6 +2412,12 @@ def main(argv=None):
     mcp_p = sub.add_parser("mcp", help="read-only MCP server over stdio (no write tools, no network)")
     mcp_p.add_argument("--role", default=None,
                        help="server-start role (never set by tool calls; unknown gives the read role)")
+    mcp_p.add_argument("--runs-dir", default=None,
+                       help="run registry directory chosen by the operator (never a tool argument)")
+    mcp_p.add_argument("--msg-dir", default=None,
+                       help="message queue directory chosen by the operator (never a tool argument)")
+    mcp_p.add_argument("--registry", default=None,
+                       help="projects registry file chosen by the operator (never a tool argument)")
     heartbeat.add_parsers(sub)
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     run_verification_cmd = None
@@ -2464,7 +2470,12 @@ def main(argv=None):
         except ImportError as exc:
             print("error: mcp needs mcp_server.py (%s); refusing to serve without it" % exc)
             return 1
-        return mcp_server.serve(plan_path=args.plan, repo=args.repo, role=args.role)
+        serve_kwargs = {}
+        for flag in ("runs_dir", "msg_dir", "registry"):
+            if getattr(args, flag, None) is not None:
+                serve_kwargs[flag] = getattr(args, flag)
+        return mcp_server.serve(plan_path=args.plan, repo=args.repo,
+                                role=args.role, **serve_kwargs)
     if args.command == "run-verification":
         # Machine lock outermost, plan lock inside it: the whole check,
         # the command run, the revision capture and the plan write
