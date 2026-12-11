@@ -1059,18 +1059,25 @@ class StartCommand(TempDir):
         plan = write_plan(self.dir, graph(task("T1"), **kw))
         return repo, base, plan
 
-    def start(self, plan, repo, base, branch="feat/t1", wt="/tmp/wt-t1"):
-        return run_cli("--plan", plan, "--repo", repo, "start", "T1",
-                       "--branch", branch, "--base", base, "--worktree", wt)
+    def start(self, plan, repo, base, branch="feat/t1", wt="/tmp/wt-t1", create=False):
+        argv = ["--plan", plan, "--repo", repo, "start", "T1",
+                "--branch", branch, "--base", base, "--worktree", wt]
+        if create:
+            argv.append("--create")
+        return run_cli(*argv)
 
     def test_start_records_fields_and_moves_to_in_progress(self):
+        # T9: without --create the worktree and branch must really exist
+        # on the base, so the fixture now creates them for real.
         repo, base, plan = self.plan_repo()
-        code, _ = self.start(plan, repo, base)
+        wt = os.path.join(self.dir, "wt-t1")
+        git(repo, "worktree", "add", "-q", "-b", "feat/t1", wt, base)
+        code, _ = self.start(plan, repo, base, wt=wt)
         self.assertEqual(code, 0)
         _, g = jc.load_plan(plan)
         t = g["tasks"][0]
         self.assertEqual((t["status"], t["branch"], t["base_sha"], t["worktree"]),
-                         ("in_progress", "feat/t1", base, "/tmp/wt-t1"))
+                         ("in_progress", "feat/t1", base, wt))
 
     def test_start_refuses_short_sha_and_writes_nothing(self):
         repo, base, plan = self.plan_repo()
@@ -1116,7 +1123,204 @@ class StartCommand(TempDir):
         code, out = self.start(plan, repo, old)
         self.assertEqual(code, 1)
         self.assertIn("T0", out)
-        self.assertEqual(self.start(plan, repo, landing)[0], 0)
+        # T9: the successful retry needs a real worktree on the landing base.
+        wt = os.path.join(self.dir, "wt-t1")
+        git(repo, "worktree", "add", "-q", "-b", "feat/t1", wt, landing)
+        self.assertEqual(self.start(plan, repo, landing, wt=wt)[0], 0)
+
+
+class StartCreate(TempDir):
+    """T9: start --create creates and proves branch+worktree under the plan
+    lock; without --create both must already exist on the given base."""
+
+    def plan_repo(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        plan = write_plan(self.dir, graph(task("T1")))
+        return repo, base, plan
+
+    def wt_path(self, name="wt-t1"):
+        return os.path.join(self.dir, name)
+
+    def branch_exists(self, repo, branch):
+        proc = subprocess.run(["git", "-C", repo, "rev-parse", "--verify",
+                               "refs/heads/%s^{commit}" % branch],
+                              capture_output=True, text=True)
+        return proc.returncode == 0
+
+    def start(self, plan, repo, base, wt, branch="feat/t1", create=True):
+        argv = ["--plan", plan, "--repo", repo, "start", "T1",
+                "--branch", branch, "--base", base, "--worktree", wt]
+        if create:
+            argv.append("--create")
+        return run_cli(*argv)
+
+    def register_run(self, plan, repo, base, wt, pid=None):
+        argv = ["--plan", plan, "--repo", repo, "run", "register",
+                "--task", "T1", "--role", "builder", "--vendor", "local",
+                "--model", "m", "--worktree", wt, "--branch", "feat/t1",
+                "--base", base]
+        if pid is not None:
+            argv += ["--pid", str(pid)]
+        code, out = run_cli(*argv)
+        self.assertEqual(code, 0, out)
+        return out.split(":")[0].strip()
+
+    def test_create_makes_real_worktree_on_base_and_records_it(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.isdir(wt))
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), base)
+        self.assertEqual(git(wt, "rev-parse", "--abbrev-ref", "HEAD"), "feat/t1")
+        self.assertIn(os.path.realpath(wt),
+                      [os.path.realpath(w["path"]) for w in jc.worktrees(repo) if w.get("path")])
+        _, g = jc.load_plan(plan)
+        t = g["tasks"][0]
+        self.assertEqual((t["status"], t["branch"], t["base_sha"], t["worktree"]),
+                         ("in_progress", "feat/t1", base, wt))
+
+    def test_create_with_relative_worktree_resolves_against_repo(self):
+        repo, base, plan = self.plan_repo()
+        code, out = self.start(plan, repo, base, "wt-rel")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.isdir(os.path.join(repo, "wt-rel")))
+        _, g = jc.load_plan(plan)
+        self.assertEqual(g["tasks"][0]["worktree"], "wt-rel")
+
+    def test_double_start_same_path_refused_before_writing(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        self.assertEqual(self.start(plan, repo, base, wt)[0], 0)
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(open(plan).read(), before)
+        self.assertEqual(git(wt, "rev-parse", "HEAD"), base)
+
+    def test_create_refuses_existing_path_and_writes_nothing(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        os.makedirs(wt)
+        with open(os.path.join(wt, "sentinel.txt"), "w") as handle:
+            handle.write("keep\n")
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(open(plan).read(), before)
+        self.assertEqual(open(os.path.join(wt, "sentinel.txt")).read(), "keep\n")
+        self.assertFalse(self.branch_exists(repo, "feat/t1"))
+
+    def test_create_refuses_existing_branch_and_creates_nothing(self):
+        repo, base, plan = self.plan_repo()
+        git(repo, "branch", "feat/t1", base)
+        wt = self.wt_path()
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 1, out)
+        self.assertIn("already exists", out)
+        self.assertEqual(open(plan).read(), before)
+        self.assertFalse(os.path.exists(wt))
+
+    def test_create_refuses_flag_like_and_invalid_names(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        before = open(plan).read()
+        for branch in ("feat/../escape", "feat t1", "feat/t1.lock"):
+            code, out = self.start(plan, repo, base, wt, branch=branch)
+            self.assertEqual(code, 1, (branch, out))
+        code, out = run_cli("--plan", plan, "--repo", repo, "start", "T1",
+                            "--branch=-x", "--base", base, "--worktree", wt, "--create")
+        self.assertEqual(code, 1, out)
+        code, out = run_cli("--plan", plan, "--repo", repo, "start", "T1",
+                            "--branch", "feat/t1", "--base", base,
+                            "--worktree=-x", "--create")
+        self.assertEqual(code, 1, out)
+        code, out = self.start(plan, repo, base, repo)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(open(plan).read(), before)
+        self.assertFalse(os.path.exists(wt))
+        self.assertFalse(self.branch_exists(repo, "feat/t1"))
+
+    def test_prove_mode_refuses_nonexistent_worktree(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base, wt, create=False)
+        self.assertEqual(code, 1, out)
+        self.assertIn("worktree", out)
+        self.assertEqual(open(plan).read(), before)
+        self.assertFalse(self.branch_exists(repo, "feat/t1"))
+
+    def test_prove_mode_refuses_worktree_holding_other_branch(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        git(repo, "worktree", "add", "-q", "-b", "feat/other", wt, base)
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base, wt, create=False)
+        self.assertEqual(code, 1, out)
+        self.assertIn("feat/other", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_prove_mode_refuses_branch_head_not_at_base(self):
+        repo, base, plan = self.plan_repo()
+        with open(os.path.join(repo, "f.txt"), "a") as handle:
+            handle.write("second\n")
+        git(repo, "commit", "-q", "-am", "second")
+        newer = git(repo, "rev-parse", "main")
+        wt = self.wt_path()
+        git(repo, "worktree", "add", "-q", "-b", "feat/t1", wt, newer)
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base, wt, create=False)
+        self.assertEqual(code, 1, out)
+        self.assertIn("not at base", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_create_rolls_back_when_plan_write_fails(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        before = open(plan).read()
+        with unittest.mock.patch.object(jc, "save_plan",
+                                        side_effect=OSError("disk full")):
+            code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(open(plan).read(), before)
+        self.assertFalse(os.path.exists(wt))
+        self.assertFalse(self.branch_exists(repo, "feat/t1"))
+        self.assertNotIn(os.path.realpath(wt),
+                         [os.path.realpath(w["path"]) for w in jc.worktrees(repo)
+                          if w.get("path")])
+
+    def test_live_run_at_worktree_blocks_start_until_finished(self):
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+            repo, base, plan = self.plan_repo()
+            wt = self.wt_path()
+            run_id = self.register_run(plan, repo, base, wt, pid=os.getpid())
+            before = open(plan).read()
+            code, out = self.start(plan, repo, base, wt)
+            self.assertEqual(code, 1, out)
+            self.assertIn("live run", out)
+            self.assertEqual(open(plan).read(), before)
+            self.assertFalse(os.path.exists(wt))
+            self.assertFalse(self.branch_exists(repo, "feat/t1"))
+            code, out = run_cli("--plan", plan, "--repo", repo, "run", "finish",
+                                run_id, "--exit-code", "0")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.start(plan, repo, base, wt)[0], 0)
+
+    def test_run_without_pid_is_unknown_and_does_not_block(self):
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+            repo, base, plan = self.plan_repo()
+            wt = self.wt_path()
+            self.register_run(plan, repo, base, wt, pid=None)
+            code, out = self.start(plan, repo, base, wt)
+            self.assertEqual(code, 0, out)
+            self.assertTrue(os.path.isdir(wt))
 
 
 class PerTaskIntegration(TempDir):

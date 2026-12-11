@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- **`start --create`: proven branch and worktree (T9).**
+  - `jstack start ... --create` runs `git worktree add -b <branch> -- <worktree> <base>` under the plan lock, writes the plan only after the creation succeeds, and rolls the creation back (worktree removed, branch deleted) when the plan write fails. An existing worktree path or branch is refused before anything is written, so a double start on the same path writes nothing.
+  - Without `--create`, `start` proves the given worktree is a registered worktree of the repo, holds the given branch, and that the branch head is exactly the given base. Branch names and worktree paths are validated first (dash-leading values refused, invalid ref names refused, `--` used for the worktree path), and relative worktree paths resolve against the repo.
+  - Both modes refuse a worktree that has a live run in the T1 run registry (`runs.run_liveness`, never a pid alone); finished and unknown-liveness runs do not block.
 - **Agent profiles compiled to vendor argv (T7).**
   - `delivery-graph/agents.py` compiles each (`observe`, `read`,
     `review`, `build`) x (`claude`, `codex`, `muse`, `agy`) pair to an
