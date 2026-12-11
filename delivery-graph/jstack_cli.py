@@ -1317,6 +1317,26 @@ def main(argv=None):
                                                               help="acking role or registered run id")
     msg_ack_p.add_argument("--msg-dir", default=None)
     msg_ack_p.add_argument("--runs-dir", default=None)
+    # Agent profiles (agents.py): parser registration only here, imported
+    # lazily in the dispatch branch below. Compiling a profile writes
+    # nothing and never loads the plan, so this branch runs before any
+    # plan-lock path.
+    agent_p = sub.add_parser("agent", help="agent profiles: compile a profile+vendor pair to an exact argv, or refuse it (unproven until T8 live probes; never touches the plan)")
+    agent_sub = agent_p.add_subparsers(dest="agent_command", required=True)
+    argv_p = agent_sub.add_parser("argv", help="print the exact argv for one profile+vendor pair, or refuse with exit 1")
+    argv_p.add_argument("--profile", required=True, help="observe|read|review|build")
+    argv_p.add_argument("--vendor", required=True, help="claude|codex|muse|agy")
+    argv_p.add_argument("--binary", default=None, help="absolute vendor binary path (default: resolved once from PATH to an absolute path)")
+    argv_p.add_argument("--prompt", default=None, help="prompt argument to embed (default: <prompt>)")
+    argv_p.add_argument("--worktree", default=None, help="worktree the run is rooted in (default: current directory)")
+    argv_p.add_argument("--model", default=None)
+    argv_p.add_argument("--allow-commit", action="store_true", help="build only: explicitly permit writing the shared .git to commit on the own branch")
+    argv_p.add_argument("--test-command", action="append", default=[], help="named test command for review/build (repeatable)")
+    argv_p.add_argument("--state-dir", default=None, help="claude observe: heartbeat state dir for the sandbox deny list")
+    argv_p.add_argument("--log", default=None, help="claude observe: heartbeat log path (the one file it may edit)")
+    argv_p.add_argument("--settings", default=None, help="claude observe: settings file instead of the inline heartbeat settings JSON")
+    argv_p.add_argument("--json", action="store_true", dest="as_json")
+    agent_sub.add_parser("profiles", help="list every profile+vendor pair as compiled argv or a refusal reason")
     heartbeat.add_parsers(sub)
     args = parser.parse_args(_join_dash_float_values(
         list(argv) if argv is not None else sys.argv[1:]))
@@ -1351,6 +1371,9 @@ def main(argv=None):
                 print("error: %s" % exc)
                 return 1
         return messages.dispatch_msg(args, graph, git_repo_for(args.plan, args.repo), args.plan)
+    if args.command == "agent":
+        import agents  # lazy: pinned copies without agents.py never reach this branch
+        return agents.dispatch_agent(args)
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:
