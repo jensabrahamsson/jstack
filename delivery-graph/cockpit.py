@@ -22,9 +22,13 @@ own, shown as "okänt" (grey), never as 0 and never as green.
 
 Security shape: bind the literal ``127.0.0.1`` only, ``GET``/``HEAD``
 only (anything else is 405), a strict ``Host`` check, no CORS, a
-``default-src 'self'`` content policy, no external resources, and
-exactly three paths: ``/``, ``/api/snapshot.json`` and ``/healthz``.
-No request path is ever turned into a filesystem path.
+``default-src 'self'`` content policy (nonce for the page's own
+inline style and script), no external resources, and an exact path
+allowlist: ``/``, ``/api/snapshot.json`` and ``/healthz`` for one
+project, plus — in machine-wide mode (``cockpit --all``) —
+``/api/overview.json`` and ``/p/<registry-id>/`` with its
+``/p/<registry-id>/api/snapshot.json``. No request path is ever
+turned into a filesystem path: a project id is only a registry key.
 
 Collectors take an injectable ``runner`` and clock so tests never run
 real vendor commands, never touch the network beyond an ephemeral
@@ -1488,7 +1492,8 @@ class Collector:
 
     def __init__(self, plan, repo=None, runs_dir=None, home=None,
                  runner=None, now=None, git_ttl=GIT_TTL_SECONDS,
-                 quota_ttl=QUOTA_TTL_SECONDS, pid_alive=None):
+                 quota_ttl=QUOTA_TTL_SECONDS, pid_alive=None,
+                 quota_cache=None, quota_lock=None, git_lock=None):
         self.plan_path = os.path.abspath(plan) if plan else None
         # Resolve the repo and the runs directory exactly once, here,
         # through the injectable runner (nice + timeout in the default
@@ -1510,7 +1515,13 @@ class Collector:
                             "error": None, "fetched_at": None}
         self._hb_cache = {"sig": None, "data": None, "fetched_at": None}
         self._git_cache = {"data": None, "fetched_at": None, "error": None}
-        self._quota_cache = {"data": None, "fetched_at": None}
+        # Multi-project servers share one quota cache (quota is per
+        # account, fetched once for all projects) and one git lock (git
+        # never runs in parallel bursts across projects).
+        self._quota_cache = quota_cache if quota_cache is not None else \
+            {"data": None, "fetched_at": None}
+        self._quota_lock = quota_lock
+        self._git_lock = git_lock
 
     # -- one-time resolution (through the runner, never per poll) ---------
 
@@ -1623,12 +1634,31 @@ class Collector:
             and (moment - cache["fetched_at"]).total_seconds() < self.git_ttl
         if fresh and not refresh:
             return cache["data"], None
+        if self._git_lock is not None:
+            with self._git_lock:
+                return self._load_git_locked(graph, repo, moment, refresh)
+        return self._load_git_locked(graph, repo, moment, refresh)
+
+    def _load_git_locked(self, graph, repo, moment, refresh=False):
+        cache = self._git_cache
+        # Re-check under the shared lock: another thread may have
+        # collected this project's git while we waited.
+        fresh = cache["data"] is not None and cache["fetched_at"] is not None \
+            and (moment - cache["fetched_at"]).total_seconds() < self.git_ttl
+        if fresh and not refresh:
+            return cache["data"], cache.get("error")
         data = collect_git(graph or {}, repo, runner=self.runner, now=moment)
         error = data.get("error") if isinstance(data, dict) else None
         cache.update({"data": data, "fetched_at": moment, "error": error})
         return data, error
 
     def _load_quota(self, moment):
+        if self._quota_lock is not None:
+            with self._quota_lock:
+                return self._load_quota_locked(moment)
+        return self._load_quota_locked(moment)
+
+    def _load_quota_locked(self, moment):
         cache = self._quota_cache
         fresh = cache["data"] is not None and cache["fetched_at"] is not None \
             and (moment - cache["fetched_at"]).total_seconds() < self.quota_ttl
@@ -1798,6 +1828,268 @@ def collect_snapshot(plan, repo=None, runs_dir=None, runner=None, now=None,
 
 
 # --------------------------------------------------------------------------
+# Machine-wide collector (T3): one server, every registered project
+# --------------------------------------------------------------------------
+
+_LEVEL_RANK = {"green": 0, "ok": 0, "unknown": 1, "amber": 2, "red": 3}
+_LEVEL_WORD = {"green": "GREEN", "ok": "OK", "unknown": "UNKNOWN",
+               "amber": "AMBER", "red": "RED"}
+
+
+def worst_lamp(lamps):
+    """(level, word) of the worst lamp: red over amber over unknown
+    over green. An empty lamp list is unknown, never green."""
+    worst = None
+    for lamp in lamps or []:
+        level = (lamp or {}).get("level")
+        if level in _LEVEL_RANK and (worst is None
+                                     or _LEVEL_RANK[level] > _LEVEL_RANK[worst]):
+            worst = level
+    if worst is None:
+        return "unknown", "UNKNOWN"
+    if worst == "ok":
+        worst = "green"
+    return worst, _LEVEL_WORD.get(worst, "UNKNOWN")
+
+
+def _broken_project_snapshot(entry, quota, moment):
+    """Minimal project snapshot for a malformed registry entry, so
+    clicking its UNKNOWN card shows an honest unknown page."""
+    snapshot = {
+        "v": 1,
+        "generated_at": _iso(moment),
+        "read_only": True,
+        "poll_seconds": POLL_SECONDS,
+        "git_ttl_seconds": GIT_TTL_SECONDS,
+        "quota_ttl_seconds": QUOTA_TTL_SECONDS,
+        "refreshed": False,
+        "mode": "multi",
+        "project_id": entry.get("id"),
+        "project": {"name": entry.get("name") or "unknown",
+                    "id": entry.get("id"),
+                    "plan_path": entry.get("plan_path"), "repo": None,
+                    "repo_head": None, "repo_head_short": None,
+                    "integration_branch": "main", "delivery_branch": "main",
+                    "candidate_sha": None, "candidate_sha_short": None},
+        "plan_error": "broken project entry: %s" % (entry.get("error") or "malformed"),
+        "git_available": False,
+        "git_error": "broken project entry",
+        "mandate": {"machine_readable": False, "graph_object_present": False,
+                    "mandate_until": None,
+                    "note": "no validated machine-readable mandate in v1 (grey until C3)"},
+        "validation_errors": [], "warnings": {"size": [], "review_rounds": [],
+                                               "restart": []},
+        "frontier": [], "tasks": [], "runs": [], "runs_corrupt": 0,
+        "worktrees": [], "heartbeat": {},
+        "quota_shared_note": "quota is per account, not per project; it is never a per-agent cost",
+        "quota": quota, "questions": [], "reserved": [], "blockers": [],
+        "timeline": [], "errors": [], "sources": {},
+    }
+    snapshot["lamps"] = warning_lights(snapshot)
+    return snapshot
+
+
+def _overview_card(entry, snap):
+    fields = {
+        "id": entry.get("id"), "name": entry.get("name") or "unknown",
+        "plan_path": entry.get("plan_path"),
+        "repo_head_short": None, "integration_branch": None,
+        "broken": bool(entry.get("broken")), "error": entry.get("error"),
+        "worst_level": "unknown", "worst_word": "UNKNOWN", "lamps": [],
+        "counts": {"live_runs": 0, "total_runs": 0, "blockers": 0,
+                   "open_questions": 0, "reserved": 0, "done_tasks": 0,
+                   "total_tasks": 0},
+        "frontier": [], "next_tick_approx": None,
+    }
+    if snap is None:
+        return fields
+    project = snap.get("project") or {}
+    fields["repo_head_short"] = project.get("repo_head_short")
+    fields["integration_branch"] = project.get("integration_branch")
+    level, word = worst_lamp(snap.get("lamps"))
+    fields["worst_level"], fields["worst_word"] = level, word
+    fields["lamps"] = snap.get("lamps") or []
+    tasks = snap.get("tasks") or []
+    runs = snap.get("runs") or []
+    fields["counts"] = {
+        "live_runs": sum(1 for r in runs if r.get("liveness") == "live"),
+        "total_runs": len(runs),
+        "blockers": len(snap.get("blockers") or []),
+        "open_questions": sum(1 for q in snap.get("questions") or []
+                              if not q.get("answered")),
+        "reserved": len(snap.get("reserved") or []),
+        "done_tasks": sum(1 for t in tasks if t.get("status") == "done"),
+        "total_tasks": len(tasks),
+    }
+    fields["frontier"] = list(snap.get("frontier") or [])
+    fields["next_tick_approx"] = (snap.get("heartbeat") or {}).get("next_tick_approx")
+    return fields
+
+
+class MultiCollector:
+    """One collector for every project in the machine registry.
+
+    Children are plain ``Collector`` instances (each project's own
+    plan, runs, git and heartbeat caches), created and dropped as the
+    registry file changes. Quota is account-level: all children share
+    one quota cache under one lock, so the vendor quota commands run
+    once per cache window however many projects exist. Git collection
+    is serialised across projects under one shared lock, on top of
+    each project's own git TTL. A broken entry never raises: it
+    becomes an UNKNOWN card here and an unknown page at its URL.
+    """
+
+    def __init__(self, registry=None, home=None, runner=None, now=None,
+                 pid_alive=None, git_ttl=GIT_TTL_SECONDS,
+                 quota_ttl=QUOTA_TTL_SECONDS):
+        import projects as projects_mod
+        self._projects_mod = projects_mod
+        self.registry_file = projects_mod.registry_path(home=home, path=registry)
+        self.home = home or os.path.expanduser("~")
+        self.runner = runner or default_runner
+        self.now = now
+        self.pid_alive = pid_alive
+        self.git_ttl = git_ttl
+        self.quota_ttl = quota_ttl
+        self._lock = threading.RLock()
+        self._collectors = {}
+        self._entries = []
+        self._reg_sig = object()
+        self._reg_error = None
+        self._reg_corrupt = 0
+        self._quota_cache = {"data": None, "fetched_at": None}
+        self._quota_lock = threading.RLock()
+        self._git_lock = threading.RLock()
+
+    # -- registry sync ------------------------------------------------------
+
+    def _sync(self):
+        sig = _file_sig(self.registry_file)
+        with self._lock:
+            if sig == self._reg_sig:
+                return list(self._entries)
+            registry = self._projects_mod.read_registry(path=self.registry_file)
+            self._reg_error = registry.get("error")
+            self._reg_corrupt = registry.get("corrupt") or 0
+            entries = registry.get("projects") or []
+            collectors = {}
+            for entry in entries:
+                if entry.get("broken"):
+                    continue
+                current = self._collectors.get(entry["id"])
+                if current is not None and current.plan_path == \
+                        os.path.abspath(entry["plan_path"]):
+                    collectors[entry["id"]] = current
+                    continue
+                collectors[entry["id"]] = Collector(
+                    entry["plan_path"], repo=entry.get("repo"), home=self.home,
+                    runner=self.runner, now=self.now,
+                    pid_alive=self.pid_alive, git_ttl=self.git_ttl,
+                    quota_ttl=self.quota_ttl, quota_cache=self._quota_cache,
+                    quota_lock=self._quota_lock, git_lock=self._git_lock)
+            self._collectors = collectors
+            self._entries = entries
+            self._reg_sig = sig
+            return list(entries)
+
+    def entries(self):
+        return self._sync()
+
+    def project_ids(self):
+        return [e.get("id") for e in self._sync()]
+
+    def _entry_for(self, project_id):
+        for entry in self._sync():
+            if entry.get("id") == project_id:
+                return entry
+        return None
+
+    def _shared_quota(self, moment):
+        with self._quota_lock:
+            return collect_quota(runner=self.runner, cache=self._quota_cache,
+                                 now=moment)
+
+    # -- snapshots ------------------------------------------------------------
+
+    def snapshot_project(self, project_id, refresh=False):
+        """One project's snapshot by registry id, or None when the id
+        is not in the registry. The id is only ever a registry key:
+        no browser input becomes a filesystem path."""
+        entry = self._entry_for(project_id)
+        if entry is None:
+            return None
+        moment = _resolve_now(self.now)
+        if entry.get("broken"):
+            snap = _broken_project_snapshot(entry, self._shared_quota(moment), moment)
+            snap["project_switcher"] = [
+                {"id": e.get("id"), "name": e.get("name")} for e in self._entries]
+            return snap
+        collector = self._collectors.get(project_id)
+        if collector is None:
+            return None
+        snap = collector.snapshot(refresh=refresh)
+        snap = dict(snap)
+        project = dict(snap.get("project") or {})
+        project["name"] = entry.get("name") or project.get("name")
+        project["id"] = project_id
+        snap["project"] = project
+        snap["mode"] = "multi"
+        snap["project_id"] = project_id
+        snap["project_switcher"] = [
+            {"id": e.get("id"), "name": e.get("name")} for e in self._entries]
+        return snap
+
+    def snapshot(self, refresh=False):
+        """The overview snapshot (handler-compatible name)."""
+        return self.overview(refresh=refresh)
+
+    def overview(self, refresh=False):
+        """Air-traffic-control overview: one card per registered
+        project with its worst lamp. Broken or failing projects
+        become UNKNOWN cards; the overview itself never fails."""
+        moment = _resolve_now(self.now)
+        entries = self._sync()
+        cards, errors, quota = [], [], None
+        for entry in entries:
+            if entry.get("broken"):
+                cards.append(_overview_card(entry, None))
+                continue
+            try:
+                snap = self.snapshot_project(entry["id"], refresh=refresh)
+            except Exception:
+                snap = None
+            if snap is None:
+                broken = dict(entry, broken=True, error="project snapshot failed")
+                cards.append(_overview_card(broken, None))
+                errors.append("project %s snapshot failed" % entry.get("id"))
+                continue
+            if quota is None:
+                quota = snap.get("quota")
+            cards.append(_overview_card(entry, snap))
+        if quota is None:
+            quota = self._shared_quota(moment)
+        if self._reg_error:
+            errors.append(self._reg_error)
+        return {
+            "v": 1,
+            "mode": "overview",
+            "generated_at": _iso(moment),
+            "read_only": True,
+            "poll_seconds": POLL_SECONDS,
+            "git_ttl_seconds": self.git_ttl,
+            "quota_ttl_seconds": self.quota_ttl,
+            "refreshed": bool(refresh),
+            "projects": cards,
+            "quota": quota,
+            "quota_shared_note": "quota is per account, not per project; "
+                                 "it is never a per-agent cost",
+            "registry": {"path": self.registry_file, "corrupt": self._reg_corrupt,
+                         "error": self._reg_error},
+            "errors": errors,
+        }
+
+
+# --------------------------------------------------------------------------
 # HTML page (mockup design system, driven by the real snapshot)
 # --------------------------------------------------------------------------
 
@@ -1913,6 +2205,22 @@ tr.clickable{cursor:pointer} tr.clickable:hover td{background:#1a2534}
 .stale{display:none;background:var(--red-bg);border:1px solid #5c2424;color:var(--ink);border-radius:10px;padding:9px 12px;margin-top:12px;font-size:13px}
 .stale.show{display:block}
 .srcages{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.crumbs{display:flex;gap:8px;align-items:center;font-size:13px;flex-wrap:wrap}
+.crumbs a{color:var(--cyan);text-decoration:none} .crumbs a:hover{text-decoration:underline}
+.pswitch{background:var(--panel2);border:1px solid var(--line2);border-radius:999px;padding:4px 10px;color:var(--cyan);max-width:220px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px;margin-top:16px}
+.card{display:block;background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:12px;padding:16px;color:inherit;text-decoration:none}
+.card:hover{border-color:var(--cyan)} .card:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.card h2{font-size:17px;margin:0}
+.card-head{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+.card-plan{display:block;margin-top:4px}
+.card-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+.card-meta{display:block;margin-top:12px;font-size:13px;color:var(--muted)}
+.card-lamps{display:flex;gap:5px;flex-wrap:wrap;margin-top:10px}
+.card-open{display:block;margin-top:12px;color:var(--cyan);font-weight:600}
+.segs{display:flex;gap:3px;margin-top:8px}
+.seg{width:18px;height:8px;border-radius:2px;background:#22303f}
+.seg.on{background:var(--cyan)}
 .mt0{margin-top:0}.mt6{margin-top:6px}.mt8{margin-top:8px}.mt10{margin-top:10px}.mt12{margin-top:12px}.mt14{margin-top:14px}.mt16{margin-top:16px}
 .m4{margin:4px 0}.m4t{margin:4px 0 0}.fs13{font-size:13px}.c-ink{color:var(--ink)}
 .sep-title{display:block;margin:6px 0 2px}.blk-title{display:block;margin-top:5px}.runid{display:block;margin-top:2px}
@@ -1927,6 +2235,7 @@ footer{margin-top:22px;color:var(--faint);font-size:12px}
 _PAGE_JS = r"""
 "use strict";
 const STATIC_EXPORT = __STATIC__;
+const SNAPSHOT_URL = __SNAPSHOT_URL__;
 let SNAPSHOT = __SNAPSHOT_JSON__;
 const app = document.getElementById("app"), drawer = document.getElementById("drawer"),
       overlay = document.getElementById("overlay"), toastEl = document.getElementById("toast");
@@ -2117,12 +2426,58 @@ function sourceAges(p){
   return '<div class="srcages">'+Object.keys(names).map(k=>{ const e=s[k]||{};
     return '<span class="tag" title="'+esc(e.error||"")+'">'+names[k]+': '+(e.age_seconds==null?"okänt":fmtAge(e.age_seconds))+'</span>'; }).join("")+"</div>";
 }
-function render(){
-  const p=SNAPSHOT; if(!p){ app.innerHTML='<main class="wrap"><p class="muted">□ Ingen ögonblicksbild ännu.</p></main>'; return; }
-  const proj=p.project||{};
+function projectCards(p){
+  const list = p.projects||[];
+  if(!list.length) return '<section class="panel"><div class="notice">□ Inga projekt är registrerade ännu. Registrera ett projekt med <span class="mono">jstack project register PLAN.md</span> — maskinregistret ligger i <span class="mono">~/.local/share/jstack/projects.json</span>.</div></section>';
+  return list.map(card=>'<a class="card" href="/p/'+esc(card.id)+'/" aria-label="Öppna cockpit för '+esc(card.name)+'">' +
+    '<span class="card-head"><h2>'+esc(card.name)+"</h2>"+chip(card.worst_level, "värsta lampa: "+(card.worst_word||"UNKNOWN"))+"</span>" +
+    '<span class="faint mono card-plan">'+esc(card.plan_path||"okänt")+" · HEAD "+esc(card.repo_head_short||"okänt")+"</span>" +
+    (card.broken? '<span class="card-row">'+chip("unknown","UNKNOWN — trasig projektpost")+"</span>" +
+      '<span class="card-meta">'+esc(card.error||"projektposten kan inte läsas")+". Övriga projekt svarar ändå.</span>"
+      : '<span class="card-row">'+chip("info", (card.counts.live_runs||0)+" levande agenter av "+(card.counts.total_runs||0))+
+      chip(card.counts.blockers?"red":"ok", (card.counts.blockers||0)+" blockerare")+
+      chip(card.counts.open_questions?"amber":"ok", (card.counts.open_questions||0)+" obesvarade frågor")+
+      chip(card.counts.reserved?"amber":"unknown", (card.counts.reserved||0)+" reserverade beslut")+"</span>" +
+      '<span class="card-meta">Uppgifter klara: '+esc(String(card.counts.done_tasks||0))+" av "+esc(String(card.counts.total_tasks||0))+" · frontier: "+esc((card.frontier||[]).join(", ")||"—")+"</span>" +
+      '<span class="segs" aria-hidden="true">'+Array.from({length:10},(_,i)=>'<span class="seg'+(card.counts.total_tasks && i < Math.round(10*card.counts.done_tasks/card.counts.total_tasks)?" on":"")+'"></span>').join("")+"</span>" +
+      '<span class="card-row"><span class="tag">autopilot: '+(card.next_tick_approx? "nästa tick ≈ "+fmtTime(card.next_tick_approx) : "okänt")+'</span><span class="tag">integration: '+esc(card.integration_branch||"okänt")+"</span></span>" +
+      '<span class="card-lamps">'+(card.lamps||[]).filter(l=>l.level==="red"||l.level==="amber").map(lampHtml).join("")+
+      ((card.lamps||[]).every(l=>l.level==="green"||l.level==="ok"||l.level==="unknown")?'<span class="faint">Inga röda eller gula lampor.</span>':"")+"</span>") +
+    '<span class="card-open">Öppna cockpit →</span></a>').join("");
+}
+function renderOverview(p){
   app.innerHTML =
     '<div class="topbar"><div class="topbar-in">' +
     '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' +
+    '<span class="crumbs">Flygledning — alla projekt</span>' +
+    '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
+    '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
+    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||10)+' s</span>') +
+    "</span></div></div>" +
+    '<main class="wrap">' +
+    '<div class="pagehead"><h1>Flygledning — alla jstack-projekt på maskinen</h1></div>' +
+    '<p class="muted">En server och en port för hela maskinen. Varje kort är ett projekt med egen plan, egna worktrees och eget körningsregister. Klicka på ett projekt för att gå in i dess cockpit. Lässkyddad översikt — varje projekts plan och CLI-grindar avgör fortfarande dess status.</p>' +
+    '<div class="stale" id="stale">◆ FÖRÅLDRAD ÖGONBLICKSBILD — senaste lyckade hämtning '+fmtTime(lastOkAt)+'.</div>' +
+    ((p.registry&&p.registry.error)? '<p class="muted">Registerfel: '+esc(p.registry.error)+' Skriv aldrig över ett trasigt register — laga eller avregistrera posten i terminalen.</p>' : "") +
+    '<div class="cards">'+projectCards(p)+"</div>" +
+    '<div class="grid"><section class="panel span12"><header><h2>Delad kvot per konto</h2><span class="src">kvot hämtas en gång per konto för alla projekt</span></header>' +
+    '<div class="gauges">'+quotaGauges(p)+"</div>" +
+    '<p class="faint">'+esc(p.quota_shared_note||"")+" Muse-mätarna visar kontots läge och kan aldrig prissätta en enskild agent.</p></section></div>" +
+    (p.errors&&p.errors.length? '<p class="faint">Källfel: '+esc(p.errors.join("; "))+"</p>" : "") +
+    '<footer>En cockpitserver för hela maskinen på en port. Cockpiten är aldrig en andra sanningskälla: planen och CLI-grindarna avgör status, och ingenting på sidan kan ändra plan, register eller repo.</footer></main>';
+  const rb=document.getElementById("refreshBtn");
+  if(rb) rb.addEventListener("click", ()=>{ fetchSnapshot(true); });
+  window.scrollTo(0,0);
+}
+function render(){
+  const p=SNAPSHOT; if(!p){ app.innerHTML='<main class="wrap"><p class="muted">□ Ingen ögonblicksbild ännu.</p></main>'; return; }
+  if(p.mode==="overview"){ renderOverview(p); return; }
+  const proj=p.project||{};
+  const crumbs = p.mode==="multi" ? '<span class="crumbs"><a href="/">Flygledning — alla projekt</a><span aria-hidden="true">›</span><label class="faint">Projekt <select class="pswitch" id="pswitch" aria-label="Byt projekt">'+
+    (p.project_switcher||[]).map(s=>'<option value="'+esc(s.id)+'"'+(s.id===p.project_id?" selected":"")+">"+esc(s.name)+"</option>").join("")+"</select></label></span>" : "";
+  app.innerHTML =
+    '<div class="topbar"><div class="topbar-in">' +
+    '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' + crumbs +
     '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
     '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
     (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||10)+' s</span>') +
@@ -2141,6 +2496,8 @@ function render(){
     '<footer>Lässkyddad cockpit för ett projekt. Planen och CLI-grindarna avgör status; cockpiten är aldrig en andra sanningskälla och kan aldrig flytta en uppgift. Klicka på uppgifter och agenter för detaljpaneler.</footer></main>';
   const rb=document.getElementById("refreshBtn");
   if(rb) rb.addEventListener("click", ()=>{ fetchSnapshot(true); });
+  const sw=document.getElementById("pswitch");
+  if(sw) sw.addEventListener("change", ()=>{ if(sw.value) location.href="/p/"+sw.value+"/"; });
 }
 function openDrawer(html){ drawer.innerHTML=html; drawer.classList.add("open"); overlay.classList.add("open"); const x=drawer.querySelector(".xbtn"); if(x) x.focus(); }
 function closeDrawer(){ drawer.classList.remove("open"); overlay.classList.remove("open"); }
@@ -2206,7 +2563,7 @@ setInterval(()=>{ if(snapshotStale) return; document.querySelectorAll(".runtime[
 /* Tiered polling (R4): about every 10 s, paused while the tab is hidden. */
 async function fetchSnapshot(manual){
   try{
-    const res = await fetch("/api/snapshot.json" + (manual? "?refresh=1" : ""), {headers:{"Accept":"application/json"}});
+    const res = await fetch(SNAPSHOT_URL + (manual? "?refresh=1" : ""), {headers:{"Accept":"application/json"}});
     if(!res.ok) throw new Error("HTTP "+res.status);
     SNAPSHOT = await res.json(); lastOkAt = SNAPSHOT.generated_at; snapshotStale = false;
     render(); const st=document.getElementById("stale"); if(st) st.classList.remove("show");
@@ -2229,7 +2586,8 @@ def _snapshot_json_text(snapshot):
     return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-def render_html(snapshot, static=False, nonce=None):
+def render_html(snapshot, static=False, nonce=None,
+                snapshot_url="/api/snapshot.json"):
     """Return a self-contained HTML page for `snapshot`.
 
     All plan and log text reaches the page either through this JSON
@@ -2255,7 +2613,8 @@ def render_html(snapshot, static=False, nonce=None):
     nonce_attr = ' nonce="%s"' % html.escape(nonce, quote=True)
     js = (_PAGE_JS
           .replace("__SNAPSHOT_JSON__", _snapshot_json_text(snapshot or {}))
-          .replace("__STATIC__", "true" if static else "false"))
+          .replace("__STATIC__", "true" if static else "false")
+          .replace("__SNAPSHOT_URL__", json.dumps(snapshot_url)))
     return (
         "<!doctype html>\n"
         '<html lang="sv">\n<head>\n<meta charset="utf-8">\n'
@@ -2284,6 +2643,13 @@ def _csp_header(nonce=None):
 
 _ALLOWED_PATHS = ("/", "/api/snapshot.json", "/healthz")
 _CSP = "default-src 'self'"
+
+# Machine-wide mode (T3): a project page is /p/<registry-id>/ and its
+# snapshot is /p/<registry-id>/api/snapshot.json. The id charset is
+# restricted here and the id is then used only as a registry key —
+# never as a filesystem path.
+_PROJECT_PAGE_RE = re.compile(r"^/p/([a-z0-9][a-z0-9_-]*)/$")
+_PROJECT_API_RE = re.compile(r"^/p/([a-z0-9][a-z0-9_-]*)/api/snapshot\.json$")
 
 
 def _host_ok(host):
@@ -2320,13 +2686,17 @@ def _refresh_allowed(headers):
     return True
 
 
-def make_handler(snapshot_fn):
-    """Return a handler class answering GET/HEAD on the three paths.
+def make_handler(snapshot_fn, overview_fn=None, project_fn=None):
+    """Return a handler class answering GET/HEAD on the allowed paths.
 
-    ``snapshot_fn(refresh=False)`` returns a snapshot dict. Every
-    other method is 405, an unknown path is 404, and a foreign Host
-    is 400. No CORS header is ever set, and no request path becomes
-    a filesystem path.
+    ``snapshot_fn(refresh=False)`` returns a snapshot dict. With
+    ``overview_fn``/``project_fn`` (machine-wide mode), ``/`` serves
+    the air-traffic-control overview, ``/api/overview.json`` its
+    snapshot, and ``/p/<registry-id>/`` plus
+    ``/p/<registry-id>/api/snapshot.json`` serve one project selected
+    by registry id only. Every other method is 405, an unknown path
+    or project id is 404, and a foreign Host is 400. No CORS header
+    is ever set, and no request path becomes a filesystem path.
     """
     class CockpitHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2380,31 +2750,57 @@ def make_handler(snapshot_fn):
                 return
             parsed = urlparse(self.path)
             path = parsed.path
-            if path not in _ALLOWED_PATHS:
-                self._send(404, "not found\n", "text/plain; charset=utf-8")
-                return
             if path == "/healthz":
                 self._send(200, "ok\n", "text/plain; charset=utf-8")
                 return
+            # Route table: kind is "page" (HTML) or "json"; fn is the
+            # snapshot callable; project_id is set only for /p/<id>/...
+            kind = fn = url = project_id = None
+            page_match = _PROJECT_PAGE_RE.match(path)
+            api_match = _PROJECT_API_RE.match(path)
+            if project_fn is not None and (page_match or api_match):
+                project_id = (page_match or api_match).group(1)
+                fn = project_fn
+                kind = "page" if page_match else "json"
+                url = "/p/%s/api/snapshot.json" % project_id
+            elif path == "/" and overview_fn is not None:
+                kind, fn, url = "page", overview_fn, "/api/overview.json"
+            elif path in ("/api/snapshot.json", "/api/overview.json") \
+                    and overview_fn is not None:
+                kind, fn, url = "json", overview_fn, "/api/overview.json"
+            elif path == "/":
+                kind, fn, url = "page", snapshot_fn, "/api/snapshot.json"
+            elif path == "/api/snapshot.json":
+                kind, fn, url = "json", snapshot_fn, "/api/snapshot.json"
+            if fn is None:
+                self._send(404, "not found\n", "text/plain; charset=utf-8")
+                return
             refresh = False
-            if path == "/api/snapshot.json":
+            if kind == "json":
                 qs = parse_qs(parsed.query)
                 refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes") \
                     and _refresh_allowed(self.headers)
             try:
-                snapshot = snapshot_fn(refresh=refresh)
+                if project_id is not None:
+                    snapshot = fn(project_id, refresh=refresh)
+                else:
+                    snapshot = fn(refresh=refresh)
             except Exception:
                 # Generic body: exception text can carry paths and
                 # other local detail the client does not need.
                 self._send(500, json.dumps({"error": "snapshot failed"}),
                            "application/json; charset=utf-8")
                 return
-            if path == "/api/snapshot.json":
+            if snapshot is None:
+                self._send(404, "not found\n", "text/plain; charset=utf-8")
+                return
+            if kind == "json":
                 self._send(200, json.dumps(snapshot, ensure_ascii=False),
                            "application/json; charset=utf-8")
             else:
                 nonce = secrets.token_urlsafe(24)
-                self._send(200, render_html(snapshot, nonce=nonce),
+                self._send(200, render_html(snapshot, nonce=nonce,
+                                            snapshot_url=url),
                            "text/html; charset=utf-8", nonce=nonce)
 
         def do_GET(self):
@@ -2463,6 +2859,44 @@ def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
     return 0
 
 
+def make_server_multi(registry=None, home=None, port=0, runner=None,
+                      now=None, pid_alive=None):
+    """Build (server, multi_collector) for the machine-wide cockpit,
+    bound to 127.0.0.1 without serving (``port=0`` is ephemeral)."""
+    multi = MultiCollector(registry=registry, home=home, runner=runner,
+                           now=now, pid_alive=pid_alive)
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        make_handler(multi.snapshot, overview_fn=multi.overview,
+                     project_fn=multi.snapshot_project))
+    server.daemon_threads = True
+    return server, multi
+
+
+def serve_multi(registry=None, home=None, port=DEFAULT_PORT, runner=None,
+                now=None, pid_alive=None, multi=None):
+    """Serve the machine-wide cockpit until interrupted: overview at
+    ``/``, one cockpit per registered project at ``/p/<id>/``, all on
+    the one loopback port."""
+    if multi is None:
+        multi = MultiCollector(registry=registry, home=home, runner=runner,
+                               now=now, pid_alive=pid_alive)
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", port),
+        make_handler(multi.snapshot, overview_fn=multi.overview,
+                     project_fn=multi.snapshot_project))
+    server.daemon_threads = True
+    actual_port = server.server_address[1]
+    print("http://127.0.0.1:%d/" % actual_port, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 # --------------------------------------------------------------------------
 # CLI dispatch (called lazily from jstack_cli.main)
 # --------------------------------------------------------------------------
@@ -2486,11 +2920,25 @@ def _atomic_write(path, text):
 
 
 def dispatch_cockpit(args, plan_path, repo):
-    """Run `cockpit [--port N] [--html FILE] [--runs-dir DIR]`.
+    """Run `cockpit [--port N] [--html FILE] [--runs-dir DIR]`, or the
+    machine-wide `cockpit --all [--registry FILE]` overview server.
 
     Read-only: takes no plan lock and writes nothing except the
-    explicit ``--html`` file.
+    explicit ``--html`` file. Machine-wide mode serves every project
+    in the registry on the one port; ``--html`` then exports the
+    overview page as a static snapshot.
     """
+    if getattr(args, "all", False) or getattr(args, "registry", None):
+        multi = MultiCollector(registry=getattr(args, "registry", None))
+        html_path = getattr(args, "html", None)
+        if html_path:
+            _atomic_write(html_path, render_html(
+                multi.overview(), static=True,
+                snapshot_url="/api/overview.json"))
+            print(html_path)
+            return 0
+        port = getattr(args, "port", DEFAULT_PORT) or DEFAULT_PORT
+        return serve_multi(port=port, multi=multi)
     runs_dir = getattr(args, "runs_dir", None)
     collector = Collector(plan_path, repo=repo, runs_dir=runs_dir)
     html_path = getattr(args, "html", None)

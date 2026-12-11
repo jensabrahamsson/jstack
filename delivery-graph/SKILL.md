@@ -130,6 +130,10 @@ from the repo root).
 | `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
 | `jstack cockpit [--port 7654] [--runs-dir DIR]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and writes nothing |
+| `jstack cockpit --all [--registry FILE] [--port 7654]` | Machine-wide cockpit: one server on the one port for every project in the registry — air-traffic-control overview at `/` (worst lamp per project), one cockpit per project at `/p/<registry-id>/` with a project switcher, shared account quota fetched once, git serialised across projects. `--html FILE` with `--all` exports the overview page |
+| `jstack project register [PLAN] [--name NAME]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
+| `jstack project list [--json]` | List registered projects; broken entries are flagged and counted, never fatal |
+| `jstack project unregister ID` | Remove one project by registry id (writes the registry file only; unknown id exits 1) |
 | `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit ever writes |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
@@ -185,9 +189,12 @@ and writes no file.
 project at `http://127.0.0.1:7654/` (override with `--port`; never use
 5000-5002). It binds the literal `127.0.0.1`, answers only `GET` and
 `HEAD` (anything else is 405), rejects a foreign `Host` with 400,
-serves no other path than `/`, `/api/snapshot.json` and `/healthz`,
-sets no CORS header, and sends `Content-Security-Policy:
-default-src 'self'` with no external resources. The cockpit is an
+serves no other path than `/`, `/api/snapshot.json` and `/healthz`
+(in machine-wide mode also the overview and per-project paths below),
+sets no CORS header, and sends a nonce-based `Content-Security-Policy`
+(`default-src 'self'`, the nonce permitting only the page's own inline
+style and script) with no external resources and no inline style
+attributes. The cockpit is an
 instrument panel, never a second source of truth: status still comes
 from this CLI's gates, the registry still carries claims and not
 proof, and the cockpit can never move a task — its captain lever is
@@ -206,6 +213,32 @@ never fetched. Unknown is its own grey state (`okänt`), never 0 and
 never green, and no agent is ever called sandboxed or isolated. The
 eleven warning lamps carry shape, colour and word together.
 `cockpit --html FILE` writes the same page as a static snapshot.
+
+**Projects registry and machine-wide cockpit.** `jstack project
+register|list|unregister` maintains `~/.local/share/jstack/projects.json`
+(schema version 1: registry id, display name, absolute plan path,
+optional repo, registration time). Registering is idempotent per plan
+and writes that one file only; a missing, directory or unreadable plan
+path is refused with exit 1 before anything is written, and a corrupt
+registry is never silently overwritten. Reading is tolerant: a broken
+entry is flagged and counted, never fatal. The registry is discovery
+only — the run registry stays per repo, each project's plan and CLI
+gates still decide its status, and nothing in the registry carries
+proof. `jstack cockpit --all` serves one machine-wide cockpit on the
+one loopback port: `/` is an air-traffic-control overview with one card
+per project (worst lamp — red over amber over unknown over green — live
+agents, blockers, open questions, reserved decisions, progress, next
+heartbeat tick), and clicking a card, or using the project switcher in
+a project page, opens that project's cockpit at `/p/<registry-id>/`.
+Project selection is by registry id only, never a browser-supplied
+path. Quota is per account, so all projects share one quota cache and
+the vendor quota commands run once per five-minute window; git runs
+serially across projects under one lock on top of each project's own
+45-second TTL. A broken entry shows as a grey UNKNOWN card and never
+fails the overview or the other projects. All T2 security properties
+carry over: literal `127.0.0.1` bind, `GET`/`HEAD` only, strict `Host`,
+no CORS, nonce-based CSP with no inline style attributes, read-only,
+and grey `okänt` for anything unknown.
 
 Rules are enforced only where work goes through the CLI: a task starts
 with `start <task> ...` (or `transition <task> in_progress`), integrates with

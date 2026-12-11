@@ -1061,6 +1061,32 @@ def main(argv=None):
                            help="write a static HTML snapshot to FILE and exit (opens no port)")
     cockpit_p.add_argument("--runs-dir", default=None,
                            help="registry directory (default: <git-common-dir>/jstack/runs)")
+    cockpit_p.add_argument("--all", action="store_true",
+                           help="machine-wide cockpit: serve every project in the "
+                                "projects registry on this one port, with the "
+                                "air-traffic-control overview at / (implies --registry default)")
+    cockpit_p.add_argument("--registry", default=None,
+                           help="projects registry file for --all "
+                                "(default: ~/.local/share/jstack/projects.json)")
+    # Projects registry (projects.py): parser registration only here, imported
+    # lazily in the dispatch branch, like run/cockpit. Register/unregister
+    # write the registry file only; they never take the plan lock.
+    project_p = sub.add_parser("project", help="machine-wide projects registry (~/.local/share/jstack/projects.json)")
+    project_sub = project_p.add_subparsers(dest="project_action", required=True)
+    preg_p = project_sub.add_parser("register", help="register a project plan (writes the registry file only)")
+    preg_p.add_argument("plan_path", nargs="?", default=None,
+                        help="plan file to register (default: --plan)")
+    preg_p.add_argument("--name", default=None, help="display name (default: plan directory name)")
+    preg_p.add_argument("--registry", default=None,
+                        help="registry file (default: ~/.local/share/jstack/projects.json)")
+    plist_p = project_sub.add_parser("list", help="list registered projects")
+    plist_p.add_argument("--json", action="store_true", dest="as_json")
+    plist_p.add_argument("--registry", default=None,
+                         help="registry file (default: ~/.local/share/jstack/projects.json)")
+    pun_p = project_sub.add_parser("unregister", help="remove a project by registry id")
+    pun_p.add_argument("project_id")
+    pun_p.add_argument("--registry", default=None,
+                       help="registry file (default: ~/.local/share/jstack/projects.json)")
     heartbeat.add_parsers(sub)
     args = parser.parse_args(argv)
     if args.command in ("heartbeat", "session"):
@@ -1076,6 +1102,9 @@ def main(argv=None):
     if args.command == "cockpit":
         import cockpit  # lazy: pinned copies without cockpit.py never reach this branch
         return cockpit.dispatch_cockpit(args, args.plan, git_repo_for(args.plan, args.repo))
+    if args.command == "project":
+        import projects  # lazy: pinned copies without projects.py never reach this branch
+        return projects.dispatch_project(args, default_plan=args.plan)
     needs_lock = (args.command in RECORD_COMMANDS or args.command in ("transition", "start")
                   or (args.command in ("render", "status") and getattr(args, "write", False)))
     if needs_lock:

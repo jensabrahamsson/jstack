@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
@@ -1191,6 +1192,247 @@ class TestCliAndPinnedCopy(CockpitCase):
             capture_output=True, text=True, cwd=pin, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("valid", proc.stdout)
+
+
+class TestMultiProject(CockpitCase):
+    """T3: one machine-wide server, registry projects, shared quota."""
+
+    def setUp(self):
+        super().setUp()
+        import projects as projects_mod
+        self._projects = projects_mod
+        self.registry = projects_mod.registry_path(home=self.home)
+
+    def register(self, name, graph):
+        repo = os.path.join(self.tmp, name)
+        os.makedirs(repo, exist_ok=True)
+        plan = write_plan(repo, graph)
+        entry = self._projects.register_project(plan, home=self.home)
+        return entry, plan, repo
+
+    def multi(self):
+        return cockpit.MultiCollector(home=self.home, runner=self.runner,
+                                      now=self.clock)
+
+    def healthy_and_broken(self):
+        entry, _plan, _repo = self.register(
+            "alpha", make_graph(task("T1", status="ready")))
+        data = json.loads(pathlib.Path(self.registry).read_text(encoding="utf-8"))
+        data["projects"].append({"id": "broken-one"})  # no plan path
+        pathlib.Path(self.registry).write_text(json.dumps(data), encoding="utf-8")
+        return entry
+
+    def test_overview_shows_worst_lamp_per_project(self):
+        """AC1: one server shows two test projects, worst lamp each."""
+        alpha, _p, _r = self.register(
+            "alpha", make_graph(task("T1", status="ready")))
+        # bravo's graph is invalid (unknown blocker), so its graph lamp
+        # is red and red must win its card.
+        bravo, _p2, _r2 = self.register(
+            "bravo", make_graph(task("T9", status="blocked",
+                                       blocked_by=["missing-task"])))
+        overview = self.multi().overview()
+        self.assertEqual(overview["mode"], "overview")
+        by_id = {c["id"]: c for c in overview["projects"]}
+        self.assertEqual(set(by_id), {alpha["id"], bravo["id"]})
+        self.assertEqual(by_id[bravo["id"]]["worst_level"], "red")
+        self.assertEqual(by_id[bravo["id"]]["worst_word"], "RED")
+        # alpha is valid and quiet: no red or amber lamp can fire, and
+        # the unknown lamps (mandate, agents) keep it off green.
+        self.assertEqual(by_id[alpha["id"]]["worst_level"], "unknown")
+        for card in by_id.values():
+            self.assertEqual(card["counts"]["total_tasks"], 1)
+            self.assertEqual(len(card["lamps"]), 11)
+
+    def test_quota_fetched_once_for_all_projects(self):
+        """AC3: within the quota cache, both projects share one fetch."""
+        self.runner.muse_rc = 0
+        self.runner.agy_rc = 0
+        alpha, _p, _r = self.register(
+            "alpha", make_graph(task("T1", status="ready")))
+        bravo, _p2, _r2 = self.register(
+            "bravo", make_graph(task("T2", status="ready")))
+        multi = self.multi()
+        multi.overview()
+        self.assertEqual(self.runner.count("muse", "usage", "--json"), 1)
+        self.assertGreaterEqual(self.runner.count("agy", "usage", "--json"), 1)
+        # Both project snapshots carry the same account quota, and a
+        # second overview inside the cache runs no vendor command.
+        multi.overview()
+        multi.snapshot_project(alpha["id"])
+        multi.snapshot_project(bravo["id"])
+        self.assertEqual(self.runner.count("muse", "usage", "--json"), 1)
+        self.clock.advance(cockpit.QUOTA_TTL_SECONDS + 1)
+        multi.overview()
+        self.assertEqual(self.runner.count("muse", "usage", "--json"), 2)
+
+    def test_children_share_quota_cache_and_git_lock(self):
+        self.register("alpha", make_graph(task("T1", status="ready")))
+        self.register("bravo", make_graph(task("T2", status="ready")))
+        multi = self.multi()
+        multi.overview()
+        children = list(multi._collectors.values())
+        self.assertEqual(len(children), 2)
+        for child in children:
+            self.assertIs(child._quota_cache, multi._quota_cache)
+            self.assertIs(child._quota_lock, multi._quota_lock)
+            self.assertIs(child._git_lock, multi._git_lock)
+
+    def test_broken_entry_is_unknown_card_and_others_answer(self):
+        """AC4: a broken registry entry gives an UNKNOWN card; the
+        healthy project still answers, and its page still opens."""
+        entry = self.healthy_and_broken()
+        multi = self.multi()
+        overview = multi.overview()
+        by_id = {c["id"]: c for c in overview["projects"]}
+        self.assertEqual(by_id["broken-one"]["worst_word"], "UNKNOWN")
+        self.assertTrue(by_id["broken-one"]["broken"])
+        self.assertFalse(by_id[entry["id"]]["broken"])
+        snap = multi.snapshot_project("broken-one")
+        self.assertIsNotNone(snap)
+        self.assertNotIn("green", [l["level"] for l in snap["lamps"]
+                                   if l["id"] == "graph"])
+        healthy = multi.snapshot_project(entry["id"])
+        self.assertEqual(healthy["frontier"], ["T1"])
+
+    def test_project_selection_by_registry_id_only(self):
+        entry, _p, _r = self.register(
+            "alpha", make_graph(task("T1", status="ready")))
+        multi = self.multi()
+        self.assertIsNotNone(multi.snapshot_project(entry["id"]))
+        for bad in ("no-such-id", "../PLAN.md", "..", "a/b", "",
+                    entry["id"] + "/api"):
+            self.assertIsNone(multi.snapshot_project(bad), bad)
+
+    def test_registry_reload_picks_up_new_project(self):
+        self.register("alpha", make_graph(task("T1", status="ready")))
+        multi = self.multi()
+        self.assertEqual(len(multi.overview()["projects"]), 1)
+        bravo, _p, _r = self.register(
+            "bravo", make_graph(task("T2", status="ready")))
+        overview = multi.overview()
+        self.assertIn(bravo["id"], [c["id"] for c in overview["projects"]])
+
+    def test_worst_lamp_ranking(self):
+        def lvl(name):
+            return {"id": name, "level": name, "label": name, "detail": ""}
+        self.assertEqual(cockpit.worst_lamp([]), ("unknown", "UNKNOWN"))
+        self.assertEqual(cockpit.worst_lamp([lvl("green")]), ("green", "GREEN"))
+        self.assertEqual(cockpit.worst_lamp([lvl("green"), lvl("unknown")]),
+                         ("unknown", "UNKNOWN"))
+        self.assertEqual(cockpit.worst_lamp([lvl("unknown"), lvl("amber")]),
+                         ("amber", "AMBER"))
+        self.assertEqual(cockpit.worst_lamp([lvl("amber"), lvl("red")]),
+                         ("red", "RED"))
+
+    def test_overview_html_cards_no_inline_styles(self):
+        entry = self.healthy_and_broken()
+        overview = self.multi().overview()
+        page = cockpit.render_html(overview,
+                                   snapshot_url="/api/overview.json")
+        self.assertIn("Flygledning", page)
+        self.assertIn("alpha", page)
+        self.assertIn("UNKNOWN", page)
+        self.assertIn("värsta lampa", page)
+        for blob in (page, cockpit._PAGE_JS, cockpit._PAGE_CSS):
+            self.assertNotIn('style="', blob)
+            self.assertNotIn("style='", blob)
+            self.assertNotIn("setAttribute('style'", blob)
+            self.assertNotIn('setAttribute("style"', blob)
+        self.assertIn("/api/overview.json", page)
+
+    def test_project_page_has_switcher_and_poll_url(self):
+        entry, _p, _r = self.register(
+            "alpha", make_graph(task("T1", status="ready")))
+        bravo, _p2, _r2 = self.register(
+            "bravo", make_graph(task("T2", status="ready")))
+        snap = self.multi().snapshot_project(entry["id"])
+        self.assertEqual(snap["mode"], "multi")
+        self.assertEqual(snap["project_id"], entry["id"])
+        self.assertEqual({s["id"] for s in snap["project_switcher"]},
+                         {entry["id"], bravo["id"]})
+        url = "/p/%s/api/snapshot.json" % entry["id"]
+        page = cockpit.render_html(snap, snapshot_url=url)
+        self.assertIn(url, page)
+        self.assertIn('id="pswitch"', page)
+        self.assertIn('href="/"', page)
+
+    def test_multi_handler_routes(self):
+        """Overview, project page/API, unknown id 404, POST 405, and
+        the CSP nonce still matching both inline tags (fake socket)."""
+        entry = self.healthy_and_broken()
+        multi = self.multi()
+
+        def run_once(method, path, host="127.0.0.1", body=b""):
+            handler_cls = cockpit.make_handler(
+                multi.snapshot, overview_fn=multi.overview,
+                project_fn=multi.snapshot_project)
+            raw = ("%s %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n"
+                   "Connection: close\r\n\r\n"
+                   % (method, path, host, len(body))).encode() + body
+            sock = _FakeSock(raw)
+            handler_cls(sock, ("127.0.0.1", 54321), _StubServer())
+            out = sock._out.getvalue().decode("utf-8", "replace")
+            head, _sep, payload = out.partition("\r\n\r\n")
+            status = int(head.splitlines()[0].split()[1])
+            headers = {}
+            for line in head.splitlines()[1:]:
+                if ": " in line:
+                    key, value = line.split(": ", 1)
+                    headers[key.lower()] = value
+            return status, headers, payload
+
+        status, headers, body = run_once("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Flygledning", body)
+        TestHandlerLogic("test_routes_headers_and_no_cors").assert_csp_nonce(
+            headers, body)
+        self.assertNotIn("access-control-allow-origin", headers)
+        status, _h, body = run_once("GET", "/api/overview.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["mode"], "overview")
+        status, _h, body = run_once("GET", "/api/snapshot.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["mode"], "overview")
+        status, _h, body = run_once("GET", "/p/%s/" % entry["id"])
+        self.assertEqual(status, 200)
+        self.assertIn('id="pswitch"', body)
+        status, _h, body = run_once(
+            "GET", "/p/%s/api/snapshot.json" % entry["id"])
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["project_id"], entry["id"])
+        for path in ("/p/no-such-id/", "/p/no-such-id/api/snapshot.json",
+                     "/p/../", "/p/%s/extra" % entry["id"], "/api/other"):
+            status, _h, _b = run_once("GET", path)
+            self.assertEqual(status, 404, path)
+        status, _h, _b = run_once("POST", "/p/%s/" % entry["id"], body=b"{}")
+        self.assertEqual(status, 405)
+        status, _h, _b = run_once("GET", "/", host="evil.example.com")
+        self.assertEqual(status, 400)
+        status, _h, _b = run_once("GET", "/healthz")
+        self.assertEqual(status, 200)
+
+    def test_cockpit_help_shows_multi_options(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as caught:
+                jc.main(["cockpit", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        self.assertIn("--all", out.getvalue())
+        self.assertIn("--registry", out.getvalue())
+
+    def test_cockpit_all_html_export_is_overview(self):
+        self.register("alpha", make_graph(task("T1", status="ready")))
+        out_path = os.path.join(self.tmp, "OVERVIEW.html")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            with contextlib.redirect_stdout(out):
+                code = jc.main(["cockpit", "--all", "--registry",
+                                self.registry, "--html", out_path])
+        self.assertEqual(code, 0, out.getvalue())
+        text = pathlib.Path(out_path).read_text(encoding="utf-8")
+        self.assertIn("Flygledning", text)
+        self.assertIn("alpha", text)
 
 
 if __name__ == "__main__":

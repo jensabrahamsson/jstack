@@ -19,6 +19,31 @@
 - **`check` no longer prints `ok` for an unmerged task.** It exits 1 when an integrated, verified or done task is not merged into its target, and also when no git repository is available to prove it. A task with no landed record counts as merged when its reviewed commit is in the target. This is the proof the `integrated` transition already accepts, and it survives branch cleanup and fast-forward.
 
 ### Added
+- **Machine-wide projects registry and cockpit (T3).**
+  - `jstack project register|list|unregister` maintains
+    `~/.local/share/jstack/projects.json` (schema version 1). Registering
+    writes that file only, is idempotent per plan, and refuses invalid
+    plan paths (missing, directory, unreadable) with exit 1 and no
+    write; a corrupt registry is never silently overwritten. Reads are
+    tolerant: broken entries are flagged and counted, never fatal. The
+    registry is discovery only — each project's plan and CLI gates still
+    decide its status, and the run registry stays per repo.
+  - `jstack cockpit --all [--registry FILE]`: one read-only cockpit
+    server on the one loopback port (7654) for every registered project.
+    `/` is an air-traffic-control overview with one card per project
+    showing its worst lamp (red over amber over unknown over green),
+    live agents, blockers, open questions, reserved decisions, progress
+    and next heartbeat tick; a card or the project switcher opens that
+    project's cockpit at `/p/<registry-id>/`. Quota is per account, so
+    all projects share one quota cache (vendor quota commands run once
+    per five-minute window); git is serialised across projects under one
+    lock on top of each project's 45-second TTL. A broken entry shows as
+    a grey UNKNOWN card and never fails the overview or other projects.
+    All single-project security properties carry over: literal
+    `127.0.0.1` bind, `GET`/`HEAD` only, strict `Host`, no CORS,
+    nonce-based CSP with no inline style attributes, exact path
+    allowlist with project selection by registry id only, read-only,
+    grey `okänt` for anything unknown.
 - `jstack cockpit [--port 7654]` and `cockpit --html FILE`: a read-only
   loopback cockpit for one project (eleven shape-plus-colour-plus-word
   warning lamps, SVG dependency graph with table, autopilot and captain
