@@ -37,11 +37,13 @@ by ``jstack_cli.py`` so the pinned heartbeat copy (only
 Python standard library only.
 """
 
+import copy
 import datetime
 import html
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -275,9 +277,33 @@ def _is_full_sha(value):
 # Git collection (sequential, argv only, no fetch, timeout per command)
 # --------------------------------------------------------------------------
 
-def _git(runner, repo, *args):
-    return _run_cmd(runner, ["git", "-C", repo] + list(args),
-                    timeout=GIT_TIMEOUT_SECONDS)
+def _git(runner, repo, *args, no_optional_locks=False):
+    argv = ["git", "-C", repo]
+    if no_optional_locks:
+        # Global option, before the subcommand: git must not refresh
+        # or rewrite the index while the cockpit only reads.
+        argv.append("--no-optional-locks")
+    argv += list(args)
+    return _run_cmd(runner, argv, timeout=GIT_TIMEOUT_SECONDS)
+
+
+def _branch_head(runner, repo, branch):
+    if not repo or not branch:
+        return None
+    rc, out = _git(runner, repo, "rev-parse", "--verify", branch)
+    return out.strip().lower() if rc == 0 and out.strip() else None
+
+
+def _is_commit(runner, repo, sha):
+    """A full 40-hex SHA that names a commit in repo (never a ref name)."""
+    if not _is_full_sha(sha):
+        return False
+    rc, _out = _git(runner, repo, "cat-file", "-e", "%s^{commit}" % sha)
+    return rc == 0
+
+
+def _norm_sha(value):
+    return value.lower() if isinstance(value, str) else value
 
 
 def _count(runner, repo, spec):
@@ -332,36 +358,108 @@ def _parse_worktrees(text):
 
 
 def _merged_state(graph, task, repo, runner, branch, head):
-    """Best-effort merged verdict mirroring the CLI evidence order:
-    landed record first, then reviewed-commit containment, then the
-    branch-ancestor heuristic. Returns (merged_bool_or_None, reason)."""
-    if not branch:
-        return None, "no branch recorded"
+    """Merged verdict ported guard-for-guard from
+    ``jstack_cli.is_merged``, over the injectable runner.
+
+    Returns (merged_bool, reason) with the same boolean verdicts as
+    the CLI gate: landed-record guards (real commits, tip tied to the
+    task, base containment), reviewed-commit guards (real commits,
+    review differs from base, base containment, recorded tip, branch
+    head), zero-own-commits guards, then the ancestor and
+    ``git cherry`` heuristics. The CLI's ``merge-tree`` heuristic is
+    the one omission: ``merge-tree --write-tree`` writes git objects,
+    which a strictly read-only cockpit must not do.
+    """
+    if not repo or not branch:
+        return False, "no git repo or no branch recorded"
     status = task.get("status")
-    if status in ("integrated", "verified"):
-        target = _integration_branch(graph, task)
-    elif status == "done":
+    if status == "done":
         target = _delivery_branch(graph)
     else:
         target = _integration_branch(graph, task)
+    head = _norm_sha(head) if head is not None else _branch_head(runner, repo, branch)
+    base = _norm_sha(task.get("base_sha"))
     landed = task.get("landed") if isinstance(task.get("landed"), dict) else {}
-    landing = landed.get("landing_sha")
-    if _is_full_sha(landing):
+    if landed.get("landing_sha"):
+        landing = _norm_sha(landed.get("landing_sha"))
+        tip = _norm_sha(landed.get("tip_sha"))
+        if not _is_commit(runner, repo, landing):
+            return False, "landing_sha %r is not a full SHA of a commit in this repository" % (landing,)
+        if not _is_commit(runner, repo, tip) or tip == base:
+            return False, "landed.tip_sha %r must be a commit of the task's own work" % (tip,)
+        if base and (landing == base or not _ancestor(runner, repo, base, landing)):
+            return False, "landing commit %s does not build on base %s" % (landing, base)
+        if head is not None:
+            if tip and tip != head:
+                return False, "branch tip moved after landing (%s != %s)" % (head, tip)
+        else:
+            if not _ancestor(runner, repo, tip, landing):
+                return False, ("branch %s removed and tip %s is not contained in landing %s "
+                               "(squash landings need the branch until done)" % (branch, tip, landing))
         if _ancestor(runner, repo, landing, target):
-            return True, "landed record: %s is in %s" % (landing[:7], target)
-        return False, "landed record: %s is not in %s" % (landing[:7], target)
+            note = "" if head is not None else " (branch %s already removed)" % branch
+            return True, "landed record: %s is in %s%s" % (landing, target, note)
+        return False, "landing commit %s is not an ancestor of %s" % (landing, target)
     review = task.get("review") if isinstance(task.get("review"), dict) else {}
-    review_sha = review.get("sha")
-    if _is_full_sha(review_sha) and _ancestor(runner, repo, review_sha, target):
-        return True, "reviewed commit %s is in %s" % (review_sha[:7], target)
+    review_sha = _norm_sha(review.get("sha"))
+    tip = _norm_sha(task.get("tip_sha"))
+    if (_is_commit(runner, repo, review_sha) and _is_commit(runner, repo, base)
+            and review_sha != base
+            and _ancestor(runner, repo, base, review_sha)
+            and (not tip or tip == review_sha)
+            and (head is None or head == review_sha)):
+        if _ancestor(runner, repo, review_sha, target):
+            return True, "reviewed commit %s is in %s" % (review_sha, target)
     if head is None:
-        return None, "branch %s not found" % branch
-    rc, target_head = _git(runner, repo, "rev-parse", "--verify", target)
-    if rc == 0 and head == target_head.strip():
+        return False, "branch %s not found" % branch
+    target_head = _branch_head(runner, repo, target)
+    if target_head and head == target_head:
         return False, "branch has zero own commits; never treated as merged"
+    if _is_commit(runner, repo, base):
+        own = _count(runner, repo, "%s..%s" % (base, head))
+        if own == 0:
+            return False, "branch has zero own commits beyond base %s; never treated as merged" % base
     if _ancestor(runner, repo, branch, target):
         return True, "git heuristic: branch is an ancestor of %s" % target
+    rc, out = _git(runner, repo, "cherry", target, branch)
+    if rc == 0 and not any(line.startswith("+") for line in out.splitlines()):
+        return True, "git heuristic: git cherry shows no unmerged commits"
     return False, "no landed record and no git heuristic proves it merged"
+
+
+def _branch_git_state(graph, task, repo, runner, branch, head):
+    """Integration/upstream counts, own commits and merged verdict
+    for one branch. ``rev-list --left-right --count A...B`` prints
+    (commits only in A, commits only in B), so for ``branch...upstream``
+    the left count is ahead and the right count is behind."""
+    state = {
+        "ahead_integration": None, "behind_integration": None,
+        "own_commits": None, "upstream": None, "upstream_ahead": None,
+        "upstream_behind": None, "merged": None, "merged_reason": None,
+    }
+    left, right = _left_right(runner, repo,
+                              _integration_branch(graph, task), branch)
+    state["ahead_integration"] = right if left is not None else None
+    state["behind_integration"] = left
+    base = task.get("base_sha") if isinstance(task, dict) else None
+    if _is_full_sha(base):
+        state["own_commits"] = _count(runner, repo, "%s..%s" % (base, branch))
+    rc6, out6 = _git(runner, repo, "rev-parse", "--verify",
+                     "%s@{upstream}" % branch)
+    if rc6 == 0 and out6.strip():
+        ahead, behind = _left_right(runner, repo, branch,
+                                    "%s@{upstream}" % branch)
+        state["upstream_ahead"] = ahead
+        state["upstream_behind"] = behind
+        state["upstream"] = (
+            "%s ahead / %s behind (against last known upstream)" % (ahead, behind)
+            if ahead is not None else "upstream present, counts unknown")
+    else:
+        state["upstream"] = "no upstream - not pushed (last known state)"
+    merged, reason = _merged_state(graph, task or {}, repo, runner, branch, head)
+    state["merged"] = merged
+    state["merged_reason"] = reason
+    return state
 
 
 def collect_git(graph, repo, runner=None, now=None):
@@ -420,7 +518,8 @@ def collect_git(graph, repo, runner=None, now=None):
             "upstream_behind": None, "merged": None, "merged_reason": None,
             "task": None,
         }
-        rc4, out4 = _git(runner, path, "status", "--porcelain")
+        rc4, out4 = _git(runner, path, "status", "--porcelain",
+                         no_optional_locks=True)
         if rc4 == 0:
             entry["uncommitted"] = len([l for l in out4.splitlines() if l.strip()])
         rc5, out5 = _git(runner, path, "log", "-1", "--format=%ct")
@@ -434,29 +533,8 @@ def collect_git(graph, repo, runner=None, now=None):
         if owner is not None:
             entry["task"] = owner.get("id")
         if branch and entry["head"]:
-            left, right = _left_right(runner, repo,
-                                      _integration_branch(graph, owner), branch)
-            entry["ahead_integration"] = right if left is not None else None
-            entry["behind_integration"] = left
-            base = (owner or {}).get("base_sha")
-            if _is_full_sha(base):
-                entry["own_commits"] = _count(runner, repo, "%s..%s" % (base, branch))
-            rc6, out6 = _git(runner, repo, "rev-parse", "--verify",
-                             "%s@{upstream}" % branch)
-            if rc6 == 0 and out6.strip():
-                behind, ahead = _left_right(runner, repo, branch,
-                                            "%s@{upstream}" % branch)
-                entry["upstream_ahead"] = ahead if behind is not None else None
-                entry["upstream_behind"] = behind
-                entry["upstream"] = (
-                    "%s ahead / %s behind (against last known upstream)" % (ahead, behind)
-                    if ahead is not None else "upstream present, counts unknown")
-            else:
-                entry["upstream"] = "no upstream - not pushed (last known state)"
-            merged, reason = _merged_state(graph, owner or {}, repo, runner,
-                                           branch, entry["head"])
-            entry["merged"] = merged
-            entry["merged_reason"] = reason
+            entry.update(_branch_git_state(graph, owner or {}, repo, runner,
+                                           branch, entry["head"]))
         worktrees.append(entry)
 
     for task in tasks:
@@ -464,14 +542,26 @@ def collect_git(graph, repo, runner=None, now=None):
         branch = task.get("branch")
         wt = wt_by_branch.get(branch) if branch else None
         entry = next((w for w in worktrees if w.get("task") == tid), None)
-        result["tasks"][tid] = {
+        info = {
             "real_tip": branch_heads.get(branch) if branch else None,
             "worktree_path": wt.get("path") if wt else task.get("worktree"),
             "uncommitted": entry["uncommitted"] if entry else None,
             "own_commits": entry["own_commits"] if entry else None,
+            "ahead_integration": entry["ahead_integration"] if entry else None,
+            "behind_integration": entry["behind_integration"] if entry else None,
+            "upstream": entry["upstream"] if entry else None,
+            "upstream_ahead": entry["upstream_ahead"] if entry else None,
+            "upstream_behind": entry["upstream_behind"] if entry else None,
             "merged": entry["merged"] if entry else None,
             "merged_reason": entry["merged_reason"] if entry else None,
         }
+        if entry is None and branch and info["real_tip"]:
+            # Branch known but checked out nowhere: merged and upstream
+            # state still come from git, not from a worktree entry.
+            info.update(_branch_git_state(graph, task, repo, runner,
+                                          branch, info["real_tip"]))
+            info["uncommitted"] = None
+        result["tasks"][tid] = info
     result["branch_heads"] = branch_heads
     result["worktrees"] = worktrees
     return result
@@ -588,7 +678,50 @@ def _scheduler_cmd(repo, uid=None):
     return ["systemctl", "--user", "is-active", timer]
 
 
-def collect_heartbeat(graph, repo, home=None, runner=None, now=None):
+def _heartbeat_time_fields(raw, moment, pid_alive=None):
+    """Time-derived heartbeat fields, recomputed from raw cached
+    values on every snapshot.
+
+    An expired heartbeat stops ticking, so its files stop changing
+    and an mtime cache would freeze ``expired`` and session freshness
+    forever. The Collector caches only the raw fields and applies
+    this function with the current moment on each poll.
+    """
+    expired = None
+    if raw.get("effective_ts"):
+        expired = raw["effective_ts"] <= moment.timestamp()
+    session_live = None
+    stamp = _parse_iso(raw.get("session_stamp"))
+    if stamp:
+        ttl = raw.get("session_ttl", 3600)
+        try:
+            fresh = (moment - stamp).total_seconds() <= float(ttl)
+        except (TypeError, ValueError):
+            fresh = False
+        alive = fresh
+        pid = raw.get("session_pid")
+        if fresh and isinstance(pid, int) and not isinstance(pid, bool):
+            if pid_alive is not None:
+                alive = bool(pid_alive(pid))
+            else:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    alive = False
+        session_live = bool(alive)
+    elif raw.get("session_exists") and not raw.get("session_parsed"):
+        session_live = False
+    next_tick = None
+    last_at = _parse_iso(raw.get("last_tick_at"))
+    if last_at and raw.get("interval_seconds"):
+        next_tick = (last_at + datetime.timedelta(
+            seconds=raw["interval_seconds"])).isoformat()
+    return {"expired": expired, "session_live": session_live,
+            "next_tick_approx": next_tick}
+
+
+def collect_heartbeat(graph, repo, home=None, runner=None, now=None,
+                      pid_alive=None):
     """Heartbeat state from graph + state-dir files. No file contents
     beyond config JSON and whitelisted tick fields are collected;
     ``last-run.out`` contributes size and mtime only."""
@@ -632,6 +765,10 @@ def collect_heartbeat(graph, repo, home=None, runner=None, now=None):
     result["source"] = "heartbeat.json" if cfg else (
         "graph heartbeat object" if graph_rec else None)
     result["installed"] = bool(cfg or graph_rec)
+    raw = {"effective_ts": None, "session_stamp": None, "session_ttl": 3600,
+           "session_pid": None, "session_exists": False,
+           "session_parsed": False, "last_tick_at": None,
+           "interval_seconds": None}
     if cfg:
         hb = _heartbeat_mod()
         limit = None
@@ -644,9 +781,9 @@ def collect_heartbeat(graph, repo, home=None, runner=None, now=None):
             parsed_until = _parse_iso(result["until"])
             limit = parsed_until.timestamp() if parsed_until else None
         if limit:
+            raw["effective_ts"] = limit
             result["effective_until"] = datetime.datetime.fromtimestamp(
                 limit, datetime.timezone.utc).isoformat()
-            result["expired"] = limit <= moment.timestamp()
     ticks = []
     try:
         with open(os.path.join(state, "heartbeat.log"), encoding="utf-8") as handle:
@@ -659,31 +796,22 @@ def collect_heartbeat(graph, repo, home=None, runner=None, now=None):
         ticks = []
     result["recent_ticks"] = ticks[-10:]
     result["last_tick"] = ticks[-1] if ticks else None
-    if ticks and result["interval_seconds"]:
-        last_at = _parse_iso(ticks[-1].get("at"))
-        if last_at:
-            result["next_tick_approx"] = (
-                last_at + datetime.timedelta(seconds=result["interval_seconds"])).isoformat()
+    raw["last_tick_at"] = ticks[-1].get("at") if ticks else None
+    raw["interval_seconds"] = result["interval_seconds"]
     info_path = os.path.join(state, "session.lock", "info.json")
-    session_live = None
+    raw["session_exists"] = os.path.exists(info_path)
     try:
         with open(info_path, encoding="utf-8") as handle:
             info = json.load(handle)
-        stamp = _parse_iso(info.get("ts")) if isinstance(info, dict) else None
-        ttl = info.get("ttl_seconds", 3600) if isinstance(info, dict) else 3600
-        if stamp:
-            fresh = (moment - stamp).total_seconds() <= float(ttl)
-            pid = info.get("pid")
-            alive = fresh
-            if fresh and isinstance(pid, int):
-                try:
-                    os.kill(pid, 0)
-                except OSError:
-                    alive = False
-            session_live = bool(alive)
+        if isinstance(info, dict):
+            raw["session_parsed"] = True
+            raw["session_stamp"] = _clean_str(info.get("ts"))
+            raw["session_ttl"] = info.get("ttl_seconds", 3600)
+            raw["session_pid"] = info.get("pid")
     except (OSError, ValueError, TypeError):
-        session_live = False if os.path.exists(info_path) else None
-    result["session_live"] = session_live
+        pass
+    result.update(_heartbeat_time_fields(raw, moment, pid_alive=pid_alive))
+    result["_hb_raw"] = raw
     try:
         with open(os.path.join(state, "run.lock", "pid"), encoding="utf-8") as handle:
             text = handle.read().strip()
@@ -766,11 +894,23 @@ def _number(value):
 def collect_quota(runner=None, cache=None, now=None):
     """Muse and Agy account quota via their usage commands.
 
-    `cache` is accepted for signature compatibility with earlier
-    drafts; the Collector owns the 5-minute cache. Any failure,
+    Round-2 choice for the ``collect_quota(runner, cache, now)``
+    contract: a dict ``cache`` is honoured. When it holds ``data``
+    younger than ``QUOTA_TTL_SECONDS`` (the R4 five-minute quota
+    cadence, which overrides the older draft text), the cached data
+    is returned without running any vendor command. The Collector
+    keeps its own cache with its configured TTL and passes no dict;
+    standalone callers pass one dict and reuse it. Any failure,
     timeout or unexpected shape yields ``unknown`` per vendor.
     """
     runner = runner or default_runner
+    moment = _resolve_now(now)
+    if isinstance(cache, dict) and isinstance(cache.get("data"), dict):
+        fetched = cache.get("fetched_at")
+        fetched_moment = _resolve_now(fetched) if fetched is not None else None
+        if fetched_moment is not None and fetched is not None and \
+                (moment - fetched_moment).total_seconds() < QUOTA_TTL_SECONDS:
+            return copy.deepcopy(cache["data"])
     result = {
         "muse": _unknown_quota("muse usage --json"),
         "agy": _unknown_quota("agy usage --json"),
@@ -832,6 +972,8 @@ def collect_quota(runner=None, cache=None, now=None):
                     "window_resets_at": None, "weekly_resets_at": None,
                     "buckets": parsed, "min_remaining_fraction": min(fracs),
                 }
+    if isinstance(cache, dict):
+        cache.update({"data": copy.deepcopy(result), "fetched_at": moment})
     return result
 
 
@@ -975,6 +1117,12 @@ def _project_task(task, git_info):
         "base_sha": _clean_str(task.get("base_sha")),
         "tip_sha": _clean_str(task.get("tip_sha")),
         "real_tip": (git_info or {}).get("real_tip"),
+        "own_commits": (git_info or {}).get("own_commits"),
+        "upstream": (git_info or {}).get("upstream"),
+        "upstream_ahead": (git_info or {}).get("upstream_ahead"),
+        "upstream_behind": (git_info or {}).get("upstream_behind"),
+        "merged": (git_info or {}).get("merged"),
+        "merged_reason": (git_info or {}).get("merged_reason"),
         "worktree": _clean_str(task.get("worktree")),
         "review": review_proj,
         "verifications": verifications,
@@ -1013,27 +1161,70 @@ def _lamp(lamp_id, level, label, detail):
     return {"id": lamp_id, "level": level, "label": label, "detail": detail}
 
 
+def _plan_failed(snapshot):
+    """True when the snapshot carries a plan-load failure."""
+    if snapshot.get("plan_error"):
+        return True
+    sources = snapshot.get("sources") or {}
+    plan_source = sources.get("plan") if isinstance(sources, dict) else None
+    return bool(isinstance(plan_source, dict) and plan_source.get("error"))
+
+
+def _git_available(snapshot):
+    """Git availability for the lamps.
+
+    Snapshots built by ``_build_snapshot`` carry an explicit
+    ``git_available`` flag. The fallback keeps hand-built snapshots
+    (older tests and proof scripts) behaving as before: a git source
+    error means unavailable, anything else means available.
+    """
+    if "git_available" in snapshot:
+        return bool(snapshot.get("git_available"))
+    if snapshot.get("git_error"):
+        return False
+    sources = snapshot.get("sources") or {}
+    git_source = sources.get("git") if isinstance(sources, dict) else None
+    if isinstance(git_source, dict) and git_source.get("error"):
+        return False
+    return True
+
+
 def warning_lights(snapshot):
-    """The eleven v1 lamps. Levels: ok, amber, red, unknown.
+    """The eleven v1 lamps. Levels: green, amber, red, unknown.
 
     Rules follow round 2 section 6 exactly, with R4's quota cache
     behind the collectors. Unknown is grey, never green and never a
-    fabricated zero.
+    fabricated zero: a plan-load failure makes the graph lamp red
+    and the plan-derived lamps unknown, and missing git makes the
+    restart, review and worktrees lamps unknown instead of green.
     """
     snapshot = snapshot or {}
     tasks = snapshot.get("tasks") or []
     by_id = {t.get("id"): t for t in tasks if isinstance(t, dict)}
     lamps = []
+    plan_failed = _plan_failed(snapshot)
+    git_ok = _git_available(snapshot) and not plan_failed
 
     errors = snapshot.get("validation_errors") or []
-    lamps.append(_lamp(
-        "graph", "red" if errors else "ok", "Graf",
-        "; ".join(str(e) for e in errors[:3]) if errors else "validate without errors"))
+    if plan_failed:
+        detail = snapshot.get("plan_error") or "plan could not be loaded"
+        lamps.append(_lamp("graph", "red", "Graf",
+                           "plan load failed: %s" % detail))
+    else:
+        lamps.append(_lamp(
+            "graph", "red" if errors else "green", "Graf",
+            "; ".join(str(e) for e in errors[:3]) if errors else "validate without errors"))
 
     restarts = (snapshot.get("warnings") or {}).get("restart") or []
-    lamps.append(_lamp(
-        "restart", "red" if restarts else "ok", "Återstart",
-        "; ".join(restarts[:2]) if restarts else "no restart warnings"))
+    if restarts:
+        lamps.append(_lamp("restart", "red", "Återstart",
+                           "; ".join(restarts[:2])))
+    elif not git_ok:
+        lamps.append(_lamp("restart", "unknown", "Återstart",
+                           "git state unknown - restart warnings cannot be checked"))
+    else:
+        lamps.append(_lamp("restart", "green", "Återstart",
+                           "no restart warnings"))
 
     stale, missing_review = [], []
     for task in tasks:
@@ -1043,14 +1234,22 @@ def warning_lights(snapshot):
             stale.append(task.get("id"))
         if task.get("status") == "review" and not review.get("sha"):
             missing_review.append(task.get("id"))
+    unverifiable = [t.get("id") for t in tasks
+                    if (t.get("review") or {}).get("sha") and not t.get("real_tip")]
     if stale:
         lamps.append(_lamp("review", "red", "Reviewaktualitet",
                            "stale review on %s" % ", ".join(str(s) for s in stale)))
     elif missing_review:
         lamps.append(_lamp("review", "amber", "Reviewaktualitet",
                            "no review recorded for %s" % ", ".join(str(s) for s in missing_review)))
+    elif not git_ok or unverifiable:
+        lamps.append(_lamp("review", "unknown", "Reviewaktualitet",
+                           "branch tips unknown - review freshness cannot be checked"
+                           if not git_ok else
+                           "review SHA cannot be compared with a tip on %s"
+                           % ", ".join(str(s) for s in unverifiable)))
     else:
-        lamps.append(_lamp("review", "ok", "Reviewaktualitet",
+        lamps.append(_lamp("review", "green", "Reviewaktualitet",
                            "review SHA matches branch tip where recorded"))
 
     runs = snapshot.get("runs") or []
@@ -1086,7 +1285,7 @@ def warning_lights(snapshot):
         lamps.append(_lamp("agents", "unknown", "Agenter",
                            "no registered runs - liveness unknown, not ok"))
     else:
-        lamps.append(_lamp("agents", "ok", "Agenter",
+        lamps.append(_lamp("agents", "green", "Agenter",
                            "%d live run(s) for %d in-progress task(s)"
                            % (sum(len(v) for v in live_by_task.values()),
                               sum(1 for t in tasks if t.get("status") == "in_progress"))))
@@ -1100,7 +1299,7 @@ def warning_lights(snapshot):
                            "no new tip or change for over %d minutes (heuristic): %s"
                            % (QUIET_MINUTES, ", ".join(str(q) for q in quiet[:3]))))
     elif any(r.get("liveness") == "live" for r in runs):
-        lamps.append(_lamp("quiet", "ok", "Tyst agent",
+        lamps.append(_lamp("quiet", "green", "Tyst agent",
                            "activity within %d minutes (heuristic)" % QUIET_MINUTES))
     else:
         lamps.append(_lamp("quiet", "unknown", "Tyst agent",
@@ -1108,14 +1307,25 @@ def warning_lights(snapshot):
 
     dirty_other = []
     for wt in snapshot.get("worktrees") or []:
+        if not wt.get("uncommitted"):
+            continue
         owner = by_id.get(wt.get("task"))
-        if wt.get("uncommitted") and owner \
-                and owner.get("status") not in ("in_progress", "repairing"):
+        if owner is None:
+            # A dirty worktree with no owning task still counts.
             dirty_other.append(wt.get("path"))
-    lamps.append(_lamp(
-        "worktrees", "amber" if dirty_other else "ok", "Arbetskopior",
-        "uncommitted changes outside active work: %s" % ", ".join(str(d) for d in dirty_other[:2])
-        if dirty_other else "clean outside active work"))
+        elif owner.get("status") not in ("in_progress", "repairing"):
+            dirty_other.append(wt.get("path"))
+    if dirty_other:
+        lamps.append(_lamp(
+            "worktrees", "amber", "Arbetskopior",
+            "uncommitted changes outside active work: %s" % ", ".join(str(d) for d in dirty_other[:2])))
+    elif not git_ok:
+        lamps.append(_lamp(
+            "worktrees", "unknown", "Arbetskopior",
+            "worktree state unknown - git unavailable"))
+    else:
+        lamps.append(_lamp("worktrees", "green", "Arbetskopior",
+                           "clean outside active work"))
 
     hb = snapshot.get("heartbeat") or {}
     if not hb.get("installed"):
@@ -1132,16 +1342,23 @@ def warning_lights(snapshot):
         lamps.append(_lamp("autopilot", "unknown", "Autopilot",
                            "scheduler state unknown"))
     else:
-        lamps.append(_lamp("autopilot", "ok", "Autopilot",
+        lamps.append(_lamp("autopilot", "green", "Autopilot",
                            "heartbeat loaded; effective expiry %s (heartbeat expiry, not mandate)"
                            % hb.get("effective_until")))
 
     open_q = [q.get("id") for q in snapshot.get("questions") or []
               if not q.get("answered")]
-    lamps.append(_lamp(
-        "questions", "amber" if open_q else "ok", "Frågor",
-        "%d unanswered question(s) block work: %s" % (len(open_q), ", ".join(str(q) for q in open_q[:3]))
-        if open_q else "no unanswered questions"))
+    if open_q:
+        lamps.append(_lamp(
+            "questions", "amber", "Frågor",
+            "%d unanswered question(s) block work: %s"
+            % (len(open_q), ", ".join(str(q) for q in open_q[:3]))))
+    elif plan_failed:
+        lamps.append(_lamp("questions", "unknown", "Frågor",
+                           "questions unknown - plan could not be loaded"))
+    else:
+        lamps.append(_lamp("questions", "green", "Frågor",
+                           "no unanswered questions"))
 
     quota = snapshot.get("quota") or {}
     muse = quota.get("muse") or {}
@@ -1149,21 +1366,24 @@ def warning_lights(snapshot):
         lamps.append(_lamp("muse_quota", "unknown", "Muse-kvot",
                            "collection failed - unknown, not zero"))
     else:
+        # Round-2 choice for Minor 5: the 80/95 percent thresholds
+        # apply to the weekly window only, as round2 section 6 sets
+        # them. The shorter window is still shown on its gauge, but
+        # it does not move this lamp; a missing weekly value is
+        # unknown, not a fallback to the window.
         weekly = muse.get("weekly_used_percent")
-        window = muse.get("window_used_percent")
-        worst = max([v for v in (weekly, window) if isinstance(v, (int, float))],
-                    default=None)
-        if worst is None:
-            lamps.append(_lamp("muse_quota", "unknown", "Muse-kvot", "no percentages reported"))
-        elif worst >= 95:
+        if not isinstance(weekly, (int, float)) or isinstance(weekly, bool):
+            lamps.append(_lamp("muse_quota", "unknown", "Muse-kvot",
+                               "weekly percentage not reported - unknown"))
+        elif weekly >= 95:
             lamps.append(_lamp("muse_quota", "red", "Muse-kvot",
-                               "%.0f%% used (red at 95%%)" % worst))
-        elif worst >= 80:
+                               "%.0f%% of the weekly window used (red at 95%%)" % weekly))
+        elif weekly >= 80:
             lamps.append(_lamp("muse_quota", "amber", "Muse-kvot",
-                               "%.0f%% used (amber at 80%%)" % worst))
+                               "%.0f%% of the weekly window used (amber at 80%%)" % weekly))
         else:
-            lamps.append(_lamp("muse_quota", "ok", "Muse-kvot",
-                               "%.0f%% used" % worst))
+            lamps.append(_lamp("muse_quota", "green", "Muse-kvot",
+                               "%.0f%% of the weekly window used" % weekly))
 
     agy = quota.get("agy") or {}
     if agy.get("status") != "ok" or agy.get("min_remaining_fraction") is None:
@@ -1178,16 +1398,16 @@ def warning_lights(snapshot):
             lamps.append(_lamp("agy_quota", "amber", "Agy-kvot",
                                "under 10 percent remaining in a group"))
         else:
-            lamps.append(_lamp("agy_quota", "ok", "Agy-kvot",
+            lamps.append(_lamp("agy_quota", "green", "Agy-kvot",
                                "%.0f percent remaining in the tightest group" % (frac * 100)))
 
     mandate = snapshot.get("mandate") or {}
-    if mandate.get("machine_readable"):
-        lamps.append(_lamp("mandate", "ok", "Mandat",
-                           "machine-readable mandate until %s" % mandate.get("mandate_until")))
-    else:
-        lamps.append(_lamp("mandate", "unknown", "Mandat",
-                           "no machine-readable mandate in v1; heartbeat expiry shown separately"))
+    # v1 stays grey until C3 provides a validated machine-readable
+    # mandate: a non-empty graph mandate object alone never turns
+    # this lamp green, and its `until` is not parsed as a mandate.
+    lamps.append(_lamp("mandate", "unknown", "Mandat",
+                       "no validated machine-readable mandate in v1 (grey until C3); "
+                       "heartbeat expiry shown separately, not as the mandate"))
     return lamps
 
 
@@ -1267,8 +1487,13 @@ class Collector:
                  runner=None, now=None, git_ttl=GIT_TTL_SECONDS,
                  quota_ttl=QUOTA_TTL_SECONDS, pid_alive=None):
         self.plan_path = os.path.abspath(plan) if plan else None
-        self.repo = repo
-        self.runs_dir = runs_dir
+        # Resolve the repo and the runs directory exactly once, here,
+        # through the injectable runner (nice + timeout in the default
+        # runner). Resolving per poll would spawn a real git
+        # subprocess outside the runner on every snapshot.
+        self.runner = runner or default_runner
+        self.repo = repo if repo else self._resolve_repo()
+        self.runs_dir = runs_dir if runs_dir else self._resolve_runs_dir()
         self.home = home or os.path.expanduser("~")
         self.runner = runner or default_runner
         self.now = now
@@ -1283,6 +1508,33 @@ class Collector:
         self._hb_cache = {"sig": None, "data": None, "fetched_at": None}
         self._git_cache = {"data": None, "fetched_at": None, "error": None}
         self._quota_cache = {"data": None, "fetched_at": None}
+
+    # -- one-time resolution (through the runner, never per poll) ---------
+
+    def _resolve_repo(self):
+        """`git rev-parse --show-toplevel` from the plan directory."""
+        if not self.plan_path:
+            return None
+        base = os.path.dirname(self.plan_path) or "."
+        rc, out = _run_cmd(self.runner,
+                           ["git", "-C", base, "rev-parse", "--show-toplevel"],
+                           timeout=GIT_TIMEOUT_SECONDS)
+        return out.strip() if rc == 0 and out.strip() else None
+
+    def _resolve_runs_dir(self):
+        """`<git-common-dir>/jstack/runs`, mirroring runs.runs_dir_for
+        but through the injectable runner instead of a raw subprocess."""
+        if not self.repo:
+            return None
+        rc, out = _run_cmd(self.runner,
+                           ["git", "-C", self.repo, "rev-parse",
+                            "--git-common-dir"],
+                           timeout=GIT_TIMEOUT_SECONDS)
+        path = out.strip() if rc == 0 else ""
+        if not path:
+            return None
+        common = path if os.path.isabs(path) else os.path.join(self.repo, path)
+        return os.path.join(os.path.realpath(common), "jstack", "runs")
 
     # -- source loaders (called under lock) --------------------------------
 
@@ -1315,26 +1567,9 @@ class Collector:
                       "fetched_at": moment})
         return graph, error
 
-    def _repo_for(self, graph):
-        if self.repo:
-            return self.repo
-        cli = _cli()
-        if cli is not None and self.plan_path:
-            try:
-                return cli.git_repo_for(self.plan_path, None)
-            except Exception:
-                return None
-        return None
-
-    def _load_runs(self, repo, moment):
+    def _load_runs(self, moment):
         cache = self._runs_cache
         directory = self.runs_dir
-        if not directory and repo:
-            try:
-                import runs as runs_mod
-                directory = runs_mod.runs_dir_for(repo)
-            except Exception:
-                directory = None
         sig = _dir_sig(directory) if directory else None
         if sig == cache["sig"] and cache["fetched_at"] is not None \
                 and cache.get("directory") == directory:
@@ -1364,11 +1599,20 @@ class Collector:
                    _dir_sig(os.path.join(state, "session.lock")),
                    _dir_sig(os.path.join(state, "run.lock")))
         if sig == cache["sig"] and cache["data"] is not None:
-            return cache["data"]
-        data = collect_heartbeat(graph or {}, repo, home=self.home,
-                                 runner=self.runner, now=moment)
-        cache.update({"sig": sig, "data": data, "fetched_at": moment})
-        return data
+            # Files unchanged, but expiry and session freshness are
+            # time-derived: recompute them from the cached raw fields
+            # so an expired heartbeat does not freeze as green.
+            data = copy.deepcopy(cache["data"])
+            data.update(_heartbeat_time_fields(
+                cache.get("raw") or {}, moment, pid_alive=self.pid_alive))
+            return data
+        fresh = collect_heartbeat(graph or {}, repo, home=self.home,
+                                  runner=self.runner, now=moment,
+                                  pid_alive=self.pid_alive)
+        raw = fresh.pop("_hb_raw", None) or {}
+        cache.update({"sig": sig, "data": fresh, "raw": raw,
+                      "fetched_at": moment})
+        return fresh
 
     def _load_git(self, graph, repo, moment, refresh):
         cache = self._git_cache
@@ -1398,8 +1642,8 @@ class Collector:
         with self._lock:
             moment = _resolve_now(self.now)
             graph, plan_error = self._load_plan(moment)
-            repo = self._repo_for(graph)
-            records, corrupt, runs_error = self._load_runs(repo, moment)
+            repo = self.repo
+            records, corrupt, runs_error = self._load_runs(moment)
             git, git_error = self._load_git(graph, repo, moment, refresh)
             heartbeat = self._load_heartbeat(graph, repo, moment)
             quota = self._load_quota(moment)
@@ -1501,11 +1745,16 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
             "candidate_sha": _clean_str(graph.get("candidate_sha")),
             "candidate_sha_short": _short(_clean_str(graph.get("candidate_sha"))),
         },
+        "plan_error": plan_error,
+        "git_available": bool((git or {}).get("available")),
+        "git_error": git_error,
         "mandate": {
-            "machine_readable": bool(mandate_rec),
+            "machine_readable": False,
+            "graph_object_present": bool(mandate_rec),
             "mandate_until": _clean_str(mandate_rec.get("until") or mandate_rec.get("mandate_until")),
-            "note": "no machine-readable mandate in v1; shown time is the heartbeat expiry, not the mandate"
-                    if not mandate_rec else "machine-readable mandate present in the graph",
+            "note": "no validated machine-readable mandate in v1 (grey until C3); "
+                    "a graph mandate object is not parsed as a mandate, and the shown "
+                    "time is the heartbeat expiry, not the mandate",
         },
         "validation_errors": validation,
         "warnings": {"size": size_warns, "review_rounds": round_warns,
@@ -1581,6 +1830,7 @@ h1{font-size:22px;margin:0;letter-spacing:.01em} h2{font-size:15px;margin:0} h3{
 .lamp{display:flex;gap:7px;align-items:center;border:1px solid var(--line);border-radius:8px;padding:5px 10px 5px 8px;background:var(--panel);font-size:12.5px;cursor:default}
 .lamp .shape{font-size:13px;line-height:1;width:16px;text-align:center}
 .lamp .lvl{font-family:var(--mono);font-size:10px;letter-spacing:.08em;border:1px solid currentColor;border-radius:4px;padding:0 4px}
+.lamp.green{color:var(--green)} .lamp.green .nm{color:var(--ink)}
 .lamp.ok{color:var(--green)} .lamp.ok .nm{color:var(--ink)}
 .lamp.amber{color:var(--amber);background:var(--amber-bg);border-color:#57451a} .lamp.amber .nm{color:var(--ink)}
 .lamp.red{color:var(--red);background:var(--red-bg);border-color:#5c2424} .lamp.red .nm{color:var(--ink)}
@@ -1678,8 +1928,8 @@ function fmtTime(iso){ if(!iso) return "okänt"; const d=new Date(iso); return i
   d.toLocaleString("sv-SE",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}); }
 function fmtAge(sec){ if(sec==null) return "okänt"; if(sec<60) return sec+" s"; if(sec<3600) return Math.round(sec/60)+" min"; return (sec/3600).toFixed(1)+" h"; }
 /* Shape + colour + word: never colour alone. ● ok, ▲ amber, ◆ red, □ unknown, ◐ info */
-const SHAPE = {ok:"●", amber:"▲", red:"◆", unknown:"□", info:"◐"};
-const LWORD = {ok:"OK", amber:"AMBER", red:"RED", unknown:"UNKNOWN", info:"INFO"};
+const SHAPE = {ok:"●", green:"●", amber:"▲", red:"◆", unknown:"□", info:"◐"};
+const LWORD = {ok:"OK", green:"GREEN", amber:"AMBER", red:"RED", unknown:"UNKNOWN", info:"INFO"};
 function chip(level, text){ return '<span class="chip '+level+'"><span aria-hidden="true">'+(SHAPE[level]||"□")+'</span><span class="t">'+esc(text)+"</span></span>"; }
 function lampHtml(l){ return '<span class="lamp '+l.level+'" title="'+esc(l.detail)+'"><span class="shape" aria-hidden="true">'+SHAPE[l.level]+
   '</span><span class="nm">'+esc(l.label)+'</span><span class="lvl">'+LWORD[l.level]+"</span></span>"; }
@@ -1793,7 +2043,9 @@ function panelGraph(p){
     "<td>"+statusChip(t,p)+"</td><td>"+esc((t.blocked_by||[]).join(", ")||"—")+"</td>" +
     '<td class="mono">'+esc(t.branch||"—")+"</td><td class='mono'>"+esc(t.base_sha||"—")+"</td>" +
     '<td class="mono">'+esc(t.tip_sha||"—")+"</td><td class='mono'>"+esc(t.real_tip||"okänt")+"</td>" +
-    "<td>"+(t.review ? chip(stale?"red":"ok", stale?"inaktuell "+t.review.sha:"gäller spetsen") : chip("unknown","ingen review"))+"</td>" +
+    "<td>"+(t.review ? (stale ? chip("red","inaktuell "+t.review.sha)
+            : (t.real_tip ? chip("ok","gäller spetsen") : chip("unknown","okänt — verklig spets okänd, gäller spetsen ej verifierat")))
+            : chip("unknown","ingen review"))+"</td>" +
     "<td>"+chip(gateLevel(t.gate), t.gate)+"</td></tr>";
   }).join("");
   return '<section class="panel span12"><header><h2>Graf och frontier</h2><span class="src">planens jstack-graph · ready_tasks()</span></header>' +
@@ -1873,7 +2125,7 @@ function render(){
     '<p class="faint">Lässkyddad ögonblicksbild, planen är sanningskällan. '+(p.errors&&p.errors.length? "Källfel: "+esc(p.errors.join("; ")) : "")+'</p>' +
     '<div class="stale" id="stale">◆ FÖRÅLDRAD ÖGONBLICKSBILD — senaste lyckade hämtning '+fmtTime(lastOkAt)+'.</div>' +
     '<div class="lamps" role="group" aria-label="Varningslampor">'+(p.lamps||[]).map(lampHtml).join("")+"</div>" +
-    '<p class="faint">Håll musen över en lampa för motivering. Form och nivåord bär alltid betydelsen: ● OK, ▲ AMBER, ◆ RED, □ UNKNOWN. Okänt är grått — aldrig noll och aldrig grönt.</p>' +
+    '<p class="faint">Håll musen över en lampa för motivering. Form och nivåord bär alltid betydelsen: ● GREEN, ▲ AMBER, ◆ RED, □ UNKNOWN. Okänt är grått — aldrig noll och aldrig grönt.</p>' +
     sourceAges(p) +
     '<div class="grid">'+panelAutopilot(p)+panelBlockers(p)+panelGraph(p)+panelAgents(p)+panelGit(p)+panelQuota(p)+panelEvidence(p)+"</div>" +
     '<footer>Lässkyddad cockpit för ett projekt. Planen och CLI-grindarna avgör status; cockpiten är aldrig en andra sanningskälla och kan aldrig flytta en uppgift. Klicka på uppgifter och agenter för detaljpaneler.</footer></main>';
@@ -1935,17 +2187,21 @@ document.addEventListener("keydown", e=>{
   if((e.key==="Enter"||e.key===" ") ){ const n=e.target.closest && e.target.closest("[data-task]");
     if(n && n.tagName==="g"){ e.preventDefault(); drawerTask(n.dataset.task); } }
 });
-/* Live runtimes tick once per second for live runs only. */
-setInterval(()=>{ document.querySelectorAll(".runtime[data-live='true']").forEach(el=>{
+/* Live runtimes tick once per second for live runs only, and only
+   while the snapshot is fresh: a stale snapshot must not keep
+   counting as if it were live. */
+let snapshotStale = false;
+setInterval(()=>{ if(snapshotStale) return; document.querySelectorAll(".runtime[data-live='true']").forEach(el=>{
   el.dataset.base=Number(el.dataset.base)+1; el.textContent=fmtRuntime(Number(el.dataset.base)); }); }, 1000);
 /* Tiered polling (R4): about every 10 s, paused while the tab is hidden. */
 async function fetchSnapshot(manual){
   try{
     const res = await fetch("/api/snapshot.json" + (manual? "?refresh=1" : ""), {headers:{"Accept":"application/json"}});
     if(!res.ok) throw new Error("HTTP "+res.status);
-    SNAPSHOT = await res.json(); lastOkAt = SNAPSHOT.generated_at;
+    SNAPSHOT = await res.json(); lastOkAt = SNAPSHOT.generated_at; snapshotStale = false;
     render(); const st=document.getElementById("stale"); if(st) st.classList.remove("show");
   }catch(err){
+    snapshotStale = true;
     const st=document.getElementById("stale"); if(st){ st.classList.add("show"); }
   }
 }
@@ -1963,7 +2219,7 @@ def _snapshot_json_text(snapshot):
     return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
-def render_html(snapshot, static=False):
+def render_html(snapshot, static=False, nonce=None):
     """Return a self-contained HTML page for `snapshot`.
 
     All plan and log text reaches the page either through this JSON
@@ -1972,11 +2228,21 @@ def render_html(snapshot, static=False):
     ``static=True`` the page never polls (the ``--html`` export);
     otherwise it polls ``/api/snapshot.json`` every 10 seconds and
     pauses while hidden.
+
+    The inline style and script carry a CSP ``nonce``: the HTTP
+    handler generates a fresh nonce per response and sends the
+    matching ``script-src``/``style-src`` header, so the page's own
+    code is permitted while ``default-src 'self'`` still blocks
+    everything else. A static export generates its own nonce; a
+    file has no CSP header to match it against.
     """
     name = "jstack cockpit"
     project = (snapshot or {}).get("project") or {}
     if project.get("name"):
         name = "jstack cockpit - %s" % project["name"]
+    if not nonce:
+        nonce = secrets.token_urlsafe(24)
+    nonce_attr = ' nonce="%s"' % html.escape(nonce, quote=True)
     js = (_PAGE_JS
           .replace("__SNAPSHOT_JSON__", _snapshot_json_text(snapshot or {}))
           .replace("__STATIC__", "true" if static else "false"))
@@ -1984,13 +2250,22 @@ def render_html(snapshot, static=False):
         "<!doctype html>\n"
         '<html lang="sv">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>%s</title>\n<style>%s</style>\n</head>\n<body>\n"
+        "<title>%s</title>\n<style%s>%s</style>\n</head>\n<body>\n"
         '<div id="app"></div>\n'
         '<div class="overlay" id="overlay"></div>\n'
         '<aside class="drawer" id="drawer" aria-label="Detaljpanel"></aside>\n'
         '<div class="toast" id="toast" role="status"></div>\n'
-        "<script>%s</script>\n</body>\n</html>\n"
-        % (html.escape(name), _PAGE_CSS, js))
+        "<script%s>%s</script>\n</body>\n</html>\n"
+        % (html.escape(name), nonce_attr, _PAGE_CSS, nonce_attr, js))
+
+
+def _csp_header(nonce=None):
+    """Content-Security-Policy value, with the per-response nonce
+    for the page's own inline style and script when given."""
+    if nonce:
+        return ("default-src 'self'; script-src 'self' 'nonce-%s'; "
+                "style-src 'self' 'nonce-%s'" % (nonce, nonce))
+    return "default-src 'self'"
 
 
 # --------------------------------------------------------------------------
@@ -2015,6 +2290,26 @@ def _host_ok(host):
     return name in ("127.0.0.1", "localhost")
 
 
+def _refresh_allowed(headers):
+    """Whether a cross-origin request may force a refresh.
+
+    ``?refresh=1`` bypasses the git TTL, so a foreign page must not
+    be able to trigger it (an ``<img>`` request carries our Host and
+    passes the Host check). Cross-site fetches and foreign Origin
+    headers lose refresh rights; absent headers (the cockpit's own
+    poll, curl) keep them.
+    """
+    fetch_site = headers.get("Sec-Fetch-Site")
+    if fetch_site and fetch_site.strip().lower() == "cross-site":
+        return False
+    origin = headers.get("Origin")
+    if origin:
+        host = urlparse(origin).hostname
+        if host is None or host.lower() not in ("127.0.0.1", "localhost"):
+            return False
+    return True
+
+
 def make_handler(snapshot_fn):
     """Return a handler class answering GET/HEAD on the three paths.
 
@@ -2030,12 +2325,21 @@ def make_handler(snapshot_fn):
         def log_message(self, fmt, *args):
             pass
 
-        def _send(self, code, body, content_type):
+        def __getattr__(self, name):
+            # BaseHTTPRequestHandler looks up do_<METHOD> and answers
+            # 501 when it is missing. Any method other than GET/HEAD
+            # must be 405 instead, including unmapped ones such as
+            # PROPFIND: refuse every other do_* lookup here.
+            if name.startswith("do_"):
+                return self._refuse_method
+            raise AttributeError(name)
+
+        def _send(self, code, body, content_type, nonce=None):
             if isinstance(body, str):
                 body = body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Security-Policy", _CSP)
+            self.send_header("Content-Security-Policy", _csp_header(nonce))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
@@ -2051,7 +2355,7 @@ def make_handler(snapshot_fn):
             self.send_response(405)
             self.send_header("Allow", "GET, HEAD")
             self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Content-Security-Policy", _CSP)
+            self.send_header("Content-Security-Policy", _csp_header())
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if self.command != "HEAD":
@@ -2075,19 +2379,23 @@ def make_handler(snapshot_fn):
             refresh = False
             if path == "/api/snapshot.json":
                 qs = parse_qs(parsed.query)
-                refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes")
+                refresh = qs.get("refresh", [""])[0] in ("1", "true", "yes") \
+                    and _refresh_allowed(self.headers)
             try:
                 snapshot = snapshot_fn(refresh=refresh)
-            except Exception as exc:
-                self._send(500, json.dumps({"error": "snapshot failed: %s" % exc}),
+            except Exception:
+                # Generic body: exception text can carry paths and
+                # other local detail the client does not need.
+                self._send(500, json.dumps({"error": "snapshot failed"}),
                            "application/json; charset=utf-8")
                 return
             if path == "/api/snapshot.json":
                 self._send(200, json.dumps(snapshot, ensure_ascii=False),
                            "application/json; charset=utf-8")
             else:
-                self._send(200, render_html(snapshot),
-                           "text/html; charset=utf-8")
+                nonce = secrets.token_urlsafe(24)
+                self._send(200, render_html(snapshot, nonce=nonce),
+                           "text/html; charset=utf-8", nonce=nonce)
 
         def do_GET(self):
             self._handle()
@@ -2168,7 +2476,7 @@ def _atomic_write(path, text):
 
 
 def dispatch_cockpit(args, plan_path, repo):
-    """Run `cockpit [--port N] [--refresh] [--html FILE] [--runs-dir DIR]`.
+    """Run `cockpit [--port N] [--html FILE] [--runs-dir DIR]`.
 
     Read-only: takes no plan lock and writes nothing except the
     explicit ``--html`` file.

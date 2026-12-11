@@ -120,6 +120,9 @@ class FakeRunner:
         self.own_counts = {}
         self.left_right = {}
         self.ancestors = set()
+        self.commits = set()
+        self.cherry = {}
+        self.git_head_rc = 0
         self.head_time = "1794374400"
 
     def __call__(self, cmd, timeout=None):
@@ -136,10 +139,23 @@ class FakeRunner:
             return self.scheduler_rc, ""
         if cmd[:2] == ["git", "-C"] and len(cmd) >= 4:
             repo, args = cmd[2], cmd[3:]
+            if args and args[0] == "--no-optional-locks":
+                args = args[1:]
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return 0, repo + "\n"
+            if args[:2] == ["rev-parse", "--git-common-dir"]:
+                return 0, os.path.join(repo, ".git") + "\n"
+            if args[:2] == ["cat-file", "-e"] and len(args) == 3:
+                return (0, "") if args[2][:-len("^{commit}")] in self.commits else (1, "")
+            if args[:1] == ["cherry"] and len(args) == 3:
+                if (args[1], args[2]) in self.cherry:
+                    return 0, self.cherry[(args[1], args[2])]
+                return 1, ""
             if args[:2] == ["rev-parse", "--verify"] and len(args) == 3:
                 ref = args[2]
                 if ref == "HEAD":
-                    return 0, HEAD_SHA + "\n"
+                    return (self.git_head_rc,
+                            HEAD_SHA + "\n" if self.git_head_rc == 0 else "")
                 if ref.endswith("@{upstream}"):
                     branch = ref[:-len("@{upstream}")]
                     if branch in self.upstreams:
@@ -269,7 +285,7 @@ class TestSnapshotMatchesStatus(CockpitCase):
         self.assertEqual(snap["frontier"], expected_frontier)
         self.assertEqual(snap["frontier"], ["T1"])
         self.assertEqual(snap["tasks"][1]["blocked_by"], ["T1"])
-        self.assertEqual(lamp(snap, "graph")["level"], "ok")
+        self.assertEqual(lamp(snap, "graph")["level"], "green")
         self.assertEqual(len(snap["lamps"]), 11)
 
     def test_git_frontier_when_git_unknown(self):
@@ -305,9 +321,15 @@ class TestGitCollection(CockpitCase):
         self.assertEqual(entry["ahead_integration"], 3)
         self.assertEqual(entry["behind_integration"], 1)
         self.assertEqual(entry["own_commits"], 3)
-        self.assertEqual(entry["upstream_ahead"], 0)
-        self.assertEqual(entry["upstream_behind"], 2)
+        # rev-list --left-right "feat/t1...feat/t1@{upstream}" prints
+        # (only in feat/t1, only in upstream): "2\t0" is ahead=2.
+        self.assertEqual(entry["upstream_ahead"], 2)
+        self.assertEqual(entry["upstream_behind"], 0)
+        self.assertIn("2 ahead / 0 behind", entry["upstream"])
         self.assertIn("last known upstream", entry["upstream"])
+        # git status must not refresh/write the index.
+        self.assertIn(["git", "-C", wt_path, "--no-optional-locks",
+                       "status", "--porcelain"], self.runner.calls)
         self.assertEqual(got["tasks"]["T1"]["real_tip"], TIP_SHA)
         # Never fetch, never a shell, sequential argv only.
         for call in self.runner.git_calls():
@@ -402,6 +424,20 @@ class TestLampsAndAgents(CockpitCase):
         self.assertEqual(lamps["agy_quota"]["level"], "red")
         self.assertEqual(lamps["mandate"]["level"], "unknown")
         self.assertEqual(lamps["autopilot"]["level"], "unknown")
+        # Minor 5 (weekly-only choice): a hot short window with a
+        # cool week is green; a missing weekly value is unknown.
+        base["quota"]["muse"]["weekly_used_percent"] = 10.0
+        base["quota"]["muse"]["window_used_percent"] = 96.0
+        lamps = {l["id"]: l for l in cockpit.warning_lights(base)}
+        self.assertEqual(lamps["muse_quota"]["level"], "green")
+        base["quota"]["muse"]["weekly_used_percent"] = None
+        lamps = {l["id"]: l for l in cockpit.warning_lights(base)}
+        self.assertEqual(lamps["muse_quota"]["level"], "unknown")
+        # Minor 4: any mandate object alone never turns the lamp green.
+        base["mandate"] = {"machine_readable": True,
+                           "mandate_until": "2999-01-01T00:00:00+00:00"}
+        lamps = {l["id"]: l for l in cockpit.warning_lights(base)}
+        self.assertEqual(lamps["mandate"]["level"], "unknown")
 
     def test_autopilot_red_when_expired_or_not_loaded(self):
         self.write_heartbeat(cfg_until="2026-12-11T09:00:00+00:00")
@@ -414,6 +450,113 @@ class TestLampsAndAgents(CockpitCase):
         self.assertEqual(lamp(snap, "autopilot")["level"], "red")
         self.assertEqual(snap["heartbeat"]["effective_until"],
                          "2026-12-11T09:00:00+00:00")
+
+
+class TestUnknownStates(CockpitCase):
+    """Major 3 / Minor 6: unknown must never render green."""
+
+    def test_plan_load_failure_lamps_not_green(self):
+        plan = os.path.join(self.tmp, "BROKEN.md")
+        with open(plan, "w", encoding="utf-8") as fh:
+            fh.write("# Broken plan\n\nno jstack-graph block here\n")
+        snap = self.collector(plan).snapshot()
+        self.assertTrue(snap["plan_error"])
+        self.assertEqual(lamp(snap, "graph")["level"], "red")
+        for lamp_id in ("restart", "review", "worktrees", "questions"):
+            self.assertEqual(lamp(snap, lamp_id)["level"], "unknown", lamp_id)
+
+    def test_missing_git_lamps_unknown(self):
+        self.runner.git_head_rc = 1
+        graph = make_graph(task(
+            "T1", status="review", branch="feat/t1", tip_sha=TIP_SHA,
+            review={"sha": TIP_SHA, "verdict": "pass", "reviewer": "rev"}))
+        plan = write_plan(self.tmp, graph)
+        snap = self.collector(plan).snapshot()
+        self.assertFalse(snap["git_available"])
+        for lamp_id in ("restart", "review", "worktrees"):
+            self.assertEqual(lamp(snap, lamp_id)["level"], "unknown", lamp_id)
+
+    def test_dirty_unowned_worktree_raises_worktrees_lamp(self):
+        """Minor 6: a dirty worktree with no owning task still counts."""
+        self.runner.worktree_text = porcelain([
+            (self.repo, HEAD_SHA, "main"), ("/tmp/other", HEAD_SHA, "feat/other")])
+        self.runner.dirty_by_path = {"/tmp/other": " M x.py\n", self.repo: ""}
+        graph = make_graph(task("T1", status="ready", branch="feat/t1"))
+        plan = write_plan(self.tmp, graph)
+        snap = self.collector(plan).snapshot()
+        self.assertEqual(lamp(snap, "worktrees")["level"], "amber")
+
+    def test_branch_without_worktree_has_merged_and_upstream(self):
+        """Minor 6: known branch heads get git state without a worktree."""
+        self.runner.branch_heads = {"feat/t1": TIP_SHA, "main": HEAD_SHA}
+        self.runner.worktree_text = porcelain([(self.repo, HEAD_SHA, "main")])
+        self.runner.upstreams = {"feat/t1": "e" * 40}
+        self.runner.left_right = {"main...feat/t1": "1\t2\n",
+                                  "feat/t1...feat/t1@{upstream}": "3\t1\n"}
+        graph = make_graph(task("T1", status="in_progress", branch="feat/t1",
+                                base_sha=BASE_SHA, tip_sha=TIP_SHA))
+        plan = write_plan(self.tmp, graph)
+        snap = self.collector(plan).snapshot()
+        info = snap["tasks"][0]
+        self.assertEqual(info["real_tip"], TIP_SHA)
+        self.assertEqual(info["upstream_ahead"], 3)
+        self.assertEqual(info["upstream_behind"], 1)
+        self.assertIs(info["merged"], False)
+        self.assertTrue(info["merged_reason"])
+
+    def test_review_chip_unknown_when_tip_unknown(self):
+        """Major 3 (chip): no real tip means the review chip is unknown."""
+        snap = {"project": {"name": "x"}, "tasks": [
+            {"id": "T1", "title": "t", "status": "review", "blocked_by": [],
+             "branch": "feat/t1", "real_tip": None,
+             "review": {"sha": REVIEW_SHA, "verdict": "pass"},
+             "gate": "unknown - not run by the cockpit"}],
+            "frontier": [], "lamps": []}
+        page = cockpit.render_html(snap)
+        self.assertIn("verklig spets okänd", page)
+
+
+class TestHeartbeatExpiry(CockpitCase):
+    def test_expiry_crossing_with_unchanged_files(self):
+        """Major 4: expiry recomputes from the cache as time passes."""
+        state = self.write_heartbeat(cfg_until="2026-12-11T10:30:00+00:00")
+        session_dir = os.path.join(state, "session.lock")
+        os.makedirs(session_dir, exist_ok=True)
+        with open(os.path.join(session_dir, "info.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"ts": "2026-12-11T09:31:00+00:00",
+                       "ttl_seconds": 3600, "pid": os.getpid()}, fh)
+        graph = make_graph(task("T1", status="ready"))
+        plan = write_plan(self.tmp, graph)
+        col = self.collector(plan)
+        snap = col.snapshot()
+        self.assertFalse(snap["heartbeat"]["expired"])
+        self.assertTrue(snap["heartbeat"]["session_live"])
+        self.assertEqual(lamp(snap, "autopilot")["level"], "green")
+        # Files stop changing when the heartbeat expires; time does not.
+        self.clock.advance(32 * 60)
+        snap = col.snapshot()
+        self.assertTrue(snap["heartbeat"]["expired"])
+        self.assertFalse(snap["heartbeat"]["session_live"])
+        self.assertEqual(lamp(snap, "autopilot")["level"], "red")
+
+
+class TestQuotaCacheContract(CockpitCase):
+    def test_collect_quota_honours_dict_cache(self):
+        """Minor 3 (honour-the-cache choice): a dict cache is used."""
+        self.runner.muse_rc = 0
+        self.runner.agy_rc = 0
+        cache = {}
+        first = cockpit.collect_quota(runner=self.runner, cache=cache,
+                                      now=self.clock)
+        self.assertEqual(self.runner.count("muse", "usage", "--json"), 1)
+        second = cockpit.collect_quota(runner=self.runner, cache=cache,
+                                       now=self.clock)
+        self.assertEqual(second, first)
+        self.assertEqual(self.runner.count("muse", "usage", "--json"), 1)
+        self.clock.advance(301)
+        cockpit.collect_quota(runner=self.runner, cache=cache, now=self.clock)
+        self.assertEqual(self.runner.count("muse", "usage", "--json"), 2)
 
 
 class TestNoLeaks(CockpitCase):
@@ -444,7 +587,6 @@ class TestNoLeaks(CockpitCase):
         page = cockpit.render_html(snap)
         self.assertNotIn("<script>alert", page)
         self.assertIn("\\u003cscript", page)
-        self.assertIn("&lt;script&gt;", page) if False else None
         # The client's esc() is the second line of defence.
         self.assertIn('"&amp;"', cockpit._PAGE_JS)
         self.assertIn("&lt;", cockpit._PAGE_JS)
@@ -543,6 +685,30 @@ class TestCadence(CockpitCase):
         self.assertEqual(self.runner.count(
             "git", "-C", self.repo, "rev-parse", "--verify", "HEAD"), 1)
 
+    def test_default_repo_and_runs_dir_resolved_once_via_runner(self):
+        """Major 5: with repo/runs_dir omitted, resolution goes through
+        the runner exactly once in __init__, never per poll."""
+        graph = make_graph(task("T1", status="in_progress", branch="feat/t1"))
+        self.runner.branch_heads = {"feat/t1": TIP_SHA}
+        self.runner.worktree_text = porcelain([("/tmp/wt", TIP_SHA, "feat/t1")])
+        plan = write_plan(self.tmp, graph)
+        col = cockpit.Collector(plan, home=self.home, runner=self.runner,
+                                now=self.clock)
+        self.assertEqual(col.repo, self.tmp)
+        self.assertEqual(col.runs_dir,
+                         os.path.join(os.path.realpath(
+                             os.path.join(self.tmp, ".git")), "jstack", "runs"))
+        for _ in range(3):
+            col.snapshot()
+            self.clock.advance(10)
+        self.assertEqual(self.runner.count(
+            "git", "-C", self.tmp, "rev-parse", "--show-toplevel"), 1)
+        self.assertEqual(self.runner.count(
+            "git", "-C", self.tmp, "rev-parse", "--git-common-dir"), 1)
+        # And the cached git collection itself ran only once (30 s < TTL).
+        self.assertEqual(self.runner.count(
+            "git", "-C", self.tmp, "rev-parse", "--verify", "HEAD"), 1)
+
     def test_browser_poll_pauses_when_hidden(self):
         """AC4 (client half): 10 s poll, hidden-tab pause, manual refresh."""
         snap = {"project": {"name": "x"}, "tasks": [], "lamps": []}
@@ -553,6 +719,9 @@ class TestCadence(CockpitCase):
         self.assertIn("/api/snapshot.json", page)
         self.assertIn("refresh=1", page)
         self.assertIn("FÖRÅLDRAD", page)  # stale banner for failed polls
+        # Nit 2: the 1 s runtime ticker must pause on a stale snapshot.
+        self.assertIn("snapshotStale", page)
+        self.assertIn("if(snapshotStale) return", page)
 
 
 class _FakeSock:
@@ -576,10 +745,13 @@ class _FakeSock:
         pass
 
 
-def run_handler_once(snapshot_fn, method, path, host="127.0.0.1", body=b""):
+def run_handler_once(snapshot_fn, method, path, host="127.0.0.1", body=b"",
+                     extra_headers=None):
     handler_cls = cockpit.make_handler(snapshot_fn)
+    extra = "".join("%s: %s\r\n" % (k, v)
+                    for k, v in (extra_headers or {}).items())
     raw = ("%s %s HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n"
-           "Connection: close\r\n\r\n" % (method, path, host, len(body))
+           "Connection: close\r\n%s\r\n" % (method, path, host, len(body), extra)
            ).encode("utf-8") + body
     sock = _FakeSock(raw)
     # BaseHTTPRequestHandler(request, client_address, server) runs the
@@ -609,6 +781,73 @@ class TestHandlerLogic(CockpitCase):
         return {"v": 1, "frontier": ["T1"], "read_only": True,
                 "project": {"name": "proj"}, "tasks": [], "lamps": []}
 
+    def assert_csp_nonce(self, headers, body):
+        """Blocker: the CSP must permit the page's own inline code.
+
+        The nonce in script-src/style-src must match the nonce
+        attributes on both inline tags in the served page.
+        """
+        import re as _re
+        csp = headers.get("content-security-policy", "")
+        self.assertTrue(csp.startswith("default-src 'self'"), csp)
+        script_nonce = _re.search(r"script-src 'self' 'nonce-([^']+)'", csp)
+        style_nonce = _re.search(r"style-src 'self' 'nonce-([^']+)'", csp)
+        self.assertIsNotNone(script_nonce, csp)
+        self.assertIsNotNone(style_nonce, csp)
+        nonce = script_nonce.group(1)
+        self.assertEqual(style_nonce.group(1), nonce)
+        self.assertIn('<script nonce="%s">' % nonce, body)
+        self.assertIn('<style nonce="%s">' % nonce, body)
+        return nonce
+
+    def test_csp_nonce_is_per_response(self):
+        _s1, h1, _b1 = run_handler_once(self._snapshot_fn, "GET", "/")
+        _s2, h2, _b2 = run_handler_once(self._snapshot_fn, "GET", "/")
+        self.assertNotEqual(h1.get("content-security-policy"),
+                            h2.get("content-security-policy"))
+
+    def test_arbitrary_methods_are_405(self):
+        """Minor 1: unmapped methods get 405, never the default 501."""
+        for method in ("PROPFIND", "BREW", "MKCOL", "FOOBAR"):
+            status, headers, _body = run_handler_once(
+                self._snapshot_fn, method, "/api/snapshot.json")
+            self.assertEqual(status, 405, method)
+            self.assertEqual(headers.get("allow"), "GET, HEAD", method)
+
+    def test_refresh_ignored_cross_origin(self):
+        """Minor 2: cross-site or foreign-Origin refresh is ignored."""
+        seen = []
+
+        def recording_fn(refresh=False):
+            seen.append(refresh)
+            return self._snapshot_fn()
+
+        run_handler_once(recording_fn, "GET", "/api/snapshot.json?refresh=1",
+                         extra_headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(seen, [False])
+        seen.clear()
+        run_handler_once(recording_fn, "GET", "/api/snapshot.json?refresh=1",
+                         extra_headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(seen, [False])
+        seen.clear()
+        run_handler_once(recording_fn, "GET", "/api/snapshot.json?refresh=1",
+                         extra_headers={"Origin": "http://127.0.0.1:7654"})
+        self.assertEqual(seen, [True])
+        seen.clear()
+        run_handler_once(recording_fn, "GET", "/api/snapshot.json?refresh=1")
+        self.assertEqual(seen, [True])
+
+    def test_snapshot_failure_is_generic_500(self):
+        """Minor 7: exception text never reaches the client."""
+        def boom(refresh=False):
+            raise RuntimeError("detail %s /home/secret/path" % SECRET)
+
+        status, _headers, body = run_handler_once(boom, "GET", "/api/snapshot.json")
+        self.assertEqual(status, 500)
+        self.assertNotIn(SECRET, body)
+        self.assertNotIn("/home/secret/path", body)
+        self.assertIn("snapshot failed", body)
+
     def test_handler_rejects_post_and_bad_host(self):
         status, headers, _body = run_handler_once(
             self._snapshot_fn, "POST", "/api/snapshot.json", body=b"{}")
@@ -635,8 +874,7 @@ class TestHandlerLogic(CockpitCase):
         status, headers, body = run_handler_once(self._snapshot_fn, "GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("JSTACK COCKPIT", body)
-        self.assertEqual(headers.get("content-security-policy"),
-                         "default-src 'self'")
+        self.assert_csp_nonce(headers, body)
         self.assertNotIn("access-control-allow-origin", headers)
         status, _h, body = run_handler_once(self._snapshot_fn, "HEAD", "/")
         self.assertEqual(status, 200)
@@ -709,13 +947,149 @@ class TestServer(CockpitCase):
         resp, data = self.request("GET", "/")
         self.assertEqual(resp.status, 200)
         self.assertIn(b"JSTACK COCKPIT", data)
-        self.assertEqual(resp.getheader("Content-Security-Policy"),
-                         "default-src 'self'")
+        # Blocker: CSP nonce in the header must match both inline tags.
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+        TestHandlerLogic("test_routes_headers_and_no_cors").assert_csp_nonce(
+            headers, data.decode("utf-8", "replace"))
         self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+        resp, _data = self.request("PROPFIND", "/api/snapshot.json")
+        self.assertEqual(resp.status, 405)
         resp, data = self.request("GET", "/api/snapshot.json")
         self.assertEqual(resp.status, 200)
         payload = json.loads(data.decode("utf-8"))
         self.assertEqual(payload["frontier"], ["T1"])
+
+
+class TestMergedEquivalenceRealGit(CockpitCase):
+    """Major 2: cockpit merged verdicts equal jstack_cli.is_merged
+    on real repositories, including both review probe cases."""
+
+    def _repo_with_base(self, name):
+        repo = os.path.join(self.tmp, name)
+        os.makedirs(repo)
+        git_cli(repo, "init", "-q", "-b", "main")
+        with open(os.path.join(repo, "base.txt"), "w", encoding="utf-8") as fh:
+            fh.write("base\n")
+        git_cli(repo, "add", "base.txt")
+        git_cli(repo, "commit", "-q", "-m", "base")
+        return repo, git_cli(repo, "rev-parse", "HEAD")
+
+    def _commit_file(self, repo, name, text, message):
+        with open(os.path.join(repo, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        git_cli(repo, "add", name)
+        git_cli(repo, "commit", "-q", "-m", message)
+        return git_cli(repo, "rev-parse", "HEAD")
+
+    def _assert_equivalent(self, repo, task_data):
+        graph = make_graph(task_data)
+        cli_merged, cli_reason = jc.is_merged(task_data, repo, "main")
+        got = cockpit.collect_git(graph, repo)  # default (real) runner
+        info = got["tasks"][task_data["id"]]
+        self.assertEqual(info["merged"], cli_merged,
+                         "cockpit=%r (%s) cli=%r (%s)"
+                         % (info["merged"], info["merged_reason"],
+                            cli_merged, cli_reason))
+        return cli_merged, info
+
+    def test_fresh_branch_at_base_is_not_merged(self):
+        """Review probe 1: branch at base, main advanced past it."""
+        repo, base = self._repo_with_base("probe-fresh")
+        git_cli(repo, "checkout", "-q", "-b", "feat/t1")
+        git_cli(repo, "checkout", "-q", "main")
+        self._commit_file(repo, "main.txt", "main\n", "main advances")
+        merged, info = self._assert_equivalent(repo, task(
+            "T1", status="in_progress", branch="feat/t1", base_sha=base))
+        self.assertFalse(merged)
+        self.assertIn("zero own commits beyond base", info["merged_reason"])
+
+    def test_review_sha_equal_to_base_is_not_merged(self):
+        """Review probe 2: review.sha == base_sha must not count."""
+        repo, base = self._repo_with_base("probe-review-base")
+        git_cli(repo, "checkout", "-q", "-b", "feat/t1")
+        tip = self._commit_file(repo, "feat.txt", "feat\n", "feat work")
+        git_cli(repo, "checkout", "-q", "main")
+        self._commit_file(repo, "main.txt", "main\n", "main advances")
+        merged, _info = self._assert_equivalent(repo, task(
+            "T1", status="review", branch="feat/t1", base_sha=base,
+            tip_sha=tip,
+            review={"sha": base, "verdict": "pass", "reviewer": "rev"}))
+        self.assertFalse(merged)
+
+    def test_ancestor_branch_is_merged(self):
+        repo, base = self._repo_with_base("valid-ancestor")
+        git_cli(repo, "checkout", "-q", "-b", "feat/t1")
+        self._commit_file(repo, "feat.txt", "feat\n", "feat work")
+        git_cli(repo, "checkout", "-q", "main")
+        git_cli(repo, "merge", "-q", "--ff-only", "feat/t1")
+        self._commit_file(repo, "main.txt", "main\n", "main on top")
+        merged, info = self._assert_equivalent(repo, task(
+            "T1", status="in_progress", branch="feat/t1", base_sha=base))
+        self.assertTrue(merged, info["merged_reason"])
+
+    def test_landed_record_valid_and_tip_guard(self):
+        repo, base = self._repo_with_base("landed")
+        git_cli(repo, "checkout", "-q", "-b", "feat/t1")
+        tip = self._commit_file(repo, "feat.txt", "feat\n", "feat work")
+        git_cli(repo, "checkout", "-q", "main")
+        git_cli(repo, "-c", "user.name=t", "-c", "user.email=t@t",
+                "merge", "-q", "--no-ff", "-m", "land feat", "feat/t1")
+        landing = git_cli(repo, "rev-parse", "HEAD")
+        merged, _info = self._assert_equivalent(repo, task(
+            "T1", status="integrated", branch="feat/t1", base_sha=base,
+            landed={"tip_sha": tip, "landing_sha": landing}))
+        self.assertTrue(merged)
+        # Guard: landed tip tied to base is not the task's own work.
+        merged, info = self._assert_equivalent(repo, task(
+            "T1", status="integrated", branch="feat/t1", base_sha=base,
+            landed={"tip_sha": base, "landing_sha": landing}))
+        self.assertFalse(merged)
+        self.assertIn("own work", info["merged_reason"])
+
+    def test_reviewed_commit_merged(self):
+        repo, base = self._repo_with_base("reviewed")
+        git_cli(repo, "checkout", "-q", "-b", "feat/t1")
+        tip = self._commit_file(repo, "feat.txt", "feat\n", "feat work")
+        git_cli(repo, "checkout", "-q", "main")
+        git_cli(repo, "-c", "user.name=t", "-c", "user.email=t@t",
+                "merge", "-q", "--no-ff", "-m", "land feat", "feat/t1")
+        merged, _info = self._assert_equivalent(repo, task(
+            "T1", status="integrated", branch="feat/t1", base_sha=base,
+            tip_sha=tip,
+            review={"sha": tip, "verdict": "pass", "reviewer": "rev"}))
+        self.assertTrue(merged)
+
+    def test_cherry_equivalent_patch_is_merged(self):
+        repo, base = self._repo_with_base("cherry")
+        git_cli(repo, "checkout", "-q", "-b", "feat/t1")
+        self._commit_file(repo, "feat.txt", "same\n", "feat work")
+        git_cli(repo, "checkout", "-q", "main")
+        self._commit_file(repo, "feat.txt", "same\n", "same change on main")
+        merged, info = self._assert_equivalent(repo, task(
+            "T1", status="in_progress", branch="feat/t1", base_sha=base))
+        self.assertTrue(merged, info["merged_reason"])
+
+    def test_upstream_counts_against_real_git(self):
+        """Major 1 on real git: 2 local commits are ahead, 0 behind."""
+        bare = os.path.join(self.tmp, "origin.git")
+        os.makedirs(bare)
+        subprocess.run(["git", "init", "-q", "--bare", bare],
+                       check=True, capture_output=True, text=True)
+        repo, _base = self._repo_with_base("upstream")
+        git_cli(repo, "remote", "add", "origin", bare)
+        git_cli(repo, "checkout", "-q", "-b", "feat/t1")
+        self._commit_file(repo, "feat.txt", "one\n", "pushed work")
+        git_cli(repo, "push", "-q", "-u", "origin", "feat/t1")
+        self._commit_file(repo, "feat.txt", "two\n", "local one")
+        self._commit_file(repo, "feat.txt", "three\n", "local two")
+        graph = make_graph(task("T1", status="in_progress",
+                                branch="feat/t1", base_sha=_base))
+        got = cockpit.collect_git(graph, repo)  # default (real) runner
+        self.assertTrue(got["available"])
+        info = got["tasks"]["T1"]
+        self.assertEqual(info["upstream_ahead"], 2)
+        self.assertEqual(info["upstream_behind"], 0)
+        self.assertIn("2 ahead / 0 behind", info["upstream"])
 
 
 class TestWritesNothing(CockpitCase):
