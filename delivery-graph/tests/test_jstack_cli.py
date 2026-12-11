@@ -1077,7 +1077,7 @@ class StartCommand(TempDir):
         _, g = jc.load_plan(plan)
         t = g["tasks"][0]
         self.assertEqual((t["status"], t["branch"], t["base_sha"], t["worktree"]),
-                         ("in_progress", "feat/t1", base, wt))
+                         ("in_progress", "feat/t1", base, os.path.realpath(wt)))
 
     def test_start_refuses_short_sha_and_writes_nothing(self):
         repo, base, plan = self.plan_repo()
@@ -1179,7 +1179,7 @@ class StartCreate(TempDir):
         _, g = jc.load_plan(plan)
         t = g["tasks"][0]
         self.assertEqual((t["status"], t["branch"], t["base_sha"], t["worktree"]),
-                         ("in_progress", "feat/t1", base, wt))
+                         ("in_progress", "feat/t1", base, os.path.realpath(wt)))
 
     def test_create_with_relative_worktree_resolves_against_repo(self):
         repo, base, plan = self.plan_repo()
@@ -1187,7 +1187,8 @@ class StartCreate(TempDir):
         self.assertEqual(code, 0, out)
         self.assertTrue(os.path.isdir(os.path.join(repo, "wt-rel")))
         _, g = jc.load_plan(plan)
-        self.assertEqual(g["tasks"][0]["worktree"], "wt-rel")
+        self.assertEqual(g["tasks"][0]["worktree"],
+                         os.path.realpath(os.path.join(repo, "wt-rel")))
 
     def test_double_start_same_path_refused_before_writing(self):
         repo, base, plan = self.plan_repo()
@@ -1291,6 +1292,112 @@ class StartCreate(TempDir):
         self.assertNotIn(os.path.realpath(wt),
                          [os.path.realpath(w["path"]) for w in jc.worktrees(repo)
                           if w.get("path")])
+
+    def test_create_refuses_ref_ambiguous_branch_names(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        before = open(plan).read()
+        for branch in ("refs/heads/evil", "refs/tags/evil", "refs",
+                       "heads/foo", "tags/foo", "remotes/origin/x", "HEAD"):
+            code, out = self.start(plan, repo, base, wt, branch=branch)
+            self.assertEqual(code, 1, (branch, out))
+            self.assertEqual(open(plan).read(), before)
+            self.assertFalse(os.path.exists(wt), branch)
+            self.assertFalse(self.branch_exists(repo, branch), branch)
+
+    def test_failed_create_never_removes_preexisting_directory(self):
+        # The path exists before the create attempt (preflight is bypassed
+        # here to reach rollback directly): rollback must not delete it.
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        os.makedirs(wt)
+        with open(os.path.join(wt, "sentinel.txt"), "w") as handle:
+            handle.write("keep\n")
+        before = open(plan).read()
+        with unittest.mock.patch.object(jc, "_start_mode_errors", return_value=[]), \
+                unittest.mock.patch.object(jc, "_run_git_full",
+                                           return_value=(1, "", "simulated create failure")):
+            code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(open(os.path.join(wt, "sentinel.txt")).read(), "keep\n")
+        self.assertEqual(open(plan).read(), before)
+
+    def test_failed_create_leaves_unowned_path_and_reports_incomplete_rollback(self):
+        # A failed `git worktree add` leaves a path this call did not
+        # successfully create as a worktree: leave it in place, report
+        # the incomplete rollback, and never recursively delete it.
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        before = open(plan).read()
+
+        def fake_add(repo_arg, *args):
+            os.makedirs(wt)
+            with open(os.path.join(wt, "sentinel.txt"), "w") as handle:
+                handle.write("keep\n")
+            return 1, "", "simulated partial failure"
+
+        with unittest.mock.patch.object(jc, "_run_git_full", side_effect=fake_add):
+            code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 1, out)
+        self.assertIn("rollback incomplete", out)
+        self.assertEqual(open(os.path.join(wt, "sentinel.txt")).read(), "keep\n")
+        self.assertEqual(open(plan).read(), before)
+
+    def test_plan_write_failure_reports_incomplete_rollback(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        before = open(plan).read()
+        real_run_git = jc.run_git
+
+        def flaky_run_git(repo_arg, *args):
+            if args[:2] == ("worktree", "remove"):
+                return 1, "simulated remove failure"
+            return real_run_git(repo_arg, *args)
+
+        def bad_save(*args):
+            jc.run_git = flaky_run_git
+            raise OSError("disk full")
+
+        with unittest.mock.patch.object(jc, "save_plan", side_effect=bad_save):
+            try:
+                code, out = self.start(plan, repo, base, wt)
+            finally:
+                jc.run_git = real_run_git
+        self.assertEqual(code, 1, out)
+        self.assertIn("rollback incomplete", out)
+        self.assertTrue(os.path.isdir(wt))
+        self.assertEqual(open(plan).read(), before)
+
+    def test_rollback_code_path_has_no_recursive_delete(self):
+        with open(jc.__file__, encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertNotIn("rmtree", source)
+
+    def test_prove_mode_warns_on_dirty_worktree(self):
+        repo, base, plan = self.plan_repo()
+        wt = self.wt_path()
+        git(repo, "worktree", "add", "-q", "-b", "feat/t1", wt, base)
+        with open(os.path.join(wt, "new.txt"), "w") as handle:
+            handle.write("uncommitted\n")
+        code, out = self.start(plan, repo, base, wt, create=False)
+        self.assertEqual(code, 0, out)
+        self.assertIn("dirty", out)
+
+    def test_registry_read_failure_warns_and_does_not_block(self):
+        import runs
+
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+            repo, base, plan = self.plan_repo()
+            wt = self.wt_path()
+            with unittest.mock.patch.object(runs, "read_runs",
+                                            side_effect=OSError("unreadable")):
+                code, out = self.start(plan, repo, base, wt)
+            self.assertEqual(code, 0, out)
+            self.assertIn("warning", out)
+            self.assertIn("registry", out)
+            self.assertTrue(os.path.isdir(wt))
 
     def test_live_run_at_worktree_blocks_start_until_finished(self):
         home = os.path.join(self.dir, "home")

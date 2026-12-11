@@ -1103,6 +1103,12 @@ def _branch_ref_error(branch):
         return "--branch must not have leading or trailing whitespace"
     if branch.startswith("-"):
         return "--branch must not start with '-'"
+    if branch == "HEAD" or branch.split("/", 1)[0] in ("refs", "heads", "tags", "remotes"):
+        # Such names resolve through git's ref lookup rules to something
+        # other than refs/heads/<branch> (a nested refs/heads/refs/...,
+        # another branch, a tag, or a remote-tracking ref), so later
+        # lookups by the raw name would miss or misread this branch.
+        return "--branch %r is ref-ambiguous and must not be used" % branch
     if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in branch):
         return "--branch must not contain whitespace or control characters"
     if any(ch in branch for ch in "~^:?*[\\") or ".." in branch or "@{" in branch:
@@ -1154,16 +1160,22 @@ def _live_run_errors(repo, tid, resolved_worktree):
         return []
     try:
         import runs
-    except ImportError:
+    except ImportError as exc:
+        print("warning: run registry unavailable (%s); live-run check skipped" % exc)
         return []
     try:
         directory = runs.runs_dir_for(repo)
-    except Exception:
+    except Exception as exc:
+        print("warning: run registry unavailable (%s); live-run check skipped" % exc)
         return []
     try:
-        records, _corrupt = runs.read_runs(directory)
-    except Exception:
+        records, corrupt = runs.read_runs(directory)
+    except Exception as exc:
+        print("warning: run registry unreadable (%s); live-run check skipped" % exc)
         return []
+    if corrupt:
+        print("warning: run registry has %s unreadable record(s); "
+              "live-run check may be incomplete" % corrupt)
     errors = []
     for record in records:
         state, reason = runs.run_liveness(record)
@@ -1274,23 +1286,35 @@ def start_errors(graph, task, args, repo):
     return errors
 
 
-def _rollback_created_worktree(repo, branch, resolved_worktree):
+def _rollback_created_worktree(repo, branch, resolved_worktree,
+                               existed_before=False, branch_existed_before=False):
     """Undo a --create this call performed: remove worktree, then branch.
 
-    Safe only for paths/branches proven absent before creation. Returns
-    a list of rollback failure strings (empty when fully rolled back).
+    Only a worktree path this call created is ever removed: a path that
+    existed before the create is left untouched, and there is no
+    recursive-deletion fallback. When `git worktree remove` fails (or
+    git cannot run at all) the path stays in place and is reported.
+    Returns a list of rollback failure strings (empty when fully
+    rolled back).
     """
     failures = []
-    got = run_git(repo, "worktree", "remove", "--force", "--", resolved_worktree)
-    if got and got[0] != 0 and os.path.lexists(resolved_worktree):
-        try:
-            shutil.rmtree(resolved_worktree)
-        except OSError as exc:
-            failures.append("worktree %s remains: %s" % (resolved_worktree, exc))
-    run_git(repo, "worktree", "prune")
-    got = run_git(repo, "branch", "-D", "--", branch)
-    if got and got[0] != 0 and _branch_ref_head(repo, branch) is not None:
-        failures.append("branch %s remains" % branch)
+    if not existed_before and resolved_worktree and os.path.lexists(resolved_worktree):
+        reported = None
+        got = run_git(repo, "worktree", "remove", "--force", "--", resolved_worktree)
+        if got is None:
+            reported = ("worktree %s remains: git could not run to remove it"
+                        % resolved_worktree)
+        elif got[0] != 0:
+            reported = ("worktree %s remains: git worktree remove failed: %s"
+                        % (resolved_worktree, got[1] or "unknown error"))
+        run_git(repo, "worktree", "prune")
+        if os.path.lexists(resolved_worktree):
+            failures.append(reported or "worktree %s remains after rollback"
+                            % resolved_worktree)
+    if not branch_existed_before:
+        run_git(repo, "branch", "-D", "--", branch)
+        if _branch_ref_head(repo, branch) is not None:
+            failures.append("branch %s remains" % branch)
     return failures
 
 
@@ -1657,32 +1681,57 @@ def _run(args):
         if errors:
             return report_errors(errors)
         created = False
+        existed_before = False
+        branch_existed_before = False
         resolved = _resolve_worktree_path(repo, args.worktree)
         if getattr(args, "create", False):
+            # Record ownership before creating anything: rollback may
+            # only remove a path and branch this call created.
+            existed_before = bool(resolved) and os.path.lexists(resolved)
+            branch_existed_before = _branch_ref_head(repo, args.branch) is not None
             rc, _out, err = _run_git_full(
                 repo, "worktree", "add", "-b", args.branch, "--", resolved, args.base)
             if rc != 0:
-                failures = _rollback_created_worktree(repo, args.branch, resolved)
+                failures = _rollback_created_worktree(
+                    repo, args.branch, resolved, existed_before=existed_before,
+                    branch_existed_before=branch_existed_before)
                 detail = err or _out or "git worktree add failed"
                 print("error: %s: --create failed: %s" % (task["id"], detail))
                 for failure in failures:
                     print("error: %s: rollback incomplete: %s" % (task["id"], failure))
                 return 1
             created = True
-        task["branch"], task["base_sha"], task["worktree"] = args.branch, args.base, args.worktree
+        # Record the resolved absolute path, never the raw argument: a
+        # relative spelling would later resolve against the caller's
+        # working directory instead of the repo.
+        task["branch"], task["base_sha"], task["worktree"] = (
+            args.branch, args.base, resolved or args.worktree)
         task["status"] = "in_progress"
         try:
             save_plan(args.plan, text, graph)
         except Exception as exc:
             if created:
-                failures = _rollback_created_worktree(repo, args.branch, resolved)
-                print("error: %s: plan write failed after --create (%s); "
-                      "rolled back worktree and branch" % (task["id"], exc))
+                failures = _rollback_created_worktree(
+                    repo, args.branch, resolved, existed_before=existed_before,
+                    branch_existed_before=branch_existed_before)
+                if failures:
+                    print("error: %s: plan write failed after --create (%s); "
+                          "rollback incomplete" % (task["id"], exc))
+                else:
+                    print("error: %s: plan write failed after --create (%s); "
+                          "rolled back worktree and branch" % (task["id"], exc))
                 for failure in failures:
                     print("error: %s: rollback incomplete: %s" % (task["id"], failure))
             else:
                 print("error: %s: plan write failed: %s" % (task["id"], exc))
             return 1
+        if not getattr(args, "create", False) and resolved:
+            # Prove mode accepts the worktree as found; warn when it is
+            # dirty, unlike clean state --create would have produced.
+            got = run_git(resolved, "status", "--porcelain")
+            if got and got[0] == 0 and got[1]:
+                print("warning: %s: worktree %s is dirty (uncommitted changes); "
+                      "prove mode starts from it as found" % (task["id"], resolved))
         print("%s: in_progress (branch %s, base %s)" % (task["id"], args.branch, args.base))
         return 0
     if args.command == "transition":
