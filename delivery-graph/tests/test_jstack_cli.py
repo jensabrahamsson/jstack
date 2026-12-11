@@ -1241,6 +1241,183 @@ class StartGuardsExtra(unittest.TestCase):
         self.assertEqual(self.errs(g, "T2", "in_progress"), [])
 
 
+class ScopeArtifacts(TempDir):
+    """T12: artifacts field, start-guard overlap, and check diff."""
+
+    def errs(self, g, tid):
+        return jc.transition_errors(g, jc.tasks_by_id(g)[tid], "in_progress", None)
+
+    def test_no_artifacts_field_behaves_as_today(self):
+        # T12-AC3: absence is valid, warns never, and starts as before.
+        g = graph(task("T1", status="in_progress", scope=["src/a/"]),
+                  task("T2", status="ready", scope=["src/b/"]))
+        self.assertEqual(jc.validate(g), [])
+        self.assertEqual(jc.artifact_warnings(g), [])
+        self.assertEqual(self.errs(g, "T2"), [])
+        empty = graph(task("T1", artifacts=[]))
+        self.assertEqual(jc.validate(empty), [])
+
+    def test_malformed_artifacts_are_validate_errors(self):
+        for bad in ("/abs/lock", "../lock", "a/../lock", "", "  ", 7):
+            errs = jc.validate(graph(task("T1", artifacts=[bad])))
+            self.assertTrue(any("artifact" in e for e in errs), (bad, errs))
+        errs = jc.validate(graph(task("T1", artifacts=["a.lock", "a.lock"])))
+        self.assertTrue(any("duplicate artifact" in e for e in errs), errs)
+        errs = jc.validate(graph(task("T1", artifacts="a.lock")))
+        self.assertTrue(any("artifacts must be a list" in e for e in errs), errs)
+        # A Windows-style absolute path is refused too.
+        errs = jc.validate(graph(task("T1", artifacts=["C:\\lock"])))
+        self.assertTrue(any("artifact" in e for e in errs), errs)
+
+    def test_shared_artifact_warns_in_validate_but_is_not_an_error(self):
+        g = graph(task("T1", artifacts=["poetry.lock"]),
+                  task("T2", artifacts=["poetry.lock"]))
+        self.assertEqual(jc.validate(g), [])
+        warns = jc.artifact_warnings(g)
+        self.assertTrue(any("T1" in w and "T2" in w and "poetry.lock" in w
+                            for w in warns), warns)
+        plan = write_plan(self.dir, g)
+        code, out = run_cli("--plan", plan, "validate")
+        self.assertEqual(code, 0, out)
+        self.assertIn("warning:", out)
+        self.assertIn("poetry.lock", out)
+
+    def test_shared_artifact_blocks_parallel_start(self):
+        # T12-AC1 at the guard level: scopes are disjoint, artifact is shared.
+        g = graph(task("T1", status="in_progress", scope=["src/a/"],
+                       artifacts=["poetry.lock"]),
+                  task("T2", status="ready", scope=["src/b/"],
+                       artifacts=["poetry.lock"]))
+        errs = self.errs(g, "T2")
+        self.assertTrue(any("artifact" in e and "poetry.lock" in e
+                            and "overlaps" in e for e in errs), errs)
+
+    def test_artifact_overlapping_other_scope_blocks_start(self):
+        g = graph(task("T1", status="in_progress", scope=["src/a/"],
+                       artifacts=["shared.lock"]),
+                  task("T2", status="ready", scope=["shared.lock"]))
+        self.assertTrue(any("artifact" in e for e in self.errs(g, "T2")),
+                        self.errs(g, "T2"))
+        g2 = graph(task("T1", status="repairing", scope=["shared.lock"],
+                        tip_sha="a" * 40),
+                   task("T2", status="ready", scope=["src/b/"],
+                        artifacts=["shared.lock"]))
+        self.assertTrue(any("artifact" in e for e in self.errs(g2, "T2")),
+                        self.errs(g2, "T2"))
+
+    def test_artifact_glob_and_prefix_overlap_block_start(self):
+        g = graph(task("T1", status="review", scope=["src/a/"], tip_sha="a" * 40,
+                       artifacts=["locks/*.lock"]),
+                  task("T2", status="ready", scope=["src/b/"],
+                       artifacts=["locks/one.lock"]))
+        self.assertTrue(any("artifact" in e for e in self.errs(g, "T2")),
+                        self.errs(g, "T2"))
+
+    def test_disjoint_artifacts_can_start(self):
+        g = graph(task("T1", status="in_progress", scope=["src/a/"],
+                       artifacts=["a.lock"]),
+                  task("T2", status="ready", scope=["src/b/"],
+                       artifacts=["b.lock"]))
+        self.assertEqual(self.errs(g, "T2"), [])
+
+    def _branch_with_files(self, repo, branch, files):
+        git(repo, "checkout", "-q", "-b", branch)
+        for name, content in files.items():
+            path = os.path.join(repo, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as handle:
+                handle.write(content)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "work")
+        head = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
+        return head
+
+    def test_start_command_refuses_shared_artifact_and_writes_nothing(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        t1 = task("T1", status="in_progress", scope=["src/a/"],
+                  artifacts=["poetry.lock"])
+        t2 = task("T2", status="ready", scope=["src/b/"],
+                  artifacts=["poetry.lock"])
+        plan = write_plan(self.dir, graph(t1, t2))
+        with open(plan) as handle:
+            before = handle.read()
+        wt = os.path.join(self.dir, "wt2")
+        code, out = run_cli("--plan", plan, "--repo", repo, "start", "T2",
+                            "--branch", "feat/t2", "--base", base,
+                            "--worktree", wt, "--create")
+        self.assertEqual(code, 1, out)
+        self.assertIn("poetry.lock", out)
+        with open(plan) as handle:
+            self.assertEqual(handle.read(), before)
+        # The refusal happened before any creation under the lock.
+        self.assertFalse(os.path.lexists(wt))
+        self.assertIsNone(jc._branch_ref_head(repo, "feat/t2"))
+
+    def test_check_flags_files_outside_scope_and_artifacts(self):
+        # T12-AC2: in-scope and artifact files pass, outside file is flagged.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1", {
+            "src/t1/a.py": "a\n", "shared.lock": "lock\n", "outside.txt": "x\n"})
+        t = task("T1", status="in_progress", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/t1/"], artifacts=["shared.lock"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("outside scope", out)
+        self.assertIn("outside.txt", out)
+        self.assertNotIn("src/t1/a.py, ", out)
+        self.assertNotIn("shared.lock, ", out)
+
+    def test_check_passes_when_diff_stays_in_scope_and_artifacts(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1", {
+            "src/t1/a.py": "a\n", "shared.lock": "lock\n"})
+        t = task("T1", status="review", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/t1/"], artifacts=["shared.lock"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("within scope and artifacts", out)
+
+    def test_check_glob_scope_covers_changed_files(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1", {"src/x.py": "x\n"})
+        t = task("T1", status="in_progress", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/*.py"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+
+    def test_check_reports_unknown_when_tip_is_unreadable(self):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        t = task("T1", status="in_progress", base_sha=base, tip_sha="a" * 40,
+                 scope=["src/t1/"])
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("out-of-scope diff check: unknown", out)
+
+    def test_check_without_artifacts_field_still_flags_outside_scope(self):
+        # T12-AC3 is about the absent field, not about skipping the diff:
+        # scope alone still defines what check allows.
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "HEAD")
+        head = self._branch_with_files(repo, "feat/t1", {"outside.txt": "x\n"})
+        t = task("T1", status="in_progress", branch="feat/t1", base_sha=base,
+                 tip_sha=head, scope=["src/t1/"])
+        self.assertNotIn("artifacts", t)
+        plan = write_plan(self.dir, graph(t))
+        code, out = run_cli("--plan", plan, "--repo", repo, "check", "T1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("outside.txt", out)
+
+
 class FenceRoundTrip(TempDir):
     def test_backticks_in_recorded_text_round_trip(self):
         text = "see ```python\nprint(1)\n``` and ```jstack-graph\n{}\n```"
