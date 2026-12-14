@@ -394,6 +394,16 @@ class Guard(unittest.TestCase):
                 r = self.run_guard("bash -c'git push' 'echo ok'", extra)
                 self.assertEqual(r.returncode, 2, r.stderr)
 
+    def test_arithmetic_command_round2(self):
+        for c in ["((i++))", "((x = 1 + 2))", "echo $(( $(echo ok) ))"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        for extra in (None, self.STRICT):
+            r = self.run_guard("((x = $(git push)))", extra)
+            self.assertEqual(r.returncode, 2, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

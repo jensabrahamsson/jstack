@@ -27,7 +27,7 @@ import sys
 SHELLS = {"sh", "bash", "zsh", "dash"}
 READERS = {"cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "awk",
            "cp", "mv", "strings", "xxd", "base64", "source", ".", "open", "scp", "curl"}
-WRAPPERS = {"sudo", "command", "env", "nohup", "time", "exec", "xargs", "nice", "timeout"}
+WRAPPERS = {"sudo", "command", "env", "nohup", "time", "exec", "xargs", "nice", "timeout", "builtin"}
 KEYWORDS = {"then", "do", "else", "{", "!", "if", "while", "until", "elif"}
 SECRET_RE = re.compile(r"(\.config/.*\.env$|(^|/)id_(rsa|ed25519|ecdsa|dsa)$)")
 
@@ -129,8 +129,52 @@ class ShellParseError(Exception):
 _MAX_INPUT = 65536
 _MAX_TOKENS = 4096
 _MAX_NODES = 2048
+_MAX_RECORDS = 4096
 _MAX_DEPTH = 8
 _EOF_TOK = ("EOF", None)
+
+
+class _Budget:
+    """One shared work budget for a whole hook invocation.
+
+    Tokens, parser nodes and emitted walk records are charged here across
+    every nested parse (substitutions, eval, -c) and walk, so repeated
+    nested work cannot reset the caps per parse. Exceeding any cap raises
+    ShellParseError.
+    """
+
+    __slots__ = ("tokens", "nodes", "records", "ifs_assigned")
+
+    def __init__(self, ifs_assigned=False):
+        self.tokens = 0
+        self.nodes = 0
+        self.records = 0
+        self.ifs_assigned = ifs_assigned
+
+    def charge_tokens(self):
+        self.tokens += 1
+        if self.tokens > _MAX_TOKENS:
+            raise ShellParseError("too many tokens")
+
+    def charge_nodes(self):
+        self.nodes += 1
+        if self.nodes > _MAX_NODES:
+            raise ShellParseError("too many nodes")
+
+    def charge_records(self):
+        self.records += 1
+        if self.records > _MAX_RECORDS:
+            raise ShellParseError("too many records")
+
+
+def _ifs_is_assigned(text):
+    """True if the command text assigns IFS anywhere (word splitting then
+    cannot assume the default IFS, so resolved unquoted expansions are
+    treated as unresolvable instead of being split)."""
+    if not text:
+        return False
+    return bool(re.search(
+        r"(?<![A-Za-z0-9_])IFS\+?=|\bfor\s+IFS\b|\bread\s+(?:-\S+\s+)*IFS\b", text))
 
 
 def _capture_backtick(text, i):
@@ -286,32 +330,93 @@ def _capture_paren(text, open_i, depth):
     raise ShellParseError("unterminated $(")
 
 
-def _scan_dollar(text, i, parts, base_depth):
-    """Scan one $-expansion at i, append its part, return next index."""
+def _scan_dollar(text, i, parts, base_depth, quoted=False):
+    """Scan one $-expansion at i, append its part, return next index.
+
+    The part records whether it appeared inside double quotes, which the
+    walker needs for word splitting of unquoted resolved values.
+    """
     if text.startswith("$(", i):
         if i + 2 < len(text) and text[i + 2] == "(":
             _, j = _capture_paren(text, i + 1, base_depth + 1)
-            parts.append(("exp", text[i:j]))
+            parts.append(("exp", text[i:j], quoted))
             return j
         src, j = _capture_paren(text, i + 1, base_depth + 1)
-        parts.append(("cmdsub", src))
+        parts.append(("cmdsub", src, quoted))
         return j
     if text.startswith("${", i):
         raw, j = _capture_brace(text, i)
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", raw[2:-1]):
-            parts.append(("var", raw[2:-1], raw))
+            parts.append(("var", raw[2:-1], raw, quoted))
         else:
-            parts.append(("exp", raw))
+            parts.append(("exp", raw, quoted))
         return j
     m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)", text[i:])
     if m:
-        parts.append(("var", m.group(1), m.group(0)))
+        parts.append(("var", m.group(1), m.group(0), quoted))
         return i + m.end()
     if i + 1 < len(text) and (text[i + 1].isalnum() or text[i + 1] in "@*#?$!-"):
-        parts.append(("exp", text[i:i + 2]))
+        parts.append(("exp", text[i:i + 2], quoted))
         return i + 2
     parts.append(("lit", "$"))
     return i + 1
+
+
+_ANSI_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"',
+                 "a": "\a", "b": "\b", "e": "\x1b", "f": "\f", "v": "\v"}
+
+
+def _scan_ansi_c(text, i, parts):
+    """Scan a $'...' ANSI-C quoted run at i; append the decoded literal part."""
+    j, out = i + 2, []
+    while j < len(text):
+        c = text[j]
+        if c == "'":
+            parts.append(("lit", "".join(out)))
+            return j + 1
+        if c == "\\" and j + 1 < len(text):
+            nxt = text[j + 1]
+            if nxt in _ANSI_ESCAPES:
+                out.append(_ANSI_ESCAPES[nxt])
+                j += 2
+                continue
+            if nxt == "x":
+                k = j + 2
+                while k < len(text) and k < j + 4 and text[k] in "0123456789abcdefABCDEF":
+                    k += 1
+                if k > j + 2:
+                    out.append(chr(int(text[j + 2:k], 16)))
+                else:
+                    out.append("x")
+                j = k if k > j + 2 else j + 2
+                continue
+            if nxt in "uU":
+                width = 4 if nxt == "u" else 8
+                k = j + 2
+                while k < len(text) and k < j + 2 + width and text[k] in "0123456789abcdefABCDEF":
+                    k += 1
+                if k > j + 2:
+                    out.append(chr(int(text[j + 2:k], 16) & 0x10FFFF))
+                else:
+                    out.append(nxt)
+                j = k if k > j + 2 else j + 2
+                continue
+            if nxt in "01234567":
+                k = j + 1
+                while k < len(text) and k < j + 4 and text[k] in "01234567":
+                    k += 1
+                out.append(chr(int(text[j + 1:k], 8) & 0xFF))
+                j = k
+                continue
+            if nxt == "\n":
+                j += 2
+                continue
+            out.append(nxt)
+            j += 2
+            continue
+        out.append(c)
+        j += 1
+    raise ShellParseError("unterminated $'...'")
 
 
 def _scan_dq(text, i, parts, base_depth):
@@ -336,14 +441,14 @@ def _scan_dq(text, i, parts, base_depth):
             if lit:
                 parts.append(("lit", "".join(lit)))
                 lit = []
-            i = _scan_dollar(text, i, parts, base_depth)
+            i = _scan_dollar(text, i, parts, base_depth, quoted=True)
             continue
         if c == "`":
             if lit:
                 parts.append(("lit", "".join(lit)))
                 lit = []
             src, i = _capture_backtick(text, i)
-            parts.append(("backtick", src))
+            parts.append(("backtick", src, True))
             continue
         lit.append(c)
         i += 1
@@ -366,7 +471,7 @@ def _scan_word(text, i, base_depth):
         if c in "<>" and text.startswith(c + "(", i):
             flush()
             src, i = _capture_paren(text, i + 1, base_depth + 1)
-            parts.append(("procsub", c, src))
+            parts.append(("procsub", c, src, False))
             continue
         if c in "<>":
             break
@@ -392,6 +497,14 @@ def _scan_word(text, i, base_depth):
                 lit.append("\\")
                 i += 1
             continue
+        if c == "$" and text.startswith("$'", i):
+            flush()
+            i = _scan_ansi_c(text, i, parts)
+            continue
+        if c == "$" and text.startswith('$"', i):
+            flush()
+            i = _scan_dq(text, i + 1, parts, base_depth)
+            continue
         if c == "$":
             flush()
             i = _scan_dollar(text, i, parts, base_depth)
@@ -399,7 +512,7 @@ def _scan_word(text, i, base_depth):
         if c == "`":
             flush()
             src, i = _capture_backtick(text, i)
-            parts.append(("backtick", src))
+            parts.append(("backtick", src, False))
             continue
         lit.append(c)
         i += 1
@@ -452,13 +565,61 @@ def _redir_at(text, i, fd=""):
     raise ShellParseError("bad redirection")
 
 
-def tokenize(text, base_depth=0):
+def tokenize(text, base_depth=0, budget=None):
     toks = []
+    if budget is None:
+        budget = _Budget()
+    # `{` and `}` are operators only in reserved-word position: at command
+    # start (start of input, or after a separator, opener or keyword) and
+    # standing alone as a word. Elsewhere they are ordinary word characters,
+    # so `echo {a,b}.txt` stays a plain word.
+    cmd_start = True
+    after_function = False
+    redir_target = False
+    cmd_words = {"then", "do", "else", "elif", "if", "while", "until", "!",
+                 "time", "coproc", "for", "select", "case"}
 
     def emit(tok):
         toks.append(tok)
-        if len(toks) > _MAX_TOKENS:
-            raise ShellParseError("too many tokens")
+        budget.charge_tokens()
+
+    def emit_word(tok):
+        nonlocal cmd_start, after_function, redir_target
+        emit(tok)
+        if redir_target:
+            redir_target = False
+            return
+        if after_function:
+            after_function = False
+            cmd_start = True
+            return
+        lit = _lit_text(tok[1]) if tok[0] == "WORD" else None
+        if cmd_start and lit == "function":
+            after_function = True
+            return
+        if cmd_start and lit in cmd_words:
+            return
+        if cmd_start and lit is not None and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", lit):
+            return
+        cmd_start = False
+
+    def emit_op(val):
+        nonlocal cmd_start
+        emit(("OP", val))
+        if val == "{":
+            cmd_start = True
+        elif val == "}":
+            cmd_start = False
+        elif val == ")":
+            cmd_start = len(toks) >= 3 and toks[-3][0] == "WORD" \
+                and toks[-2] == ("OP", "(")
+        else:
+            cmd_start = True
+
+    def emit_redir(tok):
+        nonlocal redir_target
+        emit(tok)
+        redir_target = tok[2] is None
 
     i = 0
     while i < len(text):
@@ -470,7 +631,7 @@ def tokenize(text, base_depth=0):
             i += 2
             continue
         if c == "\n":
-            emit(("OP", "\n"))
+            emit_op("\n")
             i += 1
             continue
         if c == "#":
@@ -480,55 +641,66 @@ def tokenize(text, base_depth=0):
         m = re.match(r"\d+(?=[<>])", text[i:]) if c.isdigit() else None
         if m:
             tok, i = _redir_at(text, i + m.end(), m.group(0))
-            emit(tok)
+            emit_redir(tok)
             continue
         if c in "<>" and not text.startswith(c + "(", i):
             tok, i = _redir_at(text, i)
-            emit(tok)
+            emit_redir(tok)
             continue
         if c == "&" and text.startswith("&>", i):
             if text.startswith("&>>", i):
-                emit(("REDIR", "&>>", None))
+                emit_redir(("REDIR", "&>>", None))
                 i += 3
             else:
-                emit(("REDIR", "&>", None))
+                emit_redir(("REDIR", "&>", None))
                 i += 2
             continue
         if text.startswith(";;&", i):
-            emit(("OP", ";;&"))
+            emit_op(";;&")
             i += 3
             continue
         if text.startswith(";;", i):
-            emit(("OP", ";;"))
+            emit_op(";;")
             i += 2
             continue
         if text.startswith(";&", i):
-            emit(("OP", ";&"))
+            emit_op(";&")
             i += 2
             continue
         if text.startswith("&&", i):
-            emit(("OP", "&&"))
+            emit_op("&&")
             i += 2
             continue
         if text.startswith("||", i):
-            emit(("OP", "||"))
+            emit_op("||")
             i += 2
             continue
         if text.startswith("|&", i):
-            emit(("OP", "|&"))
+            emit_op("|&")
             i += 2
             continue
+        if text.startswith("((", i):
+            # Arithmetic text as one word token (a C-style for header or an
+            # arithmetic command); substitutions inside it are found by
+            # recursing into the expansion part.
+            _, j = _capture_paren(text, i, base_depth + 1)
+            emit_word(("WORD", [("exp", text[i:j], False)]))
+            i = j
+            continue
         if c in ";&|()":
-            emit(("OP", c))
+            emit_op(c)
             i += 1
             continue
         if c in "{}":
-            emit(("OP", c))
-            i += 1
-            continue
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            standalone = nxt == "" or nxt in " \t\r\n;&|()<>"
+            if cmd_start and not redir_target and standalone:
+                emit_op(c)
+                i += 1
+                continue
         tok, i = _scan_word(text, i, base_depth)
         if tok[1]:
-            emit(tok)
+            emit_word(tok)
     return toks
 
 
@@ -552,9 +724,10 @@ def split_assignment(parts):
 class _Parser:
     """Recursive descent over tokens; keywords are structural (flattened)."""
 
-    def __init__(self, toks, base_depth=0):
-        self.toks, self.pos, self.nodes = toks, 0, 0
+    def __init__(self, toks, base_depth=0, budget=None):
+        self.toks, self.pos = toks, 0
         self.base = base_depth
+        self.budget = budget if budget is not None else _Budget()
 
     def peek(self, k=0):
         i = self.pos + k
@@ -566,9 +739,7 @@ class _Parser:
         return t
 
     def count(self):
-        self.nodes += 1
-        if self.nodes > _MAX_NODES:
-            raise ShellParseError("too many nodes")
+        self.budget.charge_nodes()
 
     def word_text(self, tok):
         return _lit_text(tok[1]) if tok[0] == "WORD" else None
@@ -682,6 +853,18 @@ class _Parser:
             return [self.parse_test()]
         if lit in ("then", "do", "else", "elif", "fi", "done", "esac"):
             raise ShellParseError(f"stray {lit!r}")
+        if t[0] == "WORD" and len(t[1]) == 1 and t[1][0][0] == "exp" \
+                and t[1][0][1].startswith("(("):
+            # Standalone arithmetic command (( ... )): data words whose
+            # substitutions still recurse; a first assignment invalidates.
+            self.take()
+            self.count()
+            nodes = []
+            m = re.match(r"\(\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", t[1][0][1])
+            if m:
+                nodes.append(("forvar", [("lit", m.group(1))]))
+            nodes.append(("datawords", [t[1]]))
+            return [("brace", nodes, self.parse_redirects())]
         if lit and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", lit) \
                 and self.peek(1) == ("OP", "(") and self.peek(2) == ("OP", ")"):
             self.take()
@@ -714,13 +897,30 @@ class _Parser:
         self.count()
         if self.peek()[0] != "WORD":
             raise ShellParseError("for needs a variable word")
+        first = self.peek()
+        if len(first[1]) == 1 and first[1][0][0] == "exp" \
+                and first[1][0][1].startswith("(("):
+            # C-style for ((init; cond; step)): the arithmetic text is data
+            # (substitutions inside it still recurse via the exp part).
+            self.take()
+            nodes = []
+            m = re.match(r"\(\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*=", first[1][0][1])
+            if m:
+                nodes.append(("forvar", [("lit", m.group(1))]))
+            nodes.append(("datawords", [first[1]]))
+            while self.peek()[0] == "OP" and self.peek()[1] in (";", "\n", "&"):
+                self.take()
+            self.expect_word("do")
+            nodes += self.parse_list(set(), {"done"}, depth + 1)
+            self.expect_word("done")
+            return nodes
         data = [self.take()[1]]
         while self.peek()[0] == "WORD":
             data.append(self.take()[1])
         while self.peek()[0] == "OP" and self.peek()[1] in (";", "\n", "&"):
             self.take()
         self.expect_word("do")
-        nodes = [("datawords", data)]
+        nodes = [("forvar", data[0]), ("datawords", data)]
         nodes += self.parse_list(set(), {"done"}, depth + 1)
         self.expect_word("done")
         return nodes
@@ -828,20 +1028,23 @@ class _Parser:
         return ("cmd", assignments, words, redirs)
 
 
-def _parse_only(text, base_depth=0):
+def _parse_only(text, base_depth=0, budget=None):
     if len(text) > _MAX_INPUT:
         raise ShellParseError("input too long")
-    return _Parser(tokenize(text, base_depth), base_depth).parse_program()
+    if budget is None:
+        budget = _Budget()
+    return _Parser(tokenize(text, base_depth, budget), base_depth, budget).parse_program()
 
 
 class _State:
-    __slots__ = ("env", "jcwd")
+    __slots__ = ("env", "jcwd", "funcs")
 
-    def __init__(self, env, jcwd):
+    def __init__(self, env, jcwd, funcs=None):
         self.env, self.jcwd = env, jcwd
+        self.funcs = funcs if funcs is not None else {}
 
     def copy(self):
-        return _State(dict(self.env), self.jcwd)
+        return _State(dict(self.env), self.jcwd, dict(self.funcs))
 
 
 def _resolve_word(parts, env):
@@ -857,6 +1060,122 @@ def _resolve_word(parts, env):
         else:
             return None
     return "".join(out)
+
+
+def _part_quoted(p):
+    """Whether an expansion part appeared inside double quotes."""
+    if p[0] in ("var", "procsub"):
+        return bool(p[3]) if len(p) > 3 else False
+    if p[0] in ("exp", "cmdsub", "backtick"):
+        return bool(p[2]) if len(p) > 2 else False
+    return False
+
+
+def _has_unquoted_expansion(parts):
+    return any(p[0] in ("var", "exp", "cmdsub", "backtick", "procsub")
+               and not _part_quoted(p) for p in parts)
+
+
+def _split_resolved(parts, env):
+    """Fields of a resolvable word after splitting unquoted expansions on
+    the default IFS (space, tab, newline), or None if not resolvable.
+    Quoted parts and literal text glue to the current field."""
+    fields, cur, has = [], "", False
+    for p in parts:
+        if p[0] == "lit":
+            cur += p[1]
+            has = True
+        elif p[0] == "var":
+            if p[1] not in env:
+                return None
+            val = env[p[1]]
+            if _part_quoted(p):
+                cur += val
+                has = True
+            else:
+                for ch in val:
+                    if ch in " \t\n":
+                        if has:
+                            fields.append(cur)
+                            cur, has = "", False
+                    else:
+                        cur += ch
+                        has = True
+        else:
+            return None
+    if has:
+        fields.append(cur)
+    return fields
+
+
+def _invalidate_read(cmd, args, state):
+    """Mark variables assigned by read/mapfile/readarray as unknown."""
+    vals = [_emit_text(e) for e in args if e["kind"] == "word"]
+    names = []
+    if cmd == "read":
+        value_opts = {"-p", "-n", "-N", "-t", "-u", "-d", "-i"}
+        i = 0
+        while i < len(vals):
+            a = vals[i]
+            if a == "-a" and i + 1 < len(vals):
+                names.append(vals[i + 1])
+                i += 2
+            elif a in value_opts and i + 1 < len(vals):
+                i += 2
+            elif a.startswith("-") and a != "-":
+                i += 1
+            else:
+                names.append(a)
+                i += 1
+    else:
+        value_opts = {"-d", "-n", "-O", "-s", "-u", "-C", "-c"}
+        positional, i = None, 0
+        while i < len(vals):
+            a = vals[i]
+            if a in value_opts and i + 1 < len(vals):
+                i += 2
+            elif a.startswith("-") and a != "-":
+                i += 1
+            else:
+                positional = a
+                break
+        names.append(positional or "MAPFILE")
+    for n in names:
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n or ""):
+            state.env.pop(n, None)
+
+
+def _collected_assigned(node, out):
+    """Statically collect variable names assigned anywhere in a node tree."""
+    if isinstance(node, (list, tuple)):
+        if node and node[0] == "forvar":
+            name = _lit_text(node[1])
+            if name:
+                out.add(name)
+        if len(node) == 4 and node[0] == "cmd":
+            for a in node[1]:
+                if a[0] == "assign":
+                    out.add(a[1][0])
+                elif a[0] == "array":
+                    out.add(a[1])
+            words = node[2]
+            if words:
+                first = _lit_text(words[0])
+                if first in ("export", "local", "declare", "typeset", "readonly"):
+                    for w in words[1:]:
+                        sp = split_assignment(w)
+                        if sp:
+                            out.add(sp[0])
+                elif first in ("read", "mapfile", "readarray"):
+                    for w in words[1:]:
+                        lit = _lit_text(w)
+                        if lit and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lit):
+                            out.add(lit)
+                    if first in ("mapfile", "readarray") and len(words) < 2:
+                        out.add("MAPFILE")
+        for child in node:
+            _collected_assigned(child, out)
+    return out
 
 
 def _raw_word(parts):
@@ -877,50 +1196,120 @@ def _raw_word(parts):
     return "".join(out)
 
 
-def _walk_source(src, state, records, code_depth, nest_depth):
-    prog = _parse_only(src, nest_depth + 1)
-    _walk_program(prog, state.copy(), records, code_depth, nest_depth + 1)
+def _walk_source(src, state, records, code_depth, nest_depth, budget=None):
+    if budget is None:
+        budget = _Budget()
+    prog = _parse_only(src, nest_depth + 1, budget)
+    _walk_program(prog, state.copy(), records, code_depth, nest_depth + 1, budget)
 
 
-def _recurse_parts(parts, state, records, code_depth, nest_depth):
+def _recurse_exp_text(raw, state, records, code_depth, nest_depth, budget):
+    """Recurse into substitutions nested in ${...} / $((...)) text.
+
+    Scans the expansion spelling for $( ), backticks and <( ) / >( )
+    outside single quotes and walks each source like a top-level
+    substitution. A $(( arithmetic opener is stepped over so a $( )
+    inside the arithmetic text is found on its own.
+    """
+    mode, i = None, 0
+    while i < len(raw):
+        c = raw[i]
+        if mode == "'":
+            if c == "'":
+                mode = None
+            i += 1
+            continue
+        if mode == '"':
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                mode = None
+                i += 1
+                continue
+        else:
+            if c == "\\":
+                i += 2
+                continue
+            if c == "'":
+                mode = "'"
+                i += 1
+                continue
+            if c == '"':
+                mode = '"'
+                i += 1
+                continue
+        if c == "`":
+            src, i = _capture_backtick(raw, i)
+            _walk_source(src, state, records, code_depth, nest_depth, budget)
+            continue
+        if c == "$" and raw.startswith("$(", i):
+            if raw.startswith("$((", i):
+                i += 3
+                continue
+            src, i = _capture_paren(raw, i + 1, nest_depth + 1)
+            _walk_source(src, state, records, code_depth, nest_depth, budget)
+            continue
+        if c in "<>" and raw.startswith(c + "(", i):
+            src, i = _capture_paren(raw, i + 1, nest_depth + 1)
+            _walk_source(src, state, records, code_depth, nest_depth, budget)
+            continue
+        i += 1
+
+
+def _recurse_parts(parts, state, records, code_depth, nest_depth, budget=None):
+    if budget is None:
+        budget = _Budget()
     for p in parts:
         if p[0] in ("cmdsub", "backtick"):
-            _walk_source(p[1], state, records, code_depth, nest_depth)
+            _walk_source(p[1], state, records, code_depth, nest_depth, budget)
         elif p[0] == "procsub":
-            _walk_source(p[2], state, records, code_depth, nest_depth)
+            _walk_source(p[2], state, records, code_depth, nest_depth, budget)
+        elif p[0] == "exp":
+            _recurse_exp_text(p[1], state, records, code_depth, nest_depth, budget)
 
 
-def _recurse_redirects(redirs, state, records, code_depth, nest_depth):
+def _recurse_redirects(redirs, state, records, code_depth, nest_depth, budget=None):
     for _op, target, _fused in redirs:
         if target is not None:
-            _recurse_parts(target, state, records, code_depth, nest_depth)
+            _recurse_parts(target, state, records, code_depth, nest_depth, budget)
 
 
-def _walk_program(items, state, records, code_depth, nest_depth):
+def _walk_program(items, state, records, code_depth, nest_depth, budget=None):
+    if budget is None:
+        budget = _Budget()
     for node in items:
-        _walk_node(node, state, records, code_depth, nest_depth)
+        _walk_node(node, state, records, code_depth, nest_depth, budget)
 
 
-def _walk_node(node, state, records, code_depth, nest_depth):
+def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
+    if budget is None:
+        budget = _Budget()
     kind = node[0]
     if kind == "pipeline":
         for elem in node[1]:
-            _walk_node(elem, state.copy(), records, code_depth, nest_depth)
+            _walk_node(elem, state.copy(), records, code_depth, nest_depth, budget)
     elif kind == "programlist":
-        _walk_program(node[1], state.copy(), records, code_depth, nest_depth)
+        _walk_program(node[1], state.copy(), records, code_depth, nest_depth, budget)
     elif kind == "cmd":
-        _walk_simple(node, state, records, code_depth, nest_depth)
+        _walk_simple(node, state, records, code_depth, nest_depth, budget)
     elif kind == "subshell":
-        _recurse_redirects(node[2], state, records, code_depth, nest_depth)
-        _walk_program(node[1], state.copy(), records, code_depth, nest_depth)
+        _recurse_redirects(node[2], state, records, code_depth, nest_depth, budget)
+        _walk_program(node[1], state.copy(), records, code_depth, nest_depth, budget)
     elif kind == "brace":
-        _recurse_redirects(node[2], state, records, code_depth, nest_depth)
-        _walk_program(node[1], state, records, code_depth, nest_depth)
+        _recurse_redirects(node[2], state, records, code_depth, nest_depth, budget)
+        _walk_program(node[1], state, records, code_depth, nest_depth, budget)
     elif kind == "func":
-        _walk_node(node[2], state.copy(), records, code_depth, nest_depth)
+        if node[1]:
+            state.funcs[node[1]] = node[2]
+        _walk_node(node[2], state.copy(), records, code_depth, nest_depth, budget)
+    elif kind == "forvar":
+        name = _lit_text(node[1])
+        if name:
+            state.env.pop(name, None)
     elif kind == "datawords":
         for w in node[1]:
-            _recurse_parts(w, state, records, code_depth, nest_depth)
+            _recurse_parts(w, state, records, code_depth, nest_depth, budget)
 
 
 def _entry(raw, res, kind, parts=None):
@@ -948,6 +1337,21 @@ def _effective_index(aw):
         base = os.path.basename(text)
         if base in WRAPPERS:
             i += 1
+            if base == "exec":
+                while i < len(aw):
+                    t = _emit_text(aw[i])
+                    if t == "-a":
+                        i += 2
+                    elif t.startswith("-a") and len(t) > 2:
+                        i += 1
+                    elif t in ("-c", "-l", "--"):
+                        i += 1
+                        if t == "--":
+                            break
+                    elif t.startswith("-") and t != "-":
+                        i += 1
+                    else:
+                        break
             if base in ("timeout", "nice"):
                 while i < len(aw) and (aw[i]["raw"].startswith("-")
                                        or re.match(r"^\d+[smhd]?$", aw[i]["raw"])):
@@ -996,17 +1400,20 @@ def _apply_value(sp, state):
         state.env.pop(name, None)
 
 
-def _walk_simple(node, state, records, code_depth, nest_depth):
+def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
+    if budget is None:
+        budget = _Budget()
     _, assignments, words, redirs = node
     for a in assignments:
         if a[0] == "assign":
-            _recurse_parts(a[1][1], state, records, code_depth, nest_depth)
+            _recurse_parts(a[1][1], state, records, code_depth, nest_depth, budget)
         else:
             for elem in a[2]:
-                _recurse_parts(elem, state, records, code_depth, nest_depth)
+                _recurse_parts(elem, state, records, code_depth, nest_depth, budget)
     for w in words:
-        _recurse_parts(w, state, records, code_depth, nest_depth)
-    _recurse_redirects(redirs, state, records, code_depth, nest_depth)
+        _recurse_parts(w, state, records, code_depth, nest_depth, budget)
+    _recurse_redirects(redirs, state, records, code_depth, nest_depth, budget)
+    ifs_unres = False
 
     entries, assign_info = [], []
     for a in assignments:
@@ -1022,7 +1429,20 @@ def _walk_simple(node, state, records, code_depth, nest_depth):
             entries.append(_entry(raw, None, "assign"))
             assign_info.append(None)
     for w in words:
-        entries.append(_entry(_raw_word(w), _resolve_word(w, state.env), "word", w))
+        raw = _raw_word(w)
+        res = _resolve_word(w, state.env)
+        if res is not None and _has_unquoted_expansion(w):
+            if budget.ifs_assigned:
+                # A custom IFS anywhere in the command means the split
+                # points are unknown: keep one token, flag unresolvable.
+                ifs_unres = True
+                entries.append(_entry(raw, res, "word", w))
+            else:
+                fields = _split_resolved(w, state.env) or []
+                for idx, f in enumerate(fields):
+                    entries.append(_entry(raw if idx == 0 else "", f, "word", w))
+        else:
+            entries.append(_entry(raw, res, "word", w))
     for op, target, fused in redirs:
         if fused is not None:
             entries.append(_entry(fused, fused, "redir"))
@@ -1046,6 +1466,8 @@ def _walk_simple(node, state, records, code_depth, nest_depth):
             and eff["res"] not in ("[", "[[")
         if eff["res"] is None or globbed or bracketed:
             unres = True
+    if ifs_unres:
+        unres = True
 
     raw_text = " ".join(e["raw"] for e in entries)
     res_text = " ".join(_emit_text(e) for e in entries)
@@ -1057,14 +1479,34 @@ def _walk_simple(node, state, records, code_depth, nest_depth):
             if code_str is None or code_depth >= 3:
                 unres = True
             else:
-                _walk_program(_parse_only(code_str, nest_depth), state.copy(),
-                              records, code_depth + 1, nest_depth)
+                _walk_program(_parse_only(code_str, nest_depth, budget), state.copy(),
+                              records, code_depth + 1, nest_depth, budget)
                 for rec in records[mark:]:
                     rec["extra"] += [raw_text, res_text]
             if fused_c:
                 code_entry["raw"] = code_entry["res"] = "-c"
+                # The word after a fused -c is $0, not code: emit a blank
+                # code token so the old -c path in check_segment stops there.
+                for idx, e in enumerate(entries):
+                    if e is code_entry:
+                        entries.insert(idx + 1, _entry("", "", "word"))
+                        break
             else:
                 code_entry["raw"] = code_entry["res"] = ""
+        else:
+            # A shell with no -c reading a here-string runs it as code.
+            for op, target, _fused in redirs:
+                if target is not None and op.lstrip("0123456789").endswith("<<<"):
+                    hs_val = _resolve_word(target, state.env)
+                    if hs_val is None or code_depth >= 3:
+                        unres = True
+                    else:
+                        _walk_program(_parse_only(hs_val, nest_depth, budget),
+                                      state.copy(), records, code_depth + 1,
+                                      nest_depth, budget)
+                        for rec in records[mark:]:
+                            rec["extra"] += [raw_text, res_text]
+                    break
     elif eff is not None and eff_base == "eval":
         args = aw[eff_idx + 1:]
         if args:
@@ -1072,8 +1514,10 @@ def _walk_simple(node, state, records, code_depth, nest_depth):
                 unres = True
             else:
                 code_str = " ".join(e["res"] for e in args)
-                _walk_program(_parse_only(code_str, nest_depth), state.copy(),
-                              records, code_depth + 1, nest_depth)
+                # eval runs in the current shell: share the env, so its
+                # assignments persist for later commands.
+                _walk_program(_parse_only(code_str, nest_depth, budget), state,
+                              records, code_depth + 1, nest_depth, budget)
                 for rec in records[mark:]:
                     rec["extra"] += [raw_text, res_text]
             for e in args:
@@ -1088,9 +1532,16 @@ def _walk_simple(node, state, records, code_depth, nest_depth):
         for e in aw[eff_idx + 1:]:
             if e["kind"] != "word" or e["raw"].startswith(("-", "+")):
                 continue
-            sp = split_assignment(e["parts"])
+            sp = split_assignment(e["parts"]) if e["parts"] else None
             if sp:
                 _apply_value(sp, state)
+    elif eff is not None and eff_base in ("read", "mapfile", "readarray"):
+        _invalidate_read(eff_base, aw[eff_idx + 1:], state)
+
+    if eff is not None and _emit_text(eff) in state.funcs:
+        # A called function may assign anything its body assigns.
+        for name in _collected_assigned(state.funcs[_emit_text(eff)], set()):
+            state.env.pop(name, None)
 
     jcwd_before = state.jcwd
     if eff is not None and eff_base in ("cd", "pushd"):
@@ -1099,6 +1550,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth):
         state.jcwd = is_jstack(_emit_text(cd_args[0])) if cd_args else False
 
     if entries:
+        budget.charge_records()
         records.append({
             "raw": [e["raw"] for e in entries],
             "resolved": [_emit_text(e) for e in entries],
@@ -1108,10 +1560,12 @@ def _walk_simple(node, state, records, code_depth, nest_depth):
         })
 
 
-def _parse_and_walk(text, cwd, code_depth):
-    prog = _parse_only(text, 0)
+def _parse_and_walk(text, cwd, code_depth, budget=None):
+    if budget is None:
+        budget = _Budget(ifs_assigned=_ifs_is_assigned(text))
+    prog = _parse_only(text, 0, budget)
     records = []
-    _walk_program(prog, _State({}, "/.jstack" in (cwd or "")), records, code_depth, 0)
+    _walk_program(prog, _State({}, "/.jstack" in (cwd or "")), records, code_depth, 0, budget)
     return records
 
 
@@ -1126,6 +1580,21 @@ def strip_prefix(toks):
         t = toks[i]
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in WRAPPERS or t in KEYWORDS:
             i += 1
+            if t == "exec":
+                while i < len(toks):
+                    if toks[i] == "-a":
+                        i += 2
+                    elif toks[i].startswith("-a") and len(toks[i]) > 2:
+                        i += 1
+                    elif toks[i] in ("-c", "-l"):
+                        i += 1
+                    elif toks[i] == "--":
+                        i += 1
+                        break
+                    elif toks[i].startswith("-") and toks[i] != "-":
+                        i += 1
+                    else:
+                        break
             if t in ("timeout", "nice"):
                 while i < len(toks) and (toks[i].startswith("-") or re.match(r"^\d+[smhd]?$", toks[i])):
                     i += 1
@@ -1269,7 +1738,7 @@ def under_root(path, cwd, home):
         d = nd
 
 
-def check_segment(toks, cwd, home, depth=0, allowed=None, jcwd=False, strict=False):
+def check_segment(toks, cwd, home, depth=0, allowed=None, jcwd=False, strict=False, _budget=None):
     for t in in_redirects(toks):
         if is_secret(t, home):
             return "reading secret files (~/.config/**/*.env, id_rsa) is blocked; ask the operator."
@@ -1283,7 +1752,7 @@ def check_segment(toks, cwd, home, depth=0, allowed=None, jcwd=False, strict=Fal
     if cmd in SHELLS and "-c" in args and depth < 3:
         i = args.index("-c")
         if i + 1 < len(args):
-            return check_command(args[i + 1], cwd, home, depth + 1, allowed, strict)[0]
+            return check_command(args[i + 1], cwd, home, depth + 1, allowed, strict, _budget)[0]
     if cmd == "git":
         sub, a = git_parts(toks)
         if sub == "push":
@@ -1332,11 +1801,18 @@ def check_segment(toks, cwd, home, depth=0, allowed=None, jcwd=False, strict=Fal
     return None
 
 
-def check_command(cmd, cwd, home, depth=0, allowed=None, strict=False):
+def check_command(cmd, cwd, home, depth=0, allowed=None, strict=False, _budget=None):
     """Return (reason, warnings): first block not allowed by `allowed(segtext)`,
     plus at most one default-mode warning line (parse error or unresolvable)."""
+    # Length check before heredoc stripping and before the fallback scan:
+    # an over-long input is a parse error and never reaches either pass.
+    if len(cmd) > _MAX_INPUT:
+        if strict:
+            return "command could not be parsed; blocked in strict mode.", []
+        return None, ["warning: command could not be parsed; allowed in default mode."]
+    budget = _budget if _budget is not None else _Budget(ifs_assigned=_ifs_is_assigned(cmd))
     try:
-        records = _parse_and_walk(strip_heredocs(cmd), cwd, depth)
+        records = _parse_and_walk(strip_heredocs(cmd), cwd, depth, budget)
     except ShellParseError:
         if strict:
             return "command could not be parsed; blocked in strict mode.", []
@@ -1345,13 +1821,13 @@ def check_command(cmd, cwd, home, depth=0, allowed=None, strict=False):
             os.path.basename(strip_prefix(s_)[0]) in ("cd", "pushd") and any(is_jstack(t) for t in s_[1:])
             for s_ in segs if strip_prefix(s_))
         for seg in segs:
-            reason = check_segment(seg, cwd, home, depth, allowed, jcwd, strict)
+            reason = check_segment(seg, cwd, home, depth, allowed, jcwd, strict, budget)
             if reason and not (allowed and allowed(" ".join(seg))):
                 return reason, []
         return None, ["warning: command could not be parsed; allowed in default mode."]
     first_unres = None
     for rec in records:
-        reason = check_segment(rec["resolved"], cwd, home, depth, allowed, rec["jcwd"], strict)
+        reason = check_segment(rec["resolved"], cwd, home, depth, allowed, rec["jcwd"], strict, budget)
         if reason:
             if allowed and _allowed_any(allowed, rec):
                 continue
