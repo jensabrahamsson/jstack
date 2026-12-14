@@ -250,6 +250,150 @@ class Guard(unittest.TestCase):
                     self.run_guard(c, extra)
                     self.assertLess(time.time() - t, 0.25)  # includes interpreter start
 
+    def test_expansion_substitution_blocks_round2(self):
+        for c in ["echo ${X:-$(git push)}", 'echo "${X:-$(git push)}"',
+                  "echo ${x/a/$(git stash)}", 'echo "${x/a/$(git stash)}"',
+                  "echo $(( $(git push; echo 1) ))", 'echo "$(( $(git push; echo 1) ))"',
+                  "echo ${a[$(git push)]}", "echo ${X:-`git push`}",
+                  "echo ${X:-$(echo $(git stash))}", "Y=${X:-$(rm -rf ~)}; echo ok"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
+    def test_expansion_substitution_data_stays_data_round2(self):
+        for c in ["echo ${X:-$(echo ok)}", "echo $((1 + 2))", "echo ${X:-default}",
+                  "echo '${X:-$(git push)}'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_word_splitting_blocks_round2(self):
+        for c in ["X='git push'; $X", "G=git; A='push --force'; $G $A",
+                  "X='rm -rf ~'; $X", "X='git pu'; ${X}sh",
+                  "X='git stash'; $X", "C='git push'; $C"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        # A quoted expansion stays one token, so it is not the git command.
+        for c in ['X="git push"; "$X"', "IFS=,; echo hello"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_word_splitting_custom_ifs_unresolvable_round2(self):
+        for c in ["IFS=,; X='git push'; $X", "X='git push'; IFS=,; $X"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+
+    def test_global_budget_round2(self):
+        body = "eval \"$X\";" * 50
+        branchy = "X='" + body + "'; eval \"$X\""
+        big = "echo " + "x" * 500000
+        for c in (branchy, big):
+            with self.subTest(c=c[:30]):
+                t = time.time()
+                r = self.run_guard(c)
+                self.assertLess(time.time() - t, 0.25)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: command could not be parsed", r.stderr)
+                t = time.time()
+                rs = self.run_guard(c, self.STRICT)
+                self.assertLess(time.time() - t, 0.25)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("command could not be parsed", rs.stderr)
+
+    def test_ansi_c_and_locale_quoting_round2(self):
+        for c in ["$'git' push", "git $'push'", 'git $"push"', "$'git' $'push'",
+                  "git $'\\x70ush'", "$'\\u0067it' push"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["echo $'git push'", 'echo $"git push"']:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_builtin_exec_here_string_round2(self):
+        for c in ["builtin eval 'git push'", "builtin git push",
+                  "exec -a foo git push", "exec -a foo bash -c 'git push'",
+                  "exec -c git push", "exec -l git push",
+                  "bash <<< 'git push'", 'sh <<< "git push"']:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["bash <<< 'echo ok'", "sh <<< 'echo \"git push\"'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_eval_shares_env_and_invalidation_round2(self):
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                r = self.run_guard("X=echo; eval 'X=git'; $X push", extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["X=git; for X in a b; do echo hi; done; $X push",
+                  "X=git; read X; $X push", "X=git; read -p '? ' X; $X push",
+                  "X=git; mapfile X; $X push", "X=git; readarray X; $X push",
+                  "X=git; f() { X=echo; }; f; $X push"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertIn("unresolvable command", rs.stderr)
+        # Defining a function does not run it, so the outer value still counts.
+        for extra in (None, self.STRICT):
+            r = self.run_guard("X=git; f() { X=echo; }; $X push", extra)
+            self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_brace_and_arithmetic_for_round2(self):
+        for c in ["echo {a,b}.txt", "echo {1..3}",
+                  "for ((i=0;i<3;i++)); do echo $i; done",
+                  "{ echo {a,b}.txt; }", "echo }"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        for c in ["for ((i=0;i<3;i++)); do echo $(git push); done",
+                  "for ((i=$(git push);i<3;i++)); do echo ok; done"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
+    def test_fused_c_next_word_is_arg0_round2(self):
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                r = self.run_guard("bash -c'echo ok' 'git push'", extra)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+                r = self.run_guard("bash -c'git push' 'echo ok'", extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
