@@ -130,6 +130,7 @@ _MAX_INPUT = 65536
 _MAX_TOKENS = 4096
 _MAX_NODES = 2048
 _MAX_RECORDS = 4096
+_MAX_RESOLVED = 65536
 _MAX_DEPTH = 8
 _EOF_TOK = ("EOF", None)
 
@@ -137,19 +138,22 @@ _EOF_TOK = ("EOF", None)
 class _Budget:
     """One shared work budget for a whole hook invocation.
 
-    Tokens, parser nodes and emitted walk records are charged here across
-    every nested parse (substitutions, eval, -c) and walk, so repeated
-    nested work cannot reset the caps per parse. Exceeding any cap raises
-    ShellParseError.
+    Tokens, parser nodes, emitted walk records and resolved-value
+    characters are charged here across every nested parse
+    (substitutions, eval, -c) and walk, so repeated nested work cannot
+    reset the caps per parse. Exceeding any cap raises ShellParseError.
+    Also caches, per function-definition node, the variable names its
+    body assigns (see _func_assigned).
     """
 
-    __slots__ = ("tokens", "nodes", "records", "ifs_assigned")
+    __slots__ = ("tokens", "nodes", "records", "resolved_chars", "func_cache")
 
-    def __init__(self, ifs_assigned=False):
+    def __init__(self):
         self.tokens = 0
         self.nodes = 0
         self.records = 0
-        self.ifs_assigned = ifs_assigned
+        self.resolved_chars = 0
+        self.func_cache = {}
 
     def charge_tokens(self):
         self.tokens += 1
@@ -166,15 +170,12 @@ class _Budget:
         if self.records > _MAX_RECORDS:
             raise ShellParseError("too many records")
 
-
-def _ifs_is_assigned(text):
-    """True if the command text assigns IFS anywhere (word splitting then
-    cannot assume the default IFS, so resolved unquoted expansions are
-    treated as unresolvable instead of being split)."""
-    if not text:
-        return False
-    return bool(re.search(
-        r"(?<![A-Za-z0-9_])IFS\+?=|\bfor\s+IFS\b|\bread\s+(?:-\S+\s+)*IFS\b", text))
+    def charge_resolved(self, length):
+        if length > _MAX_RESOLVED:
+            raise ShellParseError("resolved value too long")
+        self.resolved_chars += length
+        if self.resolved_chars > _MAX_RESOLVED:
+            raise ShellParseError("resolved values too long in total")
 
 
 def _capture_backtick(text, i):
@@ -1037,28 +1038,45 @@ def _parse_only(text, base_depth=0, budget=None):
 
 
 class _State:
-    __slots__ = ("env", "jcwd", "funcs")
+    __slots__ = ("env", "jcwd", "funcs", "ifs_changed", "stdin_pending")
 
-    def __init__(self, env, jcwd, funcs=None):
+    def __init__(self, env, jcwd, funcs=None, ifs_changed=False, stdin_pending=None):
         self.env, self.jcwd = env, jcwd
         self.funcs = funcs if funcs is not None else {}
+        # True once this scope assigned IFS (walk-tracked): after that
+        # point an unquoted resolved expansion cannot be split on the
+        # default IFS, so it is unresolvable instead.
+        self.ifs_changed = ifs_changed
+        # (target parts, env snapshot) of a literal here-string from an
+        # upstream pipeline element, not yet consumed by a shell.
+        self.stdin_pending = stdin_pending
 
     def copy(self):
-        return _State(dict(self.env), self.jcwd, dict(self.funcs))
+        return _State(dict(self.env), self.jcwd, dict(self.funcs),
+                      self.ifs_changed, self.stdin_pending)
 
 
-def _resolve_word(parts, env):
-    """Literal value of a word through the env, or None if any part is unknown."""
-    out = []
+def _resolve_word(parts, env, budget=None):
+    """Literal value of a word through the env, or None if any part is unknown.
+
+    The resolved length is charged to the shared budget (when given)
+    before the string is built, so a value blowup raises ShellParseError
+    instead of allocating ever-larger strings.
+    """
+    out, total = [], 0
     for p in parts:
         if p[0] == "lit":
             out.append(p[1])
+            total += len(p[1])
         elif p[0] == "var":
             if p[1] not in env:
                 return None
             out.append(env[p[1]])
+            total += len(env[p[1]])
         else:
             return None
+    if budget is not None:
+        budget.charge_resolved(total)
     return "".join(out)
 
 
@@ -1079,38 +1097,48 @@ def _has_unquoted_expansion(parts):
 def _split_resolved(parts, env):
     """Fields of a resolvable word after splitting unquoted expansions on
     the default IFS (space, tab, newline), or None if not resolvable.
-    Quoted parts and literal text glue to the current field."""
-    fields, cur, has = [], "", False
+    Quoted parts and literal text glue to the current field. Runs in time
+    linear in the resolved length: separator runs are found with one
+    regex scan and each field is joined once. (The caller has already
+    charged the resolved length to the budget via _resolve_word.)"""
+    fields, cur, has = [], [], False
     for p in parts:
         if p[0] == "lit":
-            cur += p[1]
+            cur.append(p[1])
             has = True
         elif p[0] == "var":
             if p[1] not in env:
                 return None
             val = env[p[1]]
             if _part_quoted(p):
-                cur += val
+                cur.append(val)
                 has = True
             else:
-                for ch in val:
-                    if ch in " \t\n":
-                        if has:
-                            fields.append(cur)
-                            cur, has = "", False
-                    else:
-                        cur += ch
+                pos = 0
+                for m in re.finditer(r"[ \t\n]+", val):
+                    seg = val[pos:m.start()]
+                    if seg:
+                        cur.append(seg)
                         has = True
+                    if has:
+                        fields.append("".join(cur))
+                        cur, has = [], False
+                    pos = m.end()
+                seg = val[pos:]
+                if seg:
+                    cur.append(seg)
+                    has = True
         else:
             return None
     if has:
-        fields.append(cur)
+        fields.append("".join(cur))
     return fields
 
 
-def _invalidate_read(cmd, args, state):
-    """Mark variables assigned by read/mapfile/readarray as unknown."""
-    vals = [_emit_text(e) for e in args if e["kind"] == "word"]
+def _read_target_names(cmd, vals):
+    """Variable names assigned by a read/mapfile/readarray argument list
+    (texts): options and their values are skipped, so `read -p '? ' IFS`
+    yields IFS."""
     names = []
     if cmd == "read":
         value_opts = {"-p", "-n", "-N", "-t", "-u", "-d", "-i"}
@@ -1140,13 +1168,80 @@ def _invalidate_read(cmd, args, state):
                 positional = a
                 break
         names.append(positional or "MAPFILE")
-    for n in names:
+    return names
+
+
+def _invalidate_read(cmd, args, state):
+    """Mark variables assigned by read/mapfile/readarray as unknown."""
+    vals = [_emit_text(e) for e in args if e["kind"] == "word"]
+    for n in _read_target_names(cmd, vals):
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n or ""):
             state.env.pop(n, None)
 
 
-def _collected_assigned(node, out):
-    """Statically collect variable names assigned anywhere in a node tree."""
+def _word_text_for_scan(w, env, budget):
+    lit = _lit_text(w)
+    if lit is not None:
+        return lit
+    res = _resolve_word(w, env, budget)
+    return res if res is not None else ""
+
+
+def _command_assigns_ifs(assignments, words, env, budget):
+    """True if this simple command assigns IFS in a form the walker can
+    see: a plain or prefix NAME=value assignment, an
+    export/local/declare/typeset/readonly argument, a read/mapfile/
+    readarray target named IFS, or printf -v IFS. Quoted data such as
+    `echo 'IFS='` never reaches here as an assignment."""
+    for a in assignments:
+        if a[0] == "assign" and a[1][0] == "IFS":
+            return True
+        if a[0] == "array" and a[1] == "IFS":
+            return True
+    texts = [_word_text_for_scan(w, env, budget) for w in words]
+    i = 0
+    while i < len(texts):
+        t = texts[i]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", t):
+            i += 1
+            continue
+        base = os.path.basename(t)
+        if base in WRAPPERS:
+            i += 1
+            if base == "exec":
+                while i < len(texts) and texts[i].startswith("-") and texts[i] != "-":
+                    step = 2 if texts[i] == "-a" else 1
+                    i += step
+            continue
+        break
+    if i >= len(texts):
+        return False
+    cmd = os.path.basename(texts[i])
+    rest_texts = texts[i + 1:]
+    if cmd in ("export", "local", "declare", "typeset", "readonly"):
+        for w in words[i + 1:]:
+            sp = split_assignment(w)
+            if sp and sp[0] == "IFS":
+                return True
+        return False
+    if cmd == "printf":
+        for j, a in enumerate(rest_texts):
+            if a == "--":
+                break
+            if a == "-v" and j + 1 < len(rest_texts) and rest_texts[j + 1] == "IFS":
+                return True
+            if a.startswith("-v") and a[2:] == "IFS":
+                return True
+        return False
+    if cmd in ("read", "mapfile", "readarray"):
+        return "IFS" in _read_target_names(cmd, rest_texts)
+    return False
+
+
+def _collected_assigned(node, out, local_out=None):
+    """Statically collect variable names assigned anywhere in a node tree.
+    Names declared with `local` go to local_out instead: a local inside a
+    function body does not assign the outer variable."""
     if isinstance(node, (list, tuple)):
         if node and node[0] == "forvar":
             name = _lit_text(node[1])
@@ -1162,10 +1257,15 @@ def _collected_assigned(node, out):
             if words:
                 first = _lit_text(words[0])
                 if first in ("export", "local", "declare", "typeset", "readonly"):
+                    target = local_out if (first == "local" and local_out is not None) else out
                     for w in words[1:]:
                         sp = split_assignment(w)
                         if sp:
-                            out.add(sp[0])
+                            target.add(sp[0])
+                        elif first == "local":
+                            lit = _lit_text(w)
+                            if lit and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lit):
+                                target.add(lit)
                 elif first in ("read", "mapfile", "readarray"):
                     for w in words[1:]:
                         lit = _lit_text(w)
@@ -1174,8 +1274,25 @@ def _collected_assigned(node, out):
                     if first in ("mapfile", "readarray") and len(words) < 2:
                         out.add("MAPFILE")
         for child in node:
-            _collected_assigned(child, out)
+            _collected_assigned(child, out, local_out)
     return out
+
+
+def _func_assigned(node, budget):
+    """Names a call to the function defined by node may assign in the
+    caller (excluding its locals), cached per definition node on the
+    shared budget so each call costs O(names), not a body rewalk. The
+    cache keeps a reference to the node so its id cannot be reused."""
+    if budget is None:
+        budget = _Budget()
+    hit = budget.func_cache.get(id(node))
+    if hit is not None and hit[0] is node:
+        return hit[1]
+    assigned, locals_ = set(), set()
+    _collected_assigned(node, assigned, locals_)
+    result = frozenset(assigned - locals_)
+    budget.func_cache[id(node)] = (node, result)
+    return result
 
 
 def _raw_word(parts):
@@ -1282,13 +1399,38 @@ def _walk_program(items, state, records, code_depth, nest_depth, budget=None):
         _walk_node(node, state, records, code_depth, nest_depth, budget)
 
 
+def _pipeline_pending(elem, child_state):
+    """(target parts, env snapshot) if this pipeline element carries a
+    here-string redirect, to be fed to a downstream shell; else None.
+    (Heredoc bodies upstream of a shell are kept as code by the
+    strip_heredocs pre-pass, so they need no pending entry.)"""
+    if not (isinstance(elem, tuple) and len(elem) == 4 and elem[0] == "cmd"):
+        return None
+    for op, target, _fused in elem[3]:
+        if target is not None and op.lstrip("0123456789") == "<<<":
+            return (target, dict(child_state.env))
+    return None
+
+
 def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
     if budget is None:
         budget = _Budget()
     kind = node[0]
     if kind == "pipeline":
+        pending = None
         for elem in node[1]:
-            _walk_node(elem, state.copy(), records, code_depth, nest_depth, budget)
+            child = state.copy()
+            child.stdin_pending = pending
+            _walk_node(elem, child, records, code_depth, nest_depth, budget)
+            new_pending = _pipeline_pending(elem, child)
+            if new_pending is not None:
+                pending = new_pending
+            elif pending is not None and child.stdin_pending is None:
+                # This element was a shell that consumed the pending
+                # here-string; downstream elements see its stdout.
+                pending = None
+            # Otherwise the element passes stdin through (e.g. tee), so
+            # an upstream here-string still reaches a later shell.
     elif kind == "programlist":
         _walk_program(node[1], state.copy(), records, code_depth, nest_depth, budget)
     elif kind == "cmd":
@@ -1307,6 +1449,8 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
         name = _lit_text(node[1])
         if name:
             state.env.pop(name, None)
+            if name == "IFS":
+                state.ifs_changed = True
     elif kind == "datawords":
         for w in node[1]:
             _recurse_parts(w, state, records, code_depth, nest_depth, budget)
@@ -1386,9 +1530,9 @@ def _find_c_code(args):
     return None, None, False
 
 
-def _apply_value(sp, state):
+def _apply_value(sp, state, budget=None):
     name, vparts, plus = sp
-    val = _resolve_word(vparts, state.env)
+    val = _resolve_word(vparts, state.env, budget)
     if plus:
         if val is not None and name in state.env:
             state.env[name] = state.env[name] + val
@@ -1413,6 +1557,8 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
     for w in words:
         _recurse_parts(w, state, records, code_depth, nest_depth, budget)
     _recurse_redirects(redirs, state, records, code_depth, nest_depth, budget)
+    if _command_assigns_ifs(assignments, words, state.env, budget):
+        state.ifs_changed = True
     ifs_unres = False
 
     entries, assign_info = [], []
@@ -1420,7 +1566,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         if a[0] == "assign":
             name, vparts, plus = a[1]
             raw = f"{name}{'+' if plus else ''}={_raw_word(vparts)}"
-            val = _resolve_word(vparts, state.env)
+            val = _resolve_word(vparts, state.env, budget)
             res = f"{name}{'+' if plus else ''}={val}" if val is not None else None
             entries.append(_entry(raw, res, "assign", vparts))
             assign_info.append(a[1])
@@ -1430,11 +1576,11 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             assign_info.append(None)
     for w in words:
         raw = _raw_word(w)
-        res = _resolve_word(w, state.env)
+        res = _resolve_word(w, state.env, budget)
         if res is not None and _has_unquoted_expansion(w):
-            if budget.ifs_assigned:
-                # A custom IFS anywhere in the command means the split
-                # points are unknown: keep one token, flag unresolvable.
+            if state.ifs_changed:
+                # IFS was assigned earlier in this scope: the split
+                # points are unknown, so keep one token and flag it.
                 ifs_unres = True
                 entries.append(_entry(raw, res, "word", w))
             else:
@@ -1448,11 +1594,11 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             entries.append(_entry(fused, fused, "redir"))
         elif op.endswith(">&") or op.endswith("<&"):
             raw = op + _raw_word(target)
-            val = _resolve_word(target, state.env)
+            val = _resolve_word(target, state.env, budget)
             entries.append(_entry(raw, op + val if val is not None else None, "redir"))
         else:
             entries.append(_entry(op, op, "redir"))
-            entries.append(_entry(_raw_word(target), _resolve_word(target, state.env),
+            entries.append(_entry(_raw_word(target), _resolve_word(target, state.env, budget),
                                   "redir", target))
 
     aw = [e for e in entries if e["kind"] in ("assign", "word")]
@@ -1494,10 +1640,13 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             else:
                 code_entry["raw"] = code_entry["res"] = ""
         else:
-            # A shell with no -c reading a here-string runs it as code.
+            # A shell with no -c reading a here-string runs it as code:
+            # its own <<< target, or a literal <<< fed by an upstream
+            # pipeline element (cat <<< '...' | sh).
+            hs_done = False
             for op, target, _fused in redirs:
                 if target is not None and op.lstrip("0123456789").endswith("<<<"):
-                    hs_val = _resolve_word(target, state.env)
+                    hs_val = _resolve_word(target, state.env, budget)
                     if hs_val is None or code_depth >= 3:
                         unres = True
                     else:
@@ -1506,7 +1655,20 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                                       nest_depth, budget)
                         for rec in records[mark:]:
                             rec["extra"] += [raw_text, res_text]
+                    hs_done = True
                     break
+            if not hs_done and state.stdin_pending is not None:
+                target, penv = state.stdin_pending
+                hs_val = _resolve_word(target, penv, budget)
+                if hs_val is None or code_depth >= 3:
+                    unres = True
+                else:
+                    _walk_program(_parse_only(hs_val, nest_depth, budget),
+                                  state.copy(), records, code_depth + 1,
+                                  nest_depth, budget)
+                    for rec in records[mark:]:
+                        rec["extra"] += [raw_text, res_text]
+                state.stdin_pending = None
     elif eff is not None and eff_base == "eval":
         args = aw[eff_idx + 1:]
         if args:
@@ -1527,21 +1689,25 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
     if not words and assignments:
         for sp in assign_info:
             if sp is not None:
-                _apply_value(sp, state)
+                _apply_value(sp, state, budget)
     elif eff is not None and eff_base in ("export", "local", "declare", "typeset", "readonly"):
         for e in aw[eff_idx + 1:]:
             if e["kind"] != "word" or e["raw"].startswith(("-", "+")):
                 continue
             sp = split_assignment(e["parts"]) if e["parts"] else None
             if sp:
-                _apply_value(sp, state)
+                _apply_value(sp, state, budget)
     elif eff is not None and eff_base in ("read", "mapfile", "readarray"):
         _invalidate_read(eff_base, aw[eff_idx + 1:], state)
 
     if eff is not None and _emit_text(eff) in state.funcs:
-        # A called function may assign anything its body assigns.
-        for name in _collected_assigned(state.funcs[_emit_text(eff)], set()):
+        # A called function may assign anything its body assigns
+        # (excluding locals); the name set is cached per definition.
+        called = _func_assigned(state.funcs[_emit_text(eff)], budget)
+        for name in called:
             state.env.pop(name, None)
+        if "IFS" in called:
+            state.ifs_changed = True
 
     jcwd_before = state.jcwd
     if eff is not None and eff_base in ("cd", "pushd"):
@@ -1562,7 +1728,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
 
 def _parse_and_walk(text, cwd, code_depth, budget=None):
     if budget is None:
-        budget = _Budget(ifs_assigned=_ifs_is_assigned(text))
+        budget = _Budget()
     prog = _parse_only(text, 0, budget)
     records = []
     _walk_program(prog, _State({}, "/.jstack" in (cwd or "")), records, code_depth, 0, budget)
@@ -1810,7 +1976,7 @@ def check_command(cmd, cwd, home, depth=0, allowed=None, strict=False, _budget=N
         if strict:
             return "command could not be parsed; blocked in strict mode.", []
         return None, ["warning: command could not be parsed; allowed in default mode."]
-    budget = _budget if _budget is not None else _Budget(ifs_assigned=_ifs_is_assigned(cmd))
+    budget = _budget if _budget is not None else _Budget()
     try:
         records = _parse_and_walk(strip_heredocs(cmd), cwd, depth, budget)
     except ShellParseError:
