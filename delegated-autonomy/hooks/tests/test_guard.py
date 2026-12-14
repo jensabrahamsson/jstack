@@ -741,6 +741,89 @@ class Guard(unittest.TestCase):
             self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
             self.assertIn("unresolvable command", rs.stderr)
 
+    def test_shell_plus_c_s_round7(self):
+        for c in ["bash +s foo <<< 'git push'",
+                  "cat <<< 'git push' | bash +s foo",
+                  "bash +sx foo <<< 'git push'",
+                  "bash +c 'git push'",
+                  "bash +xc 'git push'",
+                  "sh +c 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["bash +c 'echo ok'",
+                  "bash +s foo <<< 'echo ok'",
+                  "bash +xo errexit deploy.sh <<< 'git push'",
+                  "bash +x deploy.sh <<< 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_shell_dashdash_c_round7(self):
+        for c in ["bash -c -- 'git push'",
+                  "bash -xc -- 'git push'",
+                  "bash +c -- 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["bash -c -- 'echo ok'",
+                  "bash -c -- '' 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_pipeline_eval_resolved_round7(self):
+        for c in ["E=eval; X='git push'; { cat <<< $X; $E 'X=\"echo ok\"'; } | sh",
+                  "X='git push'; { cat <<< $X; $U 'X=\"echo ok\"'; } | sh"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                c = "E=echo; { cat <<< 'echo ok'; $E hi; } | sh"
+                r = self.run_guard(c, extra)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_nested_wrapper_collection_round7(self):
+        for c in ["f(){ command command printf -v X git; }; X=echo; f; $X push",
+                  "f(){ builtin command printf -v X git; }; X=echo; f; $X push",
+                  "f(){ command builtin printf -v X git; }; X=echo; f; $X push",
+                  "f(){ command -p command -- printf -v X git; }; X=echo; f; $X push"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+
+    def test_empty_code_word_round7(self):
+        for c in ["bash -c '' 'git push'",
+                  "bash -c '' <<< 'git push'",
+                  "bash -c '' myname"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                r = self.run_guard("bash -c 'git push'", extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
