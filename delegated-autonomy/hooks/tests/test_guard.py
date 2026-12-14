@@ -153,5 +153,103 @@ class Guard(unittest.TestCase):
         self.assertLess(time.time() - t, 0.25)  # includes interpreter start
 
 
+    STRICT = {"JSTACK_GUARD_STRICT": "1"}
+
+    def test_strict_keeps_known_passes(self):
+        for c in ["git status", "git push --dry-run", 'echo "git push"',
+                  "echo '$(git push)'", "rm -rf build/"]:
+            with self.subTest(c):
+                r = self.run_guard(c, self.STRICT)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_command_substitution_blocks(self):
+        for c in ["echo $(git push)", 'echo "$(git push)"', "echo `git push`",
+                  "x=$(git stash); echo ok", "echo $(echo $(git push))",
+                  "cat <(cat ~/.ssh/id_rsa)", "diff <(git stash) <(ls)", "(git push)",
+                  "(cd /tmp; git stash)", "{ git push; }",
+                  "echo hi > >(tee ~/.jstack/allow-once)"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
+    def test_literal_variable_resolution_blocks(self):
+        for c in ["X=git; $X push", "X=rm; $X -rf /", "X='git'; \"$X\" stash",
+                  "G=git; P=push; $G $P", "X=git; Y=$X; $Y push", "export X=rm; $X -rf ~"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
+    def test_eval_and_shell_c_blocks(self):
+        for c in ["eval 'git push'", 'eval "git stash"', "C='git push'; eval $C",
+                  'C=\'git push\'; eval "$C"', "bash -c 'X=git; $X push'", "bash -ec 'git push'"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
+    def test_function_body_blocks(self):
+        for c in ["f() { git push; }; echo ok", "function f { rm -rf ~; }"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+
+    def test_unresolvable_flagged_default_blocked_strict(self):
+        for c in ["$X push", '"$CMD" -rf /', "${CMD} push", "X=$(cat /tmp/c); $X push",
+                  "(X=git); $X push", 'eval "$S"', 'bash -c "$S"', "$(cat /tmp/c) arg"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+
+    def test_unresolvable_escape(self):
+        extra = dict(self.STRICT, JSTACK_ALLOW="$X push")
+        r = self.run_guard("$X push", extra)
+        self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_parse_error_strict_blocks_default_allows(self):
+        # Base behaviour probed at 07ba134: these pass silently (rc 0) by the
+        # old segment fallback; default mode keeps rc 0, now with one warning.
+        for c in ["echo 'oops", 'echo "oops', "f() { echo hi;"]:
+            with self.subTest(c):
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: command could not be parsed", r.stderr)
+        # Strict only: the default-mode fallback still blocks this (base did too).
+        rs = self.run_guard("echo $(git push", self.STRICT)
+        self.assertEqual(rs.returncode, 2, rs.stderr)
+
+    def test_parser_data_stays_data(self):
+        for c in ["echo '$(git push)'", "printf '%s' '$(git stash)'", "echo $(echo git push)",
+                  "echo `echo git push`", "X=git; echo $X push", 'X=rm; echo "$X -rf /"',
+                  "X=git; X=echo; $X push", "X=rm; X=ls; $X -rf /", "grep '$(git push)' notes.md"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_fast_complex(self):
+        nested = "echo " + "$(echo " * 6 + "$(echo ok)" + ")" * 6
+        cases = ["; ".join(["echo ok"] * 300), nested, "$(" * 500]
+        for c in cases:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c[:30], strict=bool(extra)):
+                    t = time.time()
+                    self.run_guard(c, extra)
+                    self.assertLess(time.time() - t, 0.25)  # includes interpreter start
+
+
 if __name__ == "__main__":
     unittest.main()
