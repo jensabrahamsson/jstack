@@ -1308,9 +1308,17 @@ def _collected_assigned(node, out, local_out=None):
                 first = _lit_text(words[0])
                 rest = words[1:]
                 if first in ("builtin", "command") and len(words) > 1:
-                    first = _lit_text(words[1])
-                    rest = words[2:]
-                    words = words[1:]
+                    idx = 1
+                    while idx < len(words):
+                        w = _lit_text(words[idx])
+                        if w == "--" or (first == "command" and w == "-p"):
+                            idx += 1
+                            continue
+                        break
+                    if idx < len(words):
+                        first = _lit_text(words[idx])
+                        rest = words[idx + 1:]
+                        words = words[idx:]
                 if first in ("export", "local", "declare", "typeset", "readonly"):
                     is_local = (first in ("local", "declare")
                                 and not _has_global_flag(words))
@@ -1374,27 +1382,71 @@ def _node_has_unquoted_expansion(node):
     return False
 
 
-def _shell_has_script_arg(args):
-    """True if a shell invocation has a non-option argument (a script
-    file) before any `--`, so it does not read stdin as code.
-    `+...` words are options too (+o/+O consume a separate value, like
-    -o/-O), and --rcfile/--init-file consume a separate value; any other
-    --long word is an option."""
-    i = 0
-    while i < len(args):
-        text = _emit_text(args[i])
+def _scan_shell_options(args):
+    """Scan shell option words the way Bash parses them, letter by
+    letter in each short cluster. Returns (code entry, code string or
+    None, fused, stdin is code, has script file). A word starting with
+    `-` or `+` (other than a lone `-`, `--` or `+`) is a short cluster:
+    each `o` or `O` consumes the next separate word as its value, a `-`
+    cluster containing `c` takes the first later non-option word as
+    the code string, and a `-` cluster containing `s` reads stdin as
+    code so no later word is a script file. `--rcfile` and
+    `--init-file` consume the next word; other `--long` words are
+    options. `--` ends options; conservatively (as in earlier rounds)
+    a word after `--` never counts as a script file, so such a shell
+    still flags a here-string. A fused `-cSTRING` word whose text
+    after `c` is not all letters keeps the earlier-round meaning:
+    the rest of that word is the code and the next word is $0."""
+    seen_c = seen_s = has_script = options_end = False
+    pending = 0
+    for e in args:
+        if e["kind"] != "word":
+            continue
+        text = _emit_text(e)
+        if pending > 0:
+            pending -= 1
+            continue
+        if options_end:
+            continue
         if text == "--":
-            break
-        if text in ("-o", "-O", "+o", "+O", "--rcfile", "--init-file"):
-            i += 2
+            options_end = True
             continue
-        if (text.startswith("-") or text.startswith("+")) and text not in ("", "-", "+"):
-            i += 1
+        if text in ("--rcfile", "--init-file"):
+            pending += 1
             continue
-        if text and text not in ("-", "+"):
-            return True
-        i += 1
-    return False
+        if text.startswith("--"):
+            continue
+        if (text.startswith("-") or text.startswith("+")) \
+                and text not in ("-", "+"):
+            cluster = text[1:]
+            if text[0] == "-" and len(cluster) > 1 and cluster[0] == "c" \
+                    and not cluster[1:].isalpha():
+                code = e["res"][2:] if e["res"] is not None else None
+                return (e, code, True, False, False)
+            for ch in cluster:
+                if ch in "oO":
+                    pending += 1
+                elif ch == "c" and text[0] == "-":
+                    seen_c = True
+                elif ch == "s" and text[0] == "-":
+                    seen_s = True
+            continue
+        if text in ("", "-", "+"):
+            continue
+        if seen_c:
+            return (e, e["res"], False, False, False)
+        if seen_s:
+            return (None, None, False, True, False)
+        has_script = True
+        break
+    stdin_is_code = seen_s or (not seen_c and not has_script)
+    return (None, None, False, stdin_is_code, has_script)
+
+
+def _shell_has_script_arg(args):
+    """True if a shell invocation names a script file, so it does not
+    read stdin as code. See _scan_shell_options."""
+    return _scan_shell_options(args)[4]
 
 
 def _raw_word(parts):
@@ -1536,13 +1588,39 @@ def _target_var_names(parts):
     return names
 
 
+def _element_has_eval(node):
+    """True if any simple command in the tree runs `eval` in command
+    position (after a `builtin`/`command` wrapper and its `-p`/`--`
+    words)."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (list, tuple)):
+            if len(cur) == 4 and cur[0] == "cmd" and cur[2]:
+                texts = [_lit_text(w) or "" for w in cur[2]]
+                i = 0
+                while i < len(texts):
+                    base = os.path.basename(texts[i])
+                    if base in ("builtin", "command"):
+                        i += 1
+                        while i < len(texts) and texts[i] in ("-p", "--"):
+                            i += 1
+                        continue
+                    break
+                if i < len(texts) and os.path.basename(texts[i]) == "eval":
+                    return True
+            stack.extend(cur)
+    return False
+
+
 def _pipeline_pending(elem, child_state):
     """(target parts, env snapshot) if this pipeline element carries a
     here-string redirect, to be fed to a downstream shell; else None.
     A None env snapshot marks the pending string unresolvable: the
-    element carries more than one here-string target, or a subshell/
-    brace element reassigns a variable the target uses, so the child
-    env after the whole element cannot resolve it. (Heredoc bodies
+    element carries more than one here-string target, contains an
+    `eval` anywhere, or a subshell/brace element reassigns a variable
+    the target uses, so the child env after the whole element cannot
+    resolve it. (Heredoc bodies
     upstream of a shell are kept as code by the strip_heredocs pre-pass,
     so they need no pending entry.)"""
     targets = _herestring_targets(elem)
@@ -1550,6 +1628,8 @@ def _pipeline_pending(elem, child_state):
         return None
     target = targets[0]
     if len(targets) > 1:
+        return (target, None)
+    if _element_has_eval(elem):
         return (target, None)
     if isinstance(elem, tuple) and elem and elem[0] in ("subshell", "brace") \
             and len(elem) == 3:
@@ -1666,20 +1746,11 @@ def _effective_index(aw):
 
 
 def _find_c_code(args):
-    """(entry, code string or None, fused) for a shell -c argument, if any."""
-    for idx, e in enumerate(args):
-        if e["kind"] != "word":
-            continue
-        text = _emit_text(e)
-        if text == "-c" or (len(text) > 2 and text[0] == "-" and text[1] != "-"
-                            and text[1:].isalpha() and text.endswith("c")):
-            if idx + 1 < len(args) and args[idx + 1]["kind"] == "word":
-                nxt = args[idx + 1]
-                return nxt, nxt["res"], False
-            return None, None, False
-        if len(text) > 2 and text.startswith("-c") and text[1] != "-":
-            return e, (e["res"][2:] if e["res"] is not None else None), True
-    return None, None, False
+    """(entry, code string or None, fused) for a shell -c argument, if
+    any. Uses the shared option scanner, so a `c` anywhere in a short
+    cluster takes the next non-option word as code."""
+    entry, code, fused, _stdin, _script = _scan_shell_options(args)
+    return entry, code, fused
 
 
 _UNRESOLVED = object()
