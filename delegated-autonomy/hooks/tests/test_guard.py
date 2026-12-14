@@ -404,6 +404,96 @@ class Guard(unittest.TestCase):
             r = self.run_guard("((x = $(git push)))", extra)
             self.assertEqual(r.returncode, 2, r.stderr)
 
+    def test_global_budget_round3(self):
+        assigns = "; ".join(f"v{i}=1" for i in range(800))
+        func_case = "f() { " + assigns + "; }; " + "; ".join(["f"] * 800)
+        blowup = ("X='xxxxxxxxxx'; "
+                  + "; ".join(f"{n}=" + '"' + f"${p}" * 10 + '"' for n, p in
+                              [("A", "X"), ("B", "A"), ("C", "B"), ("D", "C"), ("F", "D")])
+                  + "; echo $F")
+        for c, want_rc, want_text in [
+                (func_case, 0, None),
+                (blowup, 0, "warning: command could not be parsed")]:
+            with self.subTest(c=c[:30]):
+                t = time.time()
+                r = self.run_guard(c)
+                self.assertLess(time.time() - t, 0.25)
+                self.assertEqual(r.returncode, want_rc, r.stderr)
+                if want_text is None:
+                    self.assertEqual((r.stderr, r.stdout), ("", ""))
+                else:
+                    self.assertIn(want_text, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        # Strict: the function case still passes; the blowup is a parse block.
+        t = time.time()
+        rs = self.run_guard(func_case, self.STRICT)
+        self.assertLess(time.time() - t, 0.25)
+        self.assertEqual((rs.returncode, rs.stderr, rs.stdout), (0, "", ""))
+        t = time.time()
+        rs = self.run_guard(blowup, self.STRICT)
+        self.assertLess(time.time() - t, 0.25)
+        self.assertEqual(rs.returncode, 2, rs.stderr)
+        self.assertIn("command could not be parsed", rs.stderr)
+        self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+
+    def test_ifs_walk_tracked_round3(self):
+        for c in ["printf -v IFS ','; X='git,push'; $X",
+                  "read -p '? ' IFS <<< ','; X='git,push'; $X",
+                  "export IFS=,; X='git,push'; $X",
+                  "X='git push'; for IFS in a; do echo hi; done; $X",
+                  "mapfile IFS <<< ','; X='git,push'; $X"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertIn("unresolvable command", rs.stderr)
+        for c in ["X='git push'; $X 'IFS='",
+                  "X='git push'; echo 'IFS='; $X"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["X='a b'; echo 'IFS='; echo $X",
+                  "X='a b'; grep IFS= notes.md; echo $X"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_pipeline_herestring_round3(self):
+        for c in ["cat <<< 'git push' | sh", "cat <<< 'git push' | bash -s",
+                  "cat <<< 'git push' | sh -s",
+                  "cat <<EOF | bash -s\ngit push\nEOF"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["cat <<< 'echo ok' | sh", "cat <<< 'echo \"git push\"' | bash -s"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        for c in ["cat <<< $X | sh", 'cat <<< "$X" | bash -s']:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertIn("unresolvable command", rs.stderr)
+
+    def test_local_function_round3(self):
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                r = self.run_guard("X=git; f() { local X=echo; }; f; $X push", extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                r = self.run_guard("X=echo; f() { local X=git; }; f; $X push", extra)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
