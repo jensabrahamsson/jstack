@@ -600,5 +600,80 @@ class Guard(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
 
 
+    def test_shell_plus_long_options_round5(self):
+        for c in ["bash +x <<< 'git push'",
+                  "cat <<< 'git push' | sh +e",
+                  "bash +o errexit <<< 'git push'",
+                  "bash +O errexit <<< 'git push'",
+                  "bash --rcfile foo <<< 'git push'",
+                  "bash --init-file foo <<< 'git push'",
+                  "cat <<< 'git push' | bash --rcfile foo",
+                  "cat <<< 'git push' | sh +o errexit"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["bash deploy.sh <<< 'git push'",
+                  "bash +x deploy.sh <<< 'git push'",
+                  "bash --rcfile foo deploy.sh <<< 'git push'",
+                  "cat <<< 'git push' | sh +e script.sh"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_printf_v_after_format_round5(self):
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                r = self.run_guard("X=git; printf '%s' -v X; $X push", extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+        for c in ["X=echo; printf -v X 'git'; $X push",
+                  "X=echo; printf -vX 'git'; $X push"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertIn("unresolvable command", rs.stderr)
+
+    def test_subshell_brace_ambiguous_herestring_round5(self):
+        for c in ["(cat <<< 'echo ok'; cat <<< 'git push') | sh",
+                  "X='git push'; { cat <<< $X; X='echo ok'; } | sh"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+        for c in ["(cat <<< 'echo ok') | sh", "{ cat <<< 'echo ok'; } | sh",
+                  "X='echo ok'; { cat <<< $X; } | sh"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                r = self.run_guard("(cat <<< 'git push') | sh", extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_command_printf_v_collected_round5(self):
+        for c in ["f(){ command printf -v X git; }; X=echo; f; $X push"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
