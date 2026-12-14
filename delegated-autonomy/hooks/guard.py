@@ -1183,15 +1183,27 @@ def _invalidate_read(cmd, args, state):
 
 
 def _printf_v_names(texts):
-    """Variable names assigned by `printf -v` in an argument text list."""
+    """Variable names assigned by `printf -v` in an argument text list.
+    The scan stops at the first non-option argument (the format string),
+    so a `-v` after the format is data, not an option."""
     names = []
-    for j, a in enumerate(texts):
+    j = 0
+    while j < len(texts):
+        a = texts[j]
         if a == "--":
             break
         if a == "-v" and j + 1 < len(texts):
             names.append(texts[j + 1])
-        elif a.startswith("-v") and len(a) > 2:
+            j += 2
+            continue
+        if a.startswith("-v") and len(a) > 2:
             names.append(a[2:])
+            j += 1
+            continue
+        if a.startswith("-") and a not in ("", "-"):
+            j += 1
+            continue
+        break
     return names
 
 
@@ -1295,7 +1307,7 @@ def _collected_assigned(node, out, local_out=None):
             if words:
                 first = _lit_text(words[0])
                 rest = words[1:]
-                if first == "builtin" and len(words) > 1:
+                if first in ("builtin", "command") and len(words) > 1:
                     first = _lit_text(words[1])
                     rest = words[2:]
                     words = words[1:]
@@ -1364,19 +1376,22 @@ def _node_has_unquoted_expansion(node):
 
 def _shell_has_script_arg(args):
     """True if a shell invocation has a non-option argument (a script
-    file) before any `--`, so it does not read stdin as code."""
+    file) before any `--`, so it does not read stdin as code.
+    `+...` words are options too (+o/+O consume a separate value, like
+    -o/-O), and --rcfile/--init-file consume a separate value; any other
+    --long word is an option."""
     i = 0
     while i < len(args):
         text = _emit_text(args[i])
         if text == "--":
             break
-        if text in ("-o", "-O"):
+        if text in ("-o", "-O", "+o", "+O", "--rcfile", "--init-file"):
             i += 2
             continue
-        if text.startswith("-") and text not in ("", "-"):
+        if (text.startswith("-") or text.startswith("+")) and text not in ("", "-", "+"):
             i += 1
             continue
-        if text and text != "-":
+        if text and text not in ("-", "+"):
             return True
         i += 1
     return False
@@ -1486,42 +1501,64 @@ def _walk_program(items, state, records, code_depth, nest_depth, budget=None):
         _walk_node(node, state, records, code_depth, nest_depth, budget)
 
 
-def _herestring_target(node):
-    """Here-string target parts carried by a node, searching plain
+def _herestring_targets(node):
+    """All here-string targets carried by a node, searching plain
     commands and subshell/brace elements (not function definitions)."""
     if isinstance(node, list):
+        out = []
         for child in node:
-            found = _herestring_target(child)
-            if found is not None:
-                return found
-        return None
+            out.extend(_herestring_targets(child))
+        return out
     if not (isinstance(node, tuple) and node):
-        return None
+        return []
     if len(node) == 4 and node[0] == "cmd":
         redirs = node[3]
-    elif node[0] in ("subshell", "brace") and len(node) == 3:
-        for op, target, _fused in node[2]:
-            if target is not None and op.lstrip("0123456789") == "<<<":
-                return target
-        return _herestring_target(node[1])
-    elif node[0] in ("pipeline", "programlist") and len(node) == 2:
-        return _herestring_target(node[1])
-    else:
-        return None
-    for op, target, _fused in redirs:
-        if target is not None and op.lstrip("0123456789") == "<<<":
-            return target
-    return None
+        return [target for op, target, _fused in redirs
+                if target is not None and op.lstrip("0123456789") == "<<<"]
+    if node[0] in ("subshell", "brace") and len(node) == 3:
+        out = [target for op, target, _fused in node[2]
+               if target is not None and op.lstrip("0123456789") == "<<<"]
+        out.extend(_herestring_targets(node[1]))
+        return out
+    if node[0] in ("pipeline", "programlist") and len(node) == 2:
+        return _herestring_targets(node[1])
+    return []
+
+
+def _target_var_names(parts):
+    """Variable names a here-string target word expands."""
+    names = set()
+    for p in parts:
+        if p[0] == "var":
+            names.add(p[1])
+        elif p[0] == "exp":
+            names.update(re.findall(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)", p[1]))
+    return names
 
 
 def _pipeline_pending(elem, child_state):
     """(target parts, env snapshot) if this pipeline element carries a
     here-string redirect, to be fed to a downstream shell; else None.
-    (Heredoc bodies upstream of a shell are kept as code by the
-    strip_heredocs pre-pass, so they need no pending entry.)"""
-    target = _herestring_target(elem)
-    if target is None:
+    A None env snapshot marks the pending string unresolvable: the
+    element carries more than one here-string target, or a subshell/
+    brace element reassigns a variable the target uses, so the child
+    env after the whole element cannot resolve it. (Heredoc bodies
+    upstream of a shell are kept as code by the strip_heredocs pre-pass,
+    so they need no pending entry.)"""
+    targets = _herestring_targets(elem)
+    if not targets:
         return None
+    target = targets[0]
+    if len(targets) > 1:
+        return (target, None)
+    if isinstance(elem, tuple) and elem and elem[0] in ("subshell", "brace") \
+            and len(elem) == 3:
+        used = _target_var_names(target)
+        if used:
+            assigned = set()
+            _collected_assigned(elem, assigned)
+            if used & assigned:
+                return (target, None)
     return (target, dict(child_state.env))
 
 
@@ -1787,7 +1824,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                     break
             if not hs_done and state.stdin_pending is not None:
                 target, penv = state.stdin_pending
-                hs_val = _resolve_word(target, penv, budget)
+                hs_val = None if penv is None else _resolve_word(target, penv, budget)
                 if hs_val is None or code_depth >= 3:
                     unres = True
                 else:
