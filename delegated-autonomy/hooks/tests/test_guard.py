@@ -494,6 +494,111 @@ class Guard(unittest.TestCase):
                 r = self.run_guard("X=echo; f() { local X=git; }; f; $X push", extra)
                 self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
 
+    def test_local_subtraction_unsound_round4(self):
+        # A name is subtracted only when every assignment in the body is
+        # a local/declare without -g; any other assignment keeps it.
+        for c in ["X=echo; f() { X=git; local X=echo; }; f; $X push",
+                  "X=echo; f() { X=git; g() { local X=echo; }; g; }; f; $X push",
+                  "X=echo; f() { X=git; if false; then local X=echo; fi; }; f; $X push",
+                  "X=echo; f() { local X=echo; read X; }; f; $X push",
+                  "X=echo; f() { local X=echo; printf -v X 'git'; }; f; $X push",
+                  "X=echo; f() { local X=echo; for X in git; do echo hi; done; }; f; $X push",
+                  "X=echo; f() { local X=echo; export X=git; }; f; $X push",
+                  "X=echo; f() { declare -g X=git; local X=echo; }; f; $X push",
+                  "X=echo; f() { declare -g X=git; }; f; $X push"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+        # Only local/declare (without -g) assignments: still subtracted.
+        for c in ["X=echo; f() { declare X=git; }; f; $X push",
+                  "X=git; f() { declare X=echo; }; f; $X push"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    if "X=git" in c and "declare X=echo" in c:
+                        self.assertEqual(r.returncode, 2, r.stderr)
+                    else:
+                        self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_ifs_changed_between_def_and_call_round4(self):
+        for c in ["X='git,push'; f() { $X; }; IFS=,; f",
+                  "X='git,push'; f() { echo $X; }; IFS=,; f"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+        # IFS already changed before the definition: flagged at the body.
+        c = "IFS=,; X='git,push'; f() { $X; }; f"
+        r = self.run_guard(c)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: unresolvable command", r.stderr)
+        rs = self.run_guard(c, self.STRICT)
+        self.assertEqual(rs.returncode, 2, rs.stderr)
+
+    def test_printf_v_invalidation_round4(self):
+        for c in ["X=echo; printf -v X 'git'; $X push",
+                  "X=echo; printf -vX 'git'; $X push",
+                  "X=echo; f() { printf -v X 'git'; }; f; $X push",
+                  "f() { printf -v IFS ','; }; f; X='git,push'; $X",
+                  "f() { printf -vIFS ','; }; f; X='git,push'; $X"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
+                self.assertIn("unresolvable command", rs.stderr)
+
+    def test_pipeline_herestring_subshell_brace_round4(self):
+        for c in ["(cat <<< 'git push') | sh", "{ cat <<< 'git push'; } | sh",
+                  "(cat <<< 'git push') | bash -s"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["(cat <<< 'echo ok') | sh", "{ cat <<< 'echo ok'; } | sh",
+                  "echo 'git push' | sh",
+                  "f() { cat <<< 'git push'; }; f | sh"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_shell_script_arg_herestring_round4(self):
+        for c in ["cat <<< 'git push' | sh script.sh",
+                  "bash script.sh <<< 'git push'",
+                  "sh script.sh <<< 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        for c in ["cat <<< 'git push' | sh -s", "bash -s <<< 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_resolved_char_budget_once_round4(self):
+        c = "X='" + "a" * 16000 + "'; echo $X; echo $X"
+        for extra in (None, self.STRICT):
+            with self.subTest(strict=bool(extra)):
+                r = self.run_guard(c, extra)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
