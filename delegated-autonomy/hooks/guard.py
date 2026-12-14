@@ -1307,7 +1307,7 @@ def _collected_assigned(node, out, local_out=None):
             if words:
                 first = _lit_text(words[0])
                 rest = words[1:]
-                if first in ("builtin", "command") and len(words) > 1:
+                while first in ("builtin", "command") and len(words) > 1:
                     idx = 1
                     while idx < len(words):
                         w = _lit_text(words[idx])
@@ -1315,10 +1315,11 @@ def _collected_assigned(node, out, local_out=None):
                             idx += 1
                             continue
                         break
-                    if idx < len(words):
-                        first = _lit_text(words[idx])
-                        rest = words[idx + 1:]
-                        words = words[idx:]
+                    if idx >= len(words):
+                        break
+                    first = _lit_text(words[idx])
+                    rest = words[idx + 1:]
+                    words = words[idx:]
                 if first in ("export", "local", "declare", "typeset", "readonly"):
                     is_local = (first in ("local", "declare")
                                 and not _has_global_flag(words))
@@ -1387,14 +1388,18 @@ def _scan_shell_options(args):
     letter in each short cluster. Returns (code entry, code string or
     None, fused, stdin is code, has script file). A word starting with
     `-` or `+` (other than a lone `-`, `--` or `+`) is a short cluster:
-    each `o` or `O` consumes the next separate word as its value, a `-`
+    each `o` or `O` consumes the next separate word as its value, a
     cluster containing `c` takes the first later non-option word as
-    the code string, and a `-` cluster containing `s` reads stdin as
-    code so no later word is a script file. `--rcfile` and
+    the code string, and a cluster containing `s` reads stdin as
+    code so no later word is a script file (the sign does not change
+    `c` or `s`). `--rcfile` and
     `--init-file` consume the next word; other `--long` words are
-    options. `--` ends options; conservatively (as in earlier rounds)
-    a word after `--` never counts as a script file, so such a shell
-    still flags a here-string. A fused `-cSTRING` word whose text
+    options. `--` ends options; after it the first later word is
+    still the code string when `c` was seen, and stdin is still code
+    when `s` was seen, while with neither a word after `--` never
+    counts as a script file, so such a shell still flags a
+    here-string. An empty word is a non-option word. A fused
+    `-cSTRING` word whose text
     after `c` is not all letters keeps the earlier-round meaning:
     the rest of that word is the code and the next word is $0."""
     seen_c = seen_s = has_script = options_end = False
@@ -1407,6 +1412,10 @@ def _scan_shell_options(args):
             pending -= 1
             continue
         if options_end:
+            if seen_c:
+                return (e, e["res"], False, False, False)
+            if seen_s:
+                return (None, None, False, True, False)
             continue
         if text == "--":
             options_end = True
@@ -1419,19 +1428,19 @@ def _scan_shell_options(args):
         if (text.startswith("-") or text.startswith("+")) \
                 and text not in ("-", "+"):
             cluster = text[1:]
-            if text[0] == "-" and len(cluster) > 1 and cluster[0] == "c" \
+            if len(cluster) > 1 and cluster[0] == "c" \
                     and not cluster[1:].isalpha():
                 code = e["res"][2:] if e["res"] is not None else None
                 return (e, code, True, False, False)
             for ch in cluster:
                 if ch in "oO":
                     pending += 1
-                elif ch == "c" and text[0] == "-":
+                elif ch == "c":
                     seen_c = True
-                elif ch == "s" and text[0] == "-":
+                elif ch == "s":
                     seen_s = True
             continue
-        if text in ("", "-", "+"):
+        if text in ("-", "+"):
             continue
         if seen_c:
             return (e, e["res"], False, False, False)
@@ -1588,27 +1597,50 @@ def _target_var_names(parts):
     return names
 
 
-def _element_has_eval(node):
+def _element_has_eval(node, env=None):
     """True if any simple command in the tree runs `eval` in command
     position (after a `builtin`/`command` wrapper and its `-p`/`--`
-    words)."""
+    words). The command word is resolved through env (the element
+    child's env after the walk); a command word that resolves to
+    `eval`, or cannot be resolved, counts as `eval`."""
     stack = [node]
     while stack:
         cur = stack.pop()
         if isinstance(cur, (list, tuple)):
             if len(cur) == 4 and cur[0] == "cmd" and cur[2]:
-                texts = [_lit_text(w) or "" for w in cur[2]]
+                words = cur[2]
+
+                def first_field(idx):
+                    fields = _split_resolved(words[idx], env) \
+                        if env is not None else None
+                    if fields:
+                        return fields[0]
+                    lit = _lit_text(words[idx])
+                    if lit is not None:
+                        return lit
+                    return None
+
                 i = 0
-                while i < len(texts):
-                    base = os.path.basename(texts[i])
-                    if base in ("builtin", "command"):
+                while i < len(words):
+                    text = first_field(i)
+                    if text is None:
+                        return True
+                    if os.path.basename(text) in ("builtin", "command"):
                         i += 1
-                        while i < len(texts) and texts[i] in ("-p", "--"):
-                            i += 1
+                        while i < len(words):
+                            opt = first_field(i)
+                            if opt is None:
+                                return True
+                            if opt in ("-p", "--"):
+                                i += 1
+                                continue
+                            break
                         continue
                     break
-                if i < len(texts) and os.path.basename(texts[i]) == "eval":
-                    return True
+                if i < len(words):
+                    text = first_field(i)
+                    if text is None or os.path.basename(text) == "eval":
+                        return True
             stack.extend(cur)
     return False
 
@@ -1629,7 +1661,7 @@ def _pipeline_pending(elem, child_state):
     target = targets[0]
     if len(targets) > 1:
         return (target, None)
-    if _element_has_eval(elem):
+    if _element_has_eval(elem, child_state.env):
         return (target, None)
     if isinstance(elem, tuple) and elem and elem[0] in ("subshell", "brace") \
             and len(elem) == 3:
