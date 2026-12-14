@@ -2889,7 +2889,11 @@ class FallbackPlanLockTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.plan = write_plan(self.tmp, graph())
-        self.lock_path = jc.lock_path_for(self.plan)
+        # Round 2: the fallback lock has its own file name, distinct from the
+        # flock sentinel. Fall back to the old shared name only so these
+        # tests still run (and fail) against the round-1 code.
+        self.lock_path = getattr(jc, "fallback_lock_path_for", jc.lock_path_for)(self.plan)
+        self.flock_path = jc.lock_path_for(self.plan)
 
     def write_lock(self, record):
         with open(self.lock_path, "w", encoding="utf-8") as fh:
@@ -2980,6 +2984,217 @@ class FallbackPlanLockTests(unittest.TestCase):
         _text, final = jc.load_plan(self.plan)  # parses: the JSON block is valid
         self.assertEqual(final["counter"], rounds * writers)  # no lost updates
         self.assertFalse(os.path.exists(self.lock_path))  # last writer released
+
+
+class FallbackLockRound2Tests(unittest.TestCase):
+    """Round 2 repair: distinct fallback name, serialized recovery, safe
+    write/release, aged partial records, and an accurate timeout text."""
+
+    PAST = "2026-01-01T00:00:00+00:00"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.plan = write_plan(self.tmp, graph())
+        self.lock_path = getattr(jc, "fallback_lock_path_for", jc.lock_path_for)(self.plan)
+        self.flock_path = jc.lock_path_for(self.plan)
+
+    def dead_pid(self):
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait(timeout=30)
+        return proc.pid
+
+    def write_stale_lock(self):
+        with open(self.lock_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"pid": self.dead_pid(), "pid_start": "some-start",
+                                 "token": "stale-token",
+                                 "acquired_at": self.PAST}) + "\n")
+
+    def test_fallback_name_distinct_and_leftover_empty_flock_file_does_not_block(self):
+        self.assertNotEqual(self.lock_path, self.flock_path)
+        open(self.flock_path, "w").close()  # empty sentinel a flock use leaves behind
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS", 5):
+            with jc.plan_lock(self.plan):
+                record = json.loads(open(self.lock_path).read())
+                self.assertIn("token", record)  # our fallback record, not the sentinel
+
+    def test_empty_partial_lock_stale_only_after_bound(self):
+        open(self.lock_path, "w").close()  # crashed mid-acquire leaves this
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS", 0.3):
+            with self.assertRaises(jc.PlanError):
+                with jc.plan_lock(self.plan):
+                    pass
+        self.assertTrue(os.path.exists(self.lock_path))  # fresh partial not stolen
+        old = 978307200  # 2001-01-01: long past any sane bound
+        os.utime(self.lock_path, (old, old))
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS", 5):
+            with jc.plan_lock(self.plan):
+                record = json.loads(open(self.lock_path).read())
+                self.assertNotEqual(record.get("token"), "")
+
+    def test_acquire_write_failure_removes_own_partial_lock(self):
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc.os, "write",
+                                           side_effect=OSError("simulated write failure")):
+            with self.assertRaises(OSError):
+                with jc.plan_lock(self.plan):
+                    pass
+        self.assertFalse(os.path.exists(self.lock_path))
+
+    def test_acquire_write_loops_until_record_complete(self):
+        real_write = os.write
+
+        def one_byte_write(fd, data):
+            return real_write(fd, bytes(data[:1]))
+
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc.os, "write", one_byte_write):
+            with jc.plan_lock(self.plan):
+                record = json.loads(open(self.lock_path).read())
+                self.assertTrue(record["token"])  # full record, not one byte
+
+    def test_release_never_unlinks_a_successor_swapped_in_late(self):
+        armed = []
+        real_rename = os.rename
+        lock_abs = os.path.abspath(self.lock_path)
+        successor = {"pid": os.getpid(), "pid_start": None, "token": "successor-token",
+                     "acquired_at": self.PAST}
+
+        def swapping_rename(src, dst, *args, **kwargs):
+            if armed and not armed[0] and os.path.abspath(src) == lock_abs:
+                armed[0] = True
+                os.unlink(self.lock_path)  # successor takes the path over
+                with open(self.lock_path, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(successor) + "\n")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc.os, "rename", swapping_rename):
+            with jc.plan_lock(self.plan):
+                armed.append(False)  # arm the swap for the release below
+        self.assertEqual(json.loads(open(self.lock_path).read())["token"],
+                         "successor-token")  # successor's lock survived our release
+
+    def test_stale_recovery_race_with_real_subprocesses(self):
+        # Real subprocesses race to recover one planted stale lock, with the
+        # judge-to-rename windows widened by patched reads/renames in each
+        # child. Recovery must be serialized so no live lock is ever moved
+        # or overwritten: every increment must land exactly once.
+        self.write_stale_lock()
+        # Each child barriers after judging the planted lock stale (via a
+        # judged-file in a shared dir), so all recoverers are inside the
+        # judge-to-rename window at once; the first judged child renames at
+        # once, the others sleep before renaming so their rename lands on
+        # the winner's live lock. A restore rename that overwrites a third
+        # holder planted at the path (simulated in the rename wrapper)
+        # leaves a marker file the parent asserts absent.
+        script = (
+            "import json, os, sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import jstack_cli as jc\n"
+            "plan, rounds, barrier = sys.argv[2], int(sys.argv[3]), sys.argv[4]\n"
+            "lock = getattr(jc, 'fallback_lock_path_for', jc.lock_path_for)(plan)\n"
+            "judged = os.path.join(barrier, 'judged-%d' % os.getpid())\n"
+            "state = {'barriered': False, 'renamed': False, 'marked': False}\n"
+            "def judged_files():\n"
+            "    return sorted(f for f in os.listdir(barrier) if f.startswith('judged-'))\n"
+            "real_is_stale = jc._fallback_lock_is_stale\n"
+            "def barrier_is_stale(record, *a, **k):\n"
+            "    result = real_is_stale(record, *a, **k)\n"
+            "    if result and isinstance(record, dict) and record.get('token') == 'stale-token' and not state['barriered']:\n"
+            "        state['barriered'] = True\n"
+            "        with open(judged, 'w') as fh:\n"
+            "            fh.write('x')\n"
+            "        deadline = time.monotonic() + 3\n"
+            "        while time.monotonic() < deadline and len(judged_files()) < 3:\n"
+            "            time.sleep(0.02)\n"
+            "    return result\n"
+            "jc._fallback_lock_is_stale = barrier_is_stale\n"
+            "real_rename = os.rename\n"
+            "def racing_rename(src, dst, *a, **k):\n"
+            "    if '.stale.' in str(src) and not state['marked']:\n"
+            "        state['marked'] = True\n"
+            "        with open(lock, 'w') as fh:\n"
+            "            fh.write(json.dumps({'pid': os.getpid(), 'pid_start': jc._process_start_time(os.getpid()), 'token': 'third-holder', 'acquired_at': '2026-01-01T00:00:00+00:00'}) + '\\n')\n"
+            "        result = real_rename(src, dst, *a, **k)\n"
+            "        try:\n"
+            "            token = json.loads(open(lock).read()).get('token')\n"
+            "        except Exception:\n"
+            "            token = None\n"
+            "        if token != 'third-holder':\n"
+            "            with open(plan + '.clobbered', 'w') as fh:\n"
+            "                fh.write('a live lock was overwritten by a restore rename\\n')\n"
+            "        return result\n"
+            "    if os.path.abspath(src) == os.path.abspath(lock) and not state['renamed'] and state['barriered']:\n"
+            "        state['renamed'] = True\n"
+            "        files = judged_files()\n"
+            "        mine = os.path.basename(judged)\n"
+            "        if not files or files[0] != mine:\n"
+            "            time.sleep(0.6)\n"
+            "    return real_rename(src, dst, *a, **k)\n"
+            "os.rename = racing_rename\n"
+            "for _ in range(rounds):\n"
+            "    with jc.plan_lock(plan):\n"
+            "        text, graph = jc.load_plan(plan)\n"
+            "        if graph.get('counter', 0) == 0:\n"
+            "            time.sleep(1.5)\n"
+            "        graph['counter'] = graph.get('counter', 0) + 1\n"
+            "        jc.save_plan(plan, text, graph)\n"
+        )
+        rounds, writers = 6, 4
+        barrier = os.path.join(self.tmp, "barrier")
+        os.makedirs(barrier)
+        env = dict(os.environ)
+        env["JSTACK_FORCE_FALLBACK_LOCK"] = "1"
+        env["HOME"] = os.path.join(self.tmp, "home")
+        procs = [subprocess.Popen(
+            [sys.executable, "-c", script, SKILL, self.plan, str(rounds), barrier],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            for _ in range(writers)]
+        for proc in procs:
+            out, err = proc.communicate(timeout=180)
+            self.assertEqual(proc.returncode, 0, err or out)
+        self.assertFalse(os.path.exists(self.plan + ".clobbered"),
+                         "a restore rename overwrote a live lock")
+        _text, final = jc.load_plan(self.plan)
+        self.assertEqual(final["counter"], rounds * writers)  # no lost updates
+        self.assertFalse(os.path.exists(self.lock_path))
+
+    def test_abandoned_recovery_mutex_is_recovered(self):
+        # A recoverer killed while holding the recovery mutex must not block
+        # recovery forever: an aged-out mutex is taken over by identity.
+        mutex_path = getattr(jc, "_fallback_recovery_mutex_path",
+                             lambda path: path + ".recover")(self.lock_path)
+        open(mutex_path, "w").close()
+        old = 978307200  # 2001-01-01
+        os.utime(mutex_path, (old, old))
+        self.write_stale_lock()
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS", 10):
+            with jc.plan_lock(self.plan):
+                record = json.loads(open(self.lock_path).read())
+                self.assertNotEqual(record["token"], "stale-token")
+
+    def test_windows_timeout_text_names_manual_removal(self):
+        # On Windows a killed holder is not recovered; the timeout text must
+        # say so and name the lock file instead of claiming a live holder.
+        with open(self.lock_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"pid": self.dead_pid(), "pid_start": "some-start",
+                                 "token": "dead-token",
+                                 "acquired_at": self.PAST}) + "\n")
+        with unittest.mock.patch.object(jc, "_FORCE_FALLBACK_LOCK", True), \
+                unittest.mock.patch.object(jc, "PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS", 0.3), \
+                unittest.mock.patch.object(jc.os, "name", "nt"):
+            with self.assertRaises(jc.PlanError) as caught:
+                with jc.plan_lock(self.plan):
+                    pass
+        message = str(caught.exception)
+        self.assertIn("Windows", message)
+        self.assertIn(self.lock_path, message)
+        self.assertIn("remove", message)
 
 
 if __name__ == "__main__":

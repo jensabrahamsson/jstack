@@ -18,7 +18,12 @@ processes with an advisory lock (`fcntl.flock` on the sibling
 the write is still atomic and the lock falls back to an
 `O_CREAT|O_EXCL` lockfile with identity-based stale detection (T25);
 the fallback is also forceable for tests (`JSTACK_FORCE_FALLBACK_LOCK=1`
-or the `_FORCE_FALLBACK_LOCK` seam).
+or the `_FORCE_FALLBACK_LOCK` seam). The fallback lock file has its own
+name (`<plan>.jstack.fallback.lock`), distinct from the flock sentinel;
+stale recovery is serialized under a recovery mutex and never overwrites
+a live lock. On Windows a killed holder is not recovered automatically:
+pid liveness is not probed there, so the timeout text names the lock
+file and a manual removal step instead.
 
 Graph shape (all task fields except id/status optional but validated):
 
@@ -213,6 +218,16 @@ def lock_path_for(plan_path):
     return "%s.jstack.lock" % plan_path
 
 
+def fallback_lock_path_for(plan_path):
+    """The fallback lock's own file name, distinct from the flock sentinel.
+
+    The flock path leaves an empty file at `lock_path_for` forever, and an
+    empty sentinel cannot be told apart from a crashed fallback lock, so
+    the fallback must never share that name (round 2, Major 2).
+    """
+    return "%s.jstack.fallback.lock" % plan_path
+
+
 # --- Fallback plan lock (T25), used when fcntl is unavailable -------------
 # Test seam: set _FORCE_FALLBACK_LOCK = True, or JSTACK_FORCE_FALLBACK_LOCK=1
 # in the environment, to take this path even where fcntl exists.
@@ -220,6 +235,14 @@ _FORCE_FALLBACK_LOCK = False
 # Bounded wait for a live fallback holder; patchable in tests.
 PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS = 60.0
 _PLAN_LOCK_POLL_SECONDS = 0.01
+# An empty or partial fallback record (a holder crashed mid-acquire) is
+# stale only once it is older than this bound, so a live holder halfway
+# through its write is never stolen from.
+PLAN_LOCK_FALLBACK_PARTIAL_STALE_SECONDS = 30.0
+# Recovery is serialized under a recovery mutex; a mutex abandoned by a
+# killed recoverer is taken over only after this age bound.
+PLAN_LOCK_RECOVERY_MUTEX_STALE_SECONDS = 30.0
+_PLAN_LOCK_RECOVERY_MUTEX_TIMEOUT_SECONDS = 30.0
 
 
 def _fallback_lock_forced():
@@ -273,19 +296,39 @@ def _fallback_lock_record_bytes():
     return (json.dumps(record) + "\n").encode("utf-8"), record["token"]
 
 
-def _fallback_lock_is_stale(record):
-    """True only when the holder is provably gone, by identity not pid alone.
-
-    Provably stale means: the pid is dead and `acquired_at` is a parseable
-    past timestamp, or the pid is alive but its current process start time
-    provably differs from the recorded one (pid reuse). Anything unknown
-    (no pid, unparseable record, unobservable start time) is not stale.
-    """
+def _fallback_record_complete(record):
+    """A complete holder record: a dict with a real pid and a token."""
     if not isinstance(record, dict):
         return False
     pid = record.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid < 1:
         return False
+    return bool(record.get("token"))
+
+
+def _fallback_lock_is_stale(record, identity=None):
+    """True only when the holder is provably gone, by identity not pid alone.
+
+    Provably stale means: the pid is dead and `acquired_at` is a parseable
+    past timestamp, or the pid is alive but its current process start time
+    provably differs from the recorded one (pid reuse). An empty or partial
+    record (a holder crashed mid-acquire) is stale only after it is older
+    than PLAN_LOCK_FALLBACK_PARTIAL_STALE_SECONDS, judged by the file
+    identity's mtime. Anything else unknown (no pid on an otherwise
+    complete record, unparseable timestamp, unobservable start time) is
+    not stale. On Windows liveness cannot be probed safely, so no record
+    is ever judged stale there: a killed holder is not recovered.
+    """
+    if not _fallback_record_complete(record):
+        if identity is None:
+            return False
+        try:
+            bound = float(PLAN_LOCK_FALLBACK_PARTIAL_STALE_SECONDS)
+        except (TypeError, ValueError):
+            bound = 30.0
+        age = time.time() - identity[2] / 1e9
+        return age > bound
+    pid = record.get("pid")
     if not _fallback_pid_alive(pid):
         try:
             acquired = datetime.datetime.fromisoformat(record.get("acquired_at") or "")
@@ -316,27 +359,24 @@ def _fallback_lock_read(path):
     return record, (st.st_dev, st.st_ino, st.st_mtime_ns, raw)
 
 
-def _fallback_lock_recover(path):
-    """Remove a stale fallback lock by compare-and-swap. True if removed.
+def _write_all(fd, data):
+    """Write every byte of `data` to `fd`, looping over short writes."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write on fallback lock file")
+        view = view[written:]
 
-    The lock is renamed to a unique grave; the grave is deleted only if it
-    still has the exact identity judged stale. If the rename took a newer
-    lock, it is put back (when the path is free again) and never deleted.
-    """
-    record, judged = _fallback_lock_read(path)
-    if judged is None or not _fallback_lock_is_stale(record):
-        return False
-    grave = "%s.stale.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:12])
+
+def _restore_grave(grave, path):
+    """Put a wrongly moved lock back without ever overwriting an existing
+    file: `os.link` fails rather than replace, unlike a blind rename. If
+    the path is taken now, the grave is left in place (never deleted) so a
+    possibly live lock is preserved either way."""
     try:
-        os.rename(path, grave)  # only one recoverer wins the rename
+        os.link(grave, path)
     except OSError:
-        return False
-    _, grave_identity = _fallback_lock_read(grave)
-    if grave_identity != judged:
-        try:
-            os.rename(grave, path)  # not what was judged stale: restore it
-        except OSError:
-            pass  # leave the grave rather than delete a possibly live lock
         return False
     try:
         os.unlink(grave)
@@ -345,10 +385,217 @@ def _fallback_lock_recover(path):
     return True
 
 
+def _fallback_recovery_mutex_path(path):
+    return path + ".recover"
+
+
+def _fallback_file_identity(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
+def _release_own_file(path, token, dev_ino):
+    """Remove `path` only if it is still our file, by rename-then-verify.
+
+    The file is renamed to a unique grave first, so the check and the
+    removal are atomic with respect to the path: a successor's lock swapped
+    in at `path` is never unlinked by us. The grave is deleted only when
+    its identity and token are ours; otherwise it is restored with
+    `_restore_grave`. Returns True when our file was removed.
+    """
+    grave = "%s.release.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:12])
+    try:
+        os.rename(path, grave)
+    except OSError:
+        return False
+    record, identity = _fallback_lock_read(grave)
+    ours = (identity is not None and identity[0] == dev_ino[0]
+            and identity[1] == dev_ino[1] and isinstance(record, dict)
+            and record.get("token") == token)
+    if ours:
+        try:
+            os.unlink(grave)
+        except OSError:
+            pass
+        return True
+    _restore_grave(grave, path)
+    return False
+
+
+def _discard_own_file(path, dev_ino):
+    """Remove the file we just created (by fstat identity) after a failed
+    acquire write, via a grave so a successor's file is never unlinked."""
+    grave = "%s.release.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:12])
+    try:
+        os.rename(path, grave)
+    except OSError:
+        return
+    identity = _fallback_file_identity(grave)
+    if identity is not None and identity[0] == dev_ino[0] and identity[1] == dev_ino[1]:
+        try:
+            os.unlink(grave)
+        except OSError:
+            pass
+    else:
+        _restore_grave(grave, path)
+
+
+def _acquire_recovery_mutex(path, deadline):
+    """Take the recovery mutex for `path` (O_EXCL create), or return None.
+
+    The mutex serializes stale recoverers so recovery can never move or
+    overwrite a live lock: only one recoverer works at a time, and it
+    re-verifies the judged identity right before its rename. A mutex file
+    abandoned by a killed recoverer is taken over only after
+    PLAN_LOCK_RECOVERY_MUTEX_STALE_SECONDS, by identity-checked rename.
+    Returns (mutex_path, token, (dev, ino)) or None when not taken in time.
+    """
+    mutex_path = _fallback_recovery_mutex_path(path)
+    token = uuid.uuid4().hex
+    data = (json.dumps({"pid": os.getpid(), "token": token}) + "\n").encode("utf-8")
+    mutex_deadline = min(deadline, time.monotonic()
+                         + _PLAN_LOCK_RECOVERY_MUTEX_TIMEOUT_SECONDS)
+    while time.monotonic() < mutex_deadline:
+        try:
+            fd = os.open(mutex_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            identity = _fallback_file_identity(mutex_path)
+            if identity is not None:
+                try:
+                    bound = float(PLAN_LOCK_RECOVERY_MUTEX_STALE_SECONDS)
+                except (TypeError, ValueError):
+                    bound = 30.0
+                aged = time.time() - identity[2] / 1e9 > bound
+                if aged and _fallback_file_identity(mutex_path) == identity:
+                    grave = "%s.stale.%d.%s" % (mutex_path, os.getpid(),
+                                                uuid.uuid4().hex[:12])
+                    try:
+                        os.rename(mutex_path, grave)
+                    except OSError:
+                        pass
+                    else:
+                        if _fallback_file_identity(grave) == identity:
+                            try:
+                                os.unlink(grave)
+                            except OSError:
+                                pass
+                        else:
+                            _restore_grave(grave, mutex_path)
+            time.sleep(_PLAN_LOCK_POLL_SECONDS)
+            continue
+        except FileNotFoundError:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(mutex_path)), exist_ok=True)
+            except OSError:
+                return None
+            continue
+        except OSError:
+            return None
+        dev_ino = None
+        try:
+            st = os.fstat(fd)
+            dev_ino = (st.st_dev, st.st_ino)
+            _write_all(fd, data)
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if dev_ino is not None:
+                _discard_own_file(mutex_path, dev_ino)
+            return None
+        os.close(fd)
+        return (mutex_path, token, dev_ino)
+    return None
+
+
+def _fallback_lock_recover(path, deadline=None):
+    """Remove a stale fallback lock. True if removed.
+
+    Serialized under the recovery mutex. Under it, the judged identity is
+    re-verified by a fresh read right before the rename to a unique grave;
+    the grave is deleted only if it still has exactly the judged identity.
+    If the rename took something else, it is restored with `os.link` (never
+    a blind rename, which would overwrite a live lock on POSIX), or left
+    in its grave rather than deleted.
+    """
+    if deadline is None:
+        try:
+            fallback_timeout = float(PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS)
+        except (TypeError, ValueError):
+            fallback_timeout = 60.0
+        if not math.isfinite(fallback_timeout) or fallback_timeout < 0:
+            fallback_timeout = 60.0
+        deadline = time.monotonic() + fallback_timeout
+    mutex = _acquire_recovery_mutex(path, deadline)
+    if mutex is None:
+        return False
+    try:
+        for _attempt in range(3):
+            record, judged = _fallback_lock_read(path)
+            if judged is None or not _fallback_lock_is_stale(record, judged):
+                return False
+            # Re-verify the identity right before the rename.
+            record2, judged2 = _fallback_lock_read(path)
+            if judged2 != judged:
+                if judged2 is None or not _fallback_lock_is_stale(record2, judged2):
+                    return False
+                record, judged = record2, judged2
+            grave = "%s.stale.%d.%s" % (path, os.getpid(), uuid.uuid4().hex[:12])
+            try:
+                os.rename(path, grave)
+            except OSError:
+                return False
+            _grave_record, grave_identity = _fallback_lock_read(grave)
+            if grave_identity != judged:
+                _restore_grave(grave, path)  # never a blind rename over a live lock
+                return False
+            try:
+                os.unlink(grave)
+            except OSError:
+                pass
+            return True
+        return False
+    finally:
+        _release_own_file(*mutex)
+
+
+def _fallback_timeout_message(path, timeout):
+    """Accurate timeout text, split by what was actually observed."""
+    base = "timed out after %ss waiting for the plan lock %s" % (timeout, path)
+    if os.name == "nt":
+        # Documented limitation: on Windows a killed holder is not
+        # recovered automatically (no Windows liveness is implemented).
+        return (base + " (fallback lock on Windows: a killed holder is not "
+                "recovered automatically; if no live holder is using it, "
+                "remove the lock file manually: %s)" % path)
+    record, _identity = _fallback_lock_read(path)
+    if _fallback_record_complete(record) and _fallback_pid_alive(record["pid"]) \
+            and not _fallback_lock_is_stale(record, _identity):
+        return base + " (fallback lock held by a live holder, pid %s)" % record["pid"]
+    if not _fallback_record_complete(record):
+        return (base + " (fallback lock file holds no provable live holder; "
+                "if the holder process is gone, remove the lock file "
+                "manually: %s)" % path)
+    return (base + " (fallback lock holder could not be proven gone; if the "
+            "holder process is dead, remove the lock file manually: %s)" % path)
+
+
 @contextlib.contextmanager
 def _fallback_plan_lock(plan_path):
-    """Exclusive lock via an O_CREAT|O_EXCL lockfile, with a bounded wait."""
-    path = lock_path_for(plan_path)
+    """Exclusive lock via an O_CREAT|O_EXCL lockfile, with a bounded wait.
+
+    The fallback file has its own name (`fallback_lock_path_for`), distinct
+    from the flock sentinel. The record write loops until complete, and on
+    any acquire error the file just created is removed by identity, so a
+    failed write never leaves a lock that blocks the next writer. Release
+    renames to a grave and verifies identity and token before deleting,
+    so it can never unlink a successor's lock.
+    """
+    path = fallback_lock_path_for(plan_path)
     data, token = _fallback_lock_record_bytes()
     try:
         timeout = float(PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS)
@@ -358,6 +605,7 @@ def _fallback_plan_lock(plan_path):
         timeout = 60.0
     deadline = time.monotonic() + timeout
     last_recover = 0.0
+    dev_ino = None
     while True:
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -367,12 +615,10 @@ def _fallback_plan_lock(plan_path):
             now = time.monotonic()
             if now - last_recover >= 0.25:
                 last_recover = now
-                if _fallback_lock_recover(path):
+                if _fallback_lock_recover(path, deadline):
                     continue
             if time.monotonic() >= deadline:
-                raise PlanError(
-                    "timed out after %ss waiting for the plan lock %s "
-                    "(fallback lock held by a live holder)" % (timeout, path))
+                raise PlanError(_fallback_timeout_message(path, timeout))
             time.sleep(_PLAN_LOCK_POLL_SECONDS)
             continue
         except FileNotFoundError:
@@ -380,19 +626,24 @@ def _fallback_plan_lock(plan_path):
             os.makedirs(directory, exist_ok=True)
             continue
         try:
-            os.write(fd, data)
-        finally:
-            os.close(fd)
+            st = os.fstat(fd)
+            dev_ino = (st.st_dev, st.st_ino)
+            _write_all(fd, data)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if dev_ino is not None:
+                _discard_own_file(path, dev_ino)  # never leave our partial lock
+            raise
+        os.close(fd)
         break
     try:
         yield
     finally:
-        record, _identity = _fallback_lock_read(path)
-        if isinstance(record, dict) and record.get("token") == token:
-            try:
-                os.unlink(path)  # only ever remove our own lock
-            except OSError:
-                pass
+        if dev_ino is not None:
+            _release_own_file(path, token, dev_ino)
 
 
 @contextlib.contextmanager
@@ -401,11 +652,13 @@ def plan_lock(plan_path):
 
     Re-entrant within one process for the same plan. On platforms
     without `fcntl` (Windows), and when the fallback is forced for
-    tests, an `O_CREAT|O_EXCL` lockfile serializes writers instead:
-    the holder records pid, process start time, a random token and
-    `acquired_at`, and a lock is recovered only when that identity
-    proves the holder gone (never by pid alone). The wait is bounded
-    by PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS.
+    tests, an `O_CREAT|O_EXCL` lockfile at `<plan>.jstack.fallback.lock`
+    serializes writers instead: the holder records pid, process start
+    time, a random token and `acquired_at`, and a lock is recovered only
+    when that identity proves the holder gone (never by pid alone);
+    recovery is serialized under a recovery mutex. The wait is bounded
+    by PLAN_LOCK_FALLBACK_TIMEOUT_SECONDS. On Windows a killed holder
+    is not recovered automatically (no Windows liveness is probed).
     """
     key = os.path.abspath(plan_path)
     if key in _held_locks:

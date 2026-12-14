@@ -565,10 +565,20 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
     if missing:
         print("warning: missing sandbox dependencies: %s (install would fail)" % ", ".join(missing))
     spec = build_spec(ctx, plan, repo, interval, until, agent, caffeinate, log, agent_bin)
+    # Round 2 nit: a proven same-config reinstall is a no-op success, as it
+    # was before the systemd pre-render existed. Detect it before rendering
+    # so the pre-render cannot refuse where the original order succeeded;
+    # the exemption applies only to that path (never to a dry run).
+    same_config = False
+    if not dry_run and _is_installed(ctx, spec):
+        old = _load_config(spec["state_dir"]) or {}
+        same_config = all(old.get(k) == spec[k] for k in SAME_KEYS)
     # T25-AC3: render (or refuse) the systemd unit before any write, so a
     # refusal writes nothing: no config, pinned code, wrapper or old job
     # removal. The refusal text is render_systemd's, unchanged.
-    systemd_units = render_systemd(spec) if ctx.scheduler != "launchd" else None
+    systemd_units = None
+    if not same_config and ctx.scheduler != "launchd":
+        systemd_units = render_systemd(spec)
     rec = graph.get("heartbeat")
     if isinstance(rec, dict) and rec.get("id") not in (None, spec["id"]):
         raise HeartbeatError("the plan already records heartbeat %s; run `heartbeat uninstall` "
@@ -586,8 +596,7 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
         g["heartbeat"] = _record_of(spec)
 
     if _is_installed(ctx, spec):
-        old = _load_config(spec["state_dir"]) or {}
-        if all(old.get(k) == spec[k] for k in SAME_KEYS):
+        if same_config:
             print("already installed: %s (same configuration; nothing changed)" % spec["label"])
             _update_graph(plan, record_heartbeat)
             return 0
@@ -917,39 +926,136 @@ def session_status(ctx, plan, repo):
 # The tick (what the wrapper execs)
 # --------------------------------------------------------------------------
 
+def _lstat_or_none(path):
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+def _refuse_non_regular(path):
+    """Raise HeartbeatError unless `path` is absent or a regular file.
+
+    The heartbeat log must never follow a symlink: `lstat` (never `stat`)
+    decides, so a planted link or fifo/dir at the log name is refused
+    instead of redirecting the append into its target.
+    """
+    info = _lstat_or_none(path)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        raise HeartbeatError(
+            "refusing to use non-regular heartbeat log %s (symlink or special file)" % path)
+    return info
+
+
+def _discard_log_name(path):
+    """Unlink one rotated log name itself (never its target); True if gone."""
+    info = _lstat_or_none(path)
+    if info is None:
+        return True
+    if stat.S_ISDIR(info.st_mode):
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        return False
+    return True
+
+
+def _prune_log_generations(path, generations):
+    """Remove rotated names above the generation cap (leftovers from a
+    previously higher cap). Only names are unlinked, never targets."""
+    directory = os.path.dirname(path) or "."
+    prefix = os.path.basename(path) + "."
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(prefix):]
+        if not suffix.isdigit() or int(suffix) <= generations:
+            continue
+        _discard_log_name(os.path.join(directory, name))
+
+
 def _rotate_log(path, incoming_bytes):
     """Rotate `path` aside if appending `incoming_bytes` would pass the cap.
 
-    Keeps at most HEARTBEAT_LOG_GENERATIONS rotated files (`.1` newest).
-    A single line larger than the cap is still written after rotation, so
-    the active file can exceed the cap by that one line; the next append
-    rotates it away again. Caller holds `_run_mutex(state)` across the
-    size check, the rotation and the append.
+    Keeps at most HEARTBEAT_LOG_GENERATIONS rotated files (`.1` newest) and
+    prunes generations above the cap. A single line larger than the cap is
+    still written after rotation, so the active file can exceed the cap by
+    that one line; the next append rotates it away again. Caller holds
+    `_run_mutex(state)` across the size check, the rotation and the append.
+
+    Returns True when rotation happened or was not needed. A failed rename
+    is reported on stderr and returns False so the caller can still append
+    the line instead of losing it or aborting the tick; a non-regular log
+    (symlink or special file) is refused with HeartbeatError.
     """
     max_bytes = HEARTBEAT_LOG_MAX_BYTES
     generations = HEARTBEAT_LOG_GENERATIONS
-    if max_bytes <= 0:
-        return
-    try:
-        size = os.path.getsize(path)
-    except OSError:
-        return
+    _prune_log_generations(path, generations)
+    info = _refuse_non_regular(path)  # lstat before any size check
+    if max_bytes <= 0 or info is None:
+        return True
+    size = info.st_size
     if size == 0 or size + incoming_bytes <= max_bytes:
-        return
+        return True
     if generations <= 0:
-        os.unlink(path)
-        return
-    oldest = "%s.%d" % (path, generations)
-    try:
-        os.unlink(oldest)
-    except OSError:
-        pass
+        _discard_log_name(path)
+        return True
+    _discard_log_name("%s.%d" % (path, generations))
     for number in range(generations - 1, 0, -1):
+        source = "%s.%d" % (path, number)
+        source_info = _lstat_or_none(source)
+        if source_info is None:
+            continue
+        if not stat.S_ISREG(source_info.st_mode):
+            _discard_log_name(source)  # a link/special name is never shifted on
+            continue
+        _discard_log_name("%s.%d" % (path, number + 1))
         try:
-            os.rename("%s.%d" % (path, number), "%s.%d" % (path, number + 1))
+            os.rename(source, "%s.%d" % (path, number + 1))
         except OSError:
             pass
-    os.rename(path, "%s.1" % path)
+    _discard_if_non_regular("%s.1" % path)
+    try:
+        os.rename(path, "%s.1" % path)
+    except OSError as exc:
+        print("warning: heartbeat log rotation failed (%s); appending anyway" % exc,
+              file=sys.stderr)
+        return False
+    return True
+
+
+def _discard_if_non_regular(path):
+    info = _lstat_or_none(path)
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        _discard_log_name(path)
+
+
+def _append_log(path, data):
+    """Append `data` without ever following a symlink at `path`."""
+    _refuse_non_regular(path)  # lstat again immediately before the append
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o644)
+    except OSError as exc:
+        raise HeartbeatError(
+            "refusing to append to heartbeat log %s: %s" % (path, exc)) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise HeartbeatError(
+                "refusing to append to non-regular heartbeat log %s" % path)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write appending to heartbeat log %s" % path)
+            view = view[written:]
+    finally:
+        os.close(fd)
 
 
 def _log(ctx, state, **fields):
@@ -957,9 +1063,9 @@ def _log(ctx, state, **fields):
     data = (line + "\n").encode("utf-8")
     os.makedirs(state, exist_ok=True)
     with _run_mutex(state):
-        _rotate_log(os.path.join(state, "heartbeat.log"), len(data))
-        with open(os.path.join(state, "heartbeat.log"), "ab") as fh:
-            fh.write(data)
+        path = os.path.join(state, "heartbeat.log")
+        _rotate_log(path, len(data))  # rotation failure keeps the line (see _rotate_log)
+        _append_log(path, data)
 
 
 def _head_sha(ctx, repo):

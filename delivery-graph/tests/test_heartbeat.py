@@ -944,7 +944,78 @@ class MandateInstallTests(Base):
 
 
 class LogRotationTests(Base):
-    """T25-AC1: the heartbeat log stays under its cap (fake clock, no sleeping)."""
+    """T25-AC1: the heartbeat log stays under its cap (fake clock, no sleeping).
+
+    Round 2: the log must never follow a symlink, a rotation failure must
+    keep the line without aborting the tick, and generations above the cap
+    left behind by older settings must be pruned.
+    """
+
+    def _symlink(self, target, link):
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError) as exc:  # pragma: no cover - platform dependent
+            self.skipTest("symlinks unavailable: %s" % exc)
+
+    def test_symlinked_log_is_refused_and_victim_unchanged(self):
+        state = os.path.join(self.tmp, "state-link")
+        os.makedirs(state)
+        victim = os.path.join(self.tmp, "victim.txt")
+        with open(victim, "w") as fh:
+            fh.write("victim\n")
+        self._symlink(victim, os.path.join(state, "heartbeat.log"))
+        with self.assertRaises(hb.HeartbeatError):
+            hb._log(self.ctx, state, outcome="ok")
+        self.assertEqual(open(victim).read(), "victim\n")  # never followed
+
+    def test_symlinked_rotated_name_is_discarded_not_followed(self):
+        state = os.path.join(self.tmp, "state-rotlink")
+        os.makedirs(state)
+        victim = os.path.join(self.tmp, "victim2.txt")
+        with open(victim, "w") as fh:
+            fh.write("victim2\n")
+        self._symlink(victim, os.path.join(state, "heartbeat.log.1"))
+        with open(os.path.join(state, "heartbeat.log"), "w") as fh:
+            fh.write("old line\n" * 50)
+        with unittest.mock.patch.object(hb, "HEARTBEAT_LOG_MAX_BYTES", 100), \
+                unittest.mock.patch.object(hb, "HEARTBEAT_LOG_GENERATIONS", 2):
+            hb._log(self.ctx, state, outcome="ok", note="fresh")
+        self.assertEqual(open(victim).read(), "victim2\n")
+        rotated = os.path.join(state, "heartbeat.log.1")
+        self.assertFalse(os.path.islink(rotated))
+        self.assertIn("old line", open(rotated).read())
+
+    def test_rotation_failure_keeps_line_without_aborting_tick(self):
+        state = os.path.join(self.tmp, "state-rotfail")
+        os.makedirs(state)
+        path = os.path.join(state, "heartbeat.log")
+        with open(path, "w") as fh:
+            fh.write("old line\n" * 50)
+        real_rename = os.rename
+
+        def flaky_rename(src, dst, *args, **kwargs):
+            if os.path.abspath(src) == path and os.path.abspath(dst) == path + ".1":
+                raise OSError("simulated rotation failure")
+            return real_rename(src, dst, *args, **kwargs)
+
+        with unittest.mock.patch.object(hb, "HEARTBEAT_LOG_MAX_BYTES", 100), \
+                unittest.mock.patch.object(hb, "HEARTBEAT_LOG_GENERATIONS", 2), \
+                unittest.mock.patch.object(hb.os, "rename", flaky_rename), \
+                contextlib.redirect_stderr(io.StringIO()):
+            hb._log(self.ctx, state, outcome="ok", note="kept")  # must not abort
+        self.assertIn("note=kept", open(path).read())  # the line is kept
+
+    def test_generations_above_cap_are_pruned(self):
+        state = os.path.join(self.tmp, "state-prune")
+        os.makedirs(state)
+        for number in (4, 7):  # left behind when the cap was higher
+            with open(os.path.join(state, "heartbeat.log.%d" % number), "w") as fh:
+                fh.write("stale generation\n")
+        with unittest.mock.patch.object(hb, "HEARTBEAT_LOG_MAX_BYTES", 400), \
+                unittest.mock.patch.object(hb, "HEARTBEAT_LOG_GENERATIONS", 3):
+            hb._log(self.ctx, state, outcome="ok")
+        self.assertFalse(os.path.exists(os.path.join(state, "heartbeat.log.4")))
+        self.assertFalse(os.path.exists(os.path.join(state, "heartbeat.log.7")))
 
     def test_log_stays_under_cap_with_bounded_generations(self):
         state = os.path.join(self.tmp, "state")
@@ -1006,6 +1077,34 @@ class SystemdSpacesTests(Base):
             self.assertEqual(open(plan, "rb").read(), before)  # refusal writes nothing
             self.assertFalse(os.path.exists(home))  # no config, units or pinned code
             self.assertEqual(self.runner.calls, [])  # never launchctl/systemctl
+
+    def test_idempotent_reinstall_on_spaced_repo_keeps_original_success(self):
+        # Round 2 nit: a proven same-config reinstall returned success before
+        # the systemd pre-render existed; it must still succeed (and still
+        # write no scheduler job) even though the repo path has spaces.
+        repo = os.path.join(self.tmp, "my repo")
+        os.makedirs(repo)
+        plan = os.path.join(repo, "PLAN.md")
+        with open(plan, "w") as fh:
+            fh.write(PLAN)
+        home = os.path.join(self.tmp, "linux-home-same")
+        ctx = hb.Context(home=home, platform="linux", runner=self.runner,
+                         now=lambda: self.now, uid=1000, path_env="/usr/bin:/bin",
+                         which=lambda name: "/usr/bin/" + name)
+        spec = hb.build_spec(ctx, plan, repo, 1800, UNTIL, "claude", False,
+                             agent_bin="/usr/bin/claude")
+        os.makedirs(os.path.dirname(spec["timer_path"]))
+        os.makedirs(spec["state_dir"])
+        with open(spec["timer_path"], "w") as fh:
+            fh.write("[Timer]\n")  # _is_installed sees a previous install
+        with open(spec["config_path"], "w") as fh:
+            fh.write(json.dumps(hb.config_of(spec)))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(
+                hb.install(ctx, plan, repo, "30m", UNTIL, "claude", False, False), 0)
+        self.assertIn("already installed", out.getvalue())
+        self.assertEqual(self.runner.calls, [])  # nothing reinstalled
 
 
 if __name__ == "__main__":
