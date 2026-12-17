@@ -437,6 +437,20 @@ def _pin_code(spec):
     os.chmod(code, 0o555)
 
 
+def _pinned_is_current(spec):
+    """True when every pinned copy matches its source byte for byte."""
+    code = os.path.dirname(spec["cli"])
+    for name in PINNED_FILES:
+        try:
+            with open(os.path.join(spec["cli_source_dir"], name), "rb") as src, \
+                    open(os.path.join(code, name), "rb") as pinned:
+                if src.read() != pinned.read():
+                    return False
+        except OSError:
+            return False
+    return True
+
+
 def _write(path, text, mode=0o644):
     """Atomic replace. Never follows a symlink: not at `path` (os.replace swaps the link
     itself, and chmod is skipped), not at the predictable temp name (O_EXCL|O_NOFOLLOW)."""
@@ -597,7 +611,14 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
 
     if _is_installed(ctx, spec):
         if same_config:
-            print("already installed: %s (same configuration; nothing changed)" % spec["label"])
+            if _pinned_is_current(spec):
+                print("already installed: %s (same configuration; nothing changed)" % spec["label"])
+            else:
+                # Same schedule and settings, newer jstack code: re-pin it in place so the
+                # next tick runs the current code (the job and wrapper paths are unchanged).
+                _pin_code(spec)
+                print("already installed: %s (same configuration; pinned code updated to "
+                      "the current jstack)" % spec["label"])
             _update_graph(plan, record_heartbeat)
             return 0
         print("already installed with a different configuration: updating %s" % spec["label"])
