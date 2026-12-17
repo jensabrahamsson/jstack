@@ -9,6 +9,7 @@
 - **Vendored copies.** The two plugin-boundary tests that read the jstack repo root (README, surface owners) skip in a vendored copy of the skills instead of failing.
 
 ### Added
+- **`jstack init`.** One-step project setup: plan with an empty graph and the mandate block/object from `--until`/`--delivery-boundary`, log with a first line and requirements, all from the delegated-autonomy templates; never overwrites (an existing file is kept, an existing plan without a graph needs `--add-graph`), warns when plan or log is not git-ignored, optional `--heartbeat EVERY` install, `--dry-run`.
 - **`jstack start --adopt`.** Records a branch that was built before its task was started (its head may be ahead of `--base`): refuses unless `--base` is an ancestor of the head and every file changed since `--base` lies within scope and artifacts; records `tip_sha`. Exclusive with `--create`. A plain `start` on such a branch now hints at `--adopt`.
 - **`jstack dispatch --dry-run`.** Per ready task: the `start --create` command, whether `start` would accept it now, the compiled agent argv rooted in the new worktree, and the machine-lock lines; flags ready tasks with overlapping scopes (`serialize:`), and `--json` for tools. Starts nothing and writes nothing; without `--dry-run` it refuses.
 - **`JSTACK_LOCK_DIR`.** Environment default for the machine-lock directory, so sandboxed builders that cannot write under `~/.local/share/jstack` can share one heavy-work lock with the coordinator. An explicit `--lock-dir`/home still wins.

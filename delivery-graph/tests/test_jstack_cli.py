@@ -2583,6 +2583,102 @@ class StartCreate(TempDir):
             self.assertTrue(os.path.isdir(wt))
 
 
+class Init(TempDir):
+    """jstack init: one-step setup from the templates; never overwrites."""
+
+    def repo(self):
+        return self.make_repo()
+
+    def init(self, repo, *extra, plan="ops/PLAN.md"):
+        return run_cli("--plan", os.path.join(repo, plan), "init", *extra)
+
+    def test_creates_plan_log_requirements_with_valid_graph_and_mandate(self):
+        repo = self.repo()
+        code, out = self.init(repo, "--until", "2026-12-30T10:00:00+01:00",
+                              "--delivery-boundary", "merged to local main")
+        self.assertEqual(code, 0, out)
+        plan = os.path.join(repo, "ops", "PLAN.md")
+        for path in (plan, os.path.join(repo, "ops", "LOG.md"), os.path.join(repo, "REQUIREMENTS.md")):
+            self.assertTrue(os.path.isfile(path), path)
+        _, g = jc.load_plan(plan)
+        self.assertEqual(jc.validate(g), [])
+        self.assertEqual(g["tasks"], [])
+        self.assertEqual(g["mandate"], {"until": "2026-12-30T10:00:00+01:00",
+                                        "delivery_boundary": "merged to local main",
+                                        "advance_allowed": False})
+        text = open(plan).read()
+        self.assertIn("# Plan: repo", text)
+        self.assertIn("- Window: until 2026-12-30T10:00:00+01:00", text)
+        self.assertNotIn("T3 <task needing T1 and Q1>", text)  # template example rows are gone
+        self.assertIn("jstack init", open(os.path.join(repo, "ops", "LOG.md")).read())
+        self.assertIn("not git-ignored", out)
+
+    def test_second_run_keeps_every_file(self):
+        repo = self.repo()
+        self.assertEqual(self.init(repo)[0], 0)
+        plan = os.path.join(repo, "ops", "PLAN.md")
+        with open(plan, "a") as handle:
+            handle.write("\nmy notes\n")
+        before = open(plan).read()
+        code, out = self.init(repo)
+        self.assertEqual(code, 0, out)
+        self.assertIn("kept", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_existing_plan_without_graph_refuses_unless_add_graph(self):
+        repo = self.repo()
+        plan = os.path.join(repo, "IMPLEMENTATION_PLAN.md")
+        with open(plan, "w") as handle:
+            handle.write("# Our plan\n\nkeep me\n")
+        code, out = self.init(repo, plan="IMPLEMENTATION_PLAN.md")
+        self.assertEqual(code, 1)
+        self.assertIn("--add-graph", out)
+        self.assertEqual(open(plan).read(), "# Our plan\n\nkeep me\n")
+        code, out = self.init(repo, "--add-graph", plan="IMPLEMENTATION_PLAN.md")
+        self.assertEqual(code, 0, out)
+        text = open(plan).read()
+        self.assertTrue(text.startswith("# Our plan\n\nkeep me\n"))
+        _, g = jc.load_plan(plan)
+        self.assertEqual(jc.validate(g), [])
+
+    def test_dry_run_writes_nothing(self):
+        repo = self.repo()
+        code, out = self.init(repo, "--dry-run", "--until", "2026-12-30T10:00:00+01:00",
+                              "--heartbeat", "30m")
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing was written", out)
+        self.assertIn("heartbeat: would install", out)
+        self.assertFalse(os.path.exists(os.path.join(repo, "ops")))
+        self.assertFalse(os.path.exists(os.path.join(repo, "REQUIREMENTS.md")))
+
+    def test_argument_refusals_write_nothing(self):
+        repo = self.repo()
+        for extra, needle in ((("--heartbeat", "30m"), "--until"),
+                              (("--delivery-boundary", "x"), "--until"),
+                              (("--until", "tomorrow"), "timezone")):
+            code, out = self.init(repo, *extra)
+            self.assertEqual(code, 1, extra)
+            self.assertIn(needle, out)
+        self.assertFalse(os.path.exists(os.path.join(repo, "ops")))
+
+    def test_heartbeat_install_is_delegated_with_plan_log_and_until(self):
+        repo = self.repo()
+        calls = []
+        original = jc.heartbeat.dispatch
+        jc.heartbeat.dispatch = lambda args, r: calls.append((args, r)) or 0
+        try:
+            code, out = self.init(repo, "--until", "2026-12-30T10:00:00+01:00",
+                                  "--heartbeat", "30m", "--caffeinate")
+        finally:
+            jc.heartbeat.dispatch = original
+        self.assertEqual(code, 0, out)
+        (args, r), = calls
+        self.assertEqual((args.hb_command, args.every, args.until, args.agent, args.caffeinate),
+                         ("install", "30m", "2026-12-30T10:00:00+01:00", "claude", True))
+        self.assertEqual(args.log, os.path.join(repo, "ops", "LOG.md"))
+        self.assertEqual(os.path.realpath(r), os.path.realpath(repo))
+
+
 class StartAdopt(TempDir):
     """start --adopt records a branch that already has commits on top of
     --base, refusing out-of-scope work, a non-descendant and --create."""
