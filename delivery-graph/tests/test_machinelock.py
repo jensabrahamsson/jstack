@@ -486,6 +486,30 @@ class TestReviewRound2(LockCase):
                                       **self.kwargs())
         self.assertEqual(removed["pid"], 555)
 
+    def test_live_pid_releases_without_start_by_probe(self):
+        # A holder that took the lock without --pid-start (acquire probed it)
+        # can release by pid alone while it is alive: release probes the same
+        # start time. A different start (pid reuse) or a dead pid still refuses.
+        machinelock.acquire("repo-a", pid=555,
+                            **self.kwargs(process_start=lambda pid: "start-555"))
+        with self.assertRaises(machinelock.LockError) as caught:
+            machinelock.release(pid=555, **self.kwargs(process_start=lambda pid: "reused"))
+        self.assertIn("pass its --pid-start", str(caught.exception))
+        with self.assertRaises(machinelock.LockError):
+            machinelock.release(pid=555, **self.kwargs(process_start=lambda pid: None))
+        self.assertTrue(machinelock.read_holder(home=self.home)["held"])
+        removed = machinelock.release(pid=555, **self.kwargs(process_start=lambda pid: "start-555"))
+        self.assertEqual(removed["pid"], 555)
+
+    def test_lock_dir_from_environment(self):
+        shared = os.path.join(self.home, "shared-lock")
+        with mock.patch.dict(os.environ, {"JSTACK_LOCK_DIR": shared}):
+            self.assertEqual(machinelock.holder_path(),
+                             os.path.join(shared, machinelock.HOLDER_NAME))
+            # an explicit home or path still wins over the environment
+            self.assertTrue(machinelock.holder_path(home=self.home).startswith(self.home))
+            self.assertEqual(machinelock.holder_path(path="/x/y.json"), "/x/y.json")
+
     def test_missing_fcntl_fails_closed(self):
         with mock.patch.object(machinelock, "fcntl", None):
             with self.assertRaises(machinelock.LockError) as caught:

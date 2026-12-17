@@ -1133,6 +1133,7 @@ class CliRoundTrip(TempDir):
         code, out = run_cli("--plan", path, "validate")
         self.assertEqual(code, 1)
         self.assertIn("no ```jstack-graph block", out)
+        self.assertIn("templates/PLAN.md", out)
 
 
 class AtomicLockedWrites(TempDir):
