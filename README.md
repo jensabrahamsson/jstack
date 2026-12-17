@@ -120,7 +120,9 @@ You course-correct now and then. That's the job.
 `codex` or `agy`) on an interval. In 1.0 a tick only observes and records:
 it appends to the log (never the plan) and cannot commit, test, build, merge or
 deploy. It never overlaps a previous tick or a live coordinator session,
-and it uninstalls itself after `--until`. The security boundary is verified
+and it uninstalls itself after `--until`. It runs a pinned copy of the
+jstack code; re-run `install` after updating jstack and an unchanged
+configuration re-pins the copy in place. The security boundary is verified
 for `claude` (permission rules plus Bash sandbox), best effort for `agy` and `codex`, which are refused unless you pass
 `--allow-unenforced-sandbox` (neither has a documented, enforced sandbox;
 codex's did not enforce in a live probe). See
@@ -186,12 +188,16 @@ a [log](delegated-autonomy/templates/LOG.md), a
   the current branch SHA merged into the integration branch, with
   structured verification covering every criterion at that revision, and
   the in-task repair loop is bounded by an attempt (and optional time)
-  budget that demands a new diagnosis when the same failure repeats. Automatic
-  scheduling on top of the frontier is a documented next step, not yet
-  implemented.
+  budget that demands a new diagnosis when the same failure repeats.
+  `dispatch --dry-run` prints the start, agent and lock commands for every
+  ready task and flags overlapping scopes, and `start --adopt` records a
+  branch that was built before its task was started. Starting agents
+  automatically is deliberately not implemented: the coordinator writes
+  the briefs and runs the commands.
 
 The CLI is the repo's `delivery-graph/jstack` entry point. Commands:
-`validate`, `ready`, `check`, `status`, `start`, `transition`, `render`,
+`validate`, `ready`, `dispatch` (`--dry-run`), `check`, `status`, `start`
+(`--create`, `--adopt`), `transition`, `render`,
 `set-tip`, `record-review`, `record-verification`, `run-verification`,
 `record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
 `agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
