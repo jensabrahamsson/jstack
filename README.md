@@ -196,7 +196,7 @@ a [log](delegated-autonomy/templates/LOG.md), a
   the briefs and runs the commands.
 
 The CLI is the repo's `delivery-graph/jstack` entry point. Commands:
-`validate`, `ready`, `dispatch` (`--dry-run`), `check`, `status`, `start`
+`init`, `validate`, `ready`, `dispatch` (`--dry-run`), `check`, `status`, `start`
 (`--create`, `--adopt`), `transition`, `render`,
 `set-tip`, `record-review`, `record-verification`, `run-verification`,
 `record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
@@ -257,6 +257,21 @@ project only, copy it into that repository instead:
 mkdir -p your-repo/.claude/skills
 cp -R ~/jstack/delegated-autonomy ~/jstack/delivery-graph ~/jstack/openai-usage your-repo/.claude/skills/
 ```
+
+Set up a project in one step (plan with an empty graph and the mandate
+block, log and requirements from the templates; existing files are never
+overwritten, and `--dry-run` shows what would be written):
+
+```bash
+cd your-repo
+~/jstack/delivery-graph/jstack --plan ops/PLAN.md init \
+  --until 2026-12-23T23:59:00+01:00 --delivery-boundary "merged to local main" \
+  [--heartbeat 30m --caffeinate]
+echo ops/ >> .gitignore   # plans and logs stay out of the code history
+```
+
+If the project already has a plan file, point `--plan` at it and add
+`--add-graph` to append an empty graph section instead of a second plan.
 
 Then tell your agent:
 

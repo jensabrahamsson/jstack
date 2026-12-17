@@ -323,6 +323,14 @@ Only create the templates when a role has no home. Keep new ones out of
 the code history: in an untracked or ignored ops folder, or on a
 dedicated branch. At the repo root, every event becomes a commit, every
 builder branch carries a stale copy, and worktrees conflict over them.
+`jstack --plan ops/PLAN.md init [--until <ISO time with TZ>]
+[--delivery-boundary <text>] [--heartbeat 30m]` creates all three from
+the templates in one step (empty graph, mandate window and graph
+`mandate` object filled from the flags, first log line), never
+overwrites an existing file, warns when the plan or log is not
+git-ignored, and with `--add-graph` appends an empty graph section to an
+existing plan file instead of creating a second plan. Fill the rest of
+the mandate block yourself.
 
 | | `REQUIREMENTS.md` | `PLAN.md` |
 |---|---|---|
