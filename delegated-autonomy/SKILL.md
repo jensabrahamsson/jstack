@@ -430,7 +430,10 @@ You coordinate. Builders and reviewers do focused work.
   plan and integrate them with the `delivery-graph` skill. When that
   skill's `jstack` CLI is in use, starts go through `jstack start` (or
   `jstack transition`) and later status changes go through
-  `jstack transition`; do not hand-edit task status in the plan.
+  `jstack transition`; do not hand-edit task status in the plan. Work
+  that began before its start is recorded with `jstack start --adopt`;
+  `jstack dispatch --dry-run` prints the start, agent and lock commands
+  for every ready task without running them.
 - **Assume other sessions share the machine and the repository.** Do
   multi-step work in your own worktree, not the main checkout. Run
   `git branch --show-current` right before every commit, stage explicit

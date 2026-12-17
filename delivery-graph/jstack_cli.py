@@ -2518,6 +2518,10 @@ def _start_mode_errors(task, args, repo):
     """
     tid = task["id"]
     create = bool(getattr(args, "create", False))
+    adopt = bool(getattr(args, "adopt", False))
+    if create and adopt:
+        return ["%s: --create and --adopt are exclusive: --create makes a new branch at "
+                "--base, --adopt records one that already has commits on it" % tid]
     resolved = _resolve_worktree_path(repo, args.worktree)
     entries = worktrees(repo)
     by_path = {}
@@ -2552,11 +2556,33 @@ def _start_mode_errors(task, args, repo):
     if head is None:
         errors.append("%s: branch %s does not exist" % (tid, args.branch))
         return errors
-    if _norm(head) != _norm(args.base):
+    if adopt:
+        errors.extend(_adopt_errors(task, args, repo, head))
+    elif _norm(head) != _norm(args.base):
         errors.append("%s: branch %s head %s is not at base %s; "
-                      "start proves a worktree on the given base"
+                      "start proves a worktree on the given base (pass --adopt "
+                      "to record a branch that already has commits on top of it)"
                       % (tid, args.branch, head, args.base))
     return errors
+
+
+def _adopt_errors(task, args, repo, head):
+    """Refusals for `start --adopt`: the branch must descend from --base and
+    every file it changed since --base must lie within the task's scope and
+    artifacts. A diff that cannot be read refuses (never a silent pass)."""
+    tid = task["id"]
+    anc = run_git(repo, "merge-base", "--is-ancestor", args.base, head)
+    if not anc or anc[0] != 0:
+        return ["%s: --adopt: base %s is not an ancestor of branch %s head %s"
+                % (tid, args.base, args.branch, head)]
+    view = dict(task, base_sha=_norm(args.base), tip_sha=_norm(head), branch=args.branch)
+    outside, reason = _out_of_scope_files(view, repo)
+    if outside is None:
+        return ["%s: --adopt: cannot read the diff from base to head (%s)" % (tid, reason)]
+    if outside:
+        return ["%s: --adopt: files outside scope and artifacts changed since base: %s"
+                % (tid, ", ".join(outside))]
+    return []
 
 
 def start_errors(graph, task, args, repo):
@@ -2605,6 +2631,129 @@ def start_errors(graph, task, args, repo):
     task_view = dict(task, branch=args.branch)
     errors.extend(transition_errors(graph, task_view, "in_progress", repo))
     return errors
+
+
+def _dispatch_slug(task):
+    words = re.findall(r"[a-z0-9]+", str(task.get("title", "")).lower())[:3]
+    return "-".join([task["id"].lower()] + words)
+
+
+def dispatch_plan(args, graph, repo):
+    """`jstack dispatch --dry-run`: for each ready task, the exact `start
+    --create` command, the compiled agent argv rooted in the new worktree,
+    and the heavy-work lock lines; plus whether `start` would accept it
+    now. Reads the plan and git only: writes nothing and starts nothing."""
+    import agents  # lazy, as in `agent argv`
+    if not args.dry_run:
+        print("error: dispatch starts nothing in this version; pass --dry-run "
+              "to print the plan, then run the printed commands yourself")
+        return 1
+    errors = validate(graph)
+    if errors:
+        return report_errors(errors)
+    if not repo:
+        print("error: no git repository for %s" % args.plan)
+        return 1
+    if not os.path.isabs(args.binary or ""):
+        print("error: --binary %r must be an absolute path; jstack never resolves "
+              "agent binaries from PATH" % (args.binary,))
+        return 1
+    base = args.base
+    if base is None:
+        got = run_git(repo, "rev-parse", "--verify", "%s^{commit}" % delivery_branch(graph))
+        if not got or got[0] != 0:
+            print("error: cannot resolve delivery branch %s; pass --base" % delivery_branch(graph))
+            return 1
+        base = got[1].strip()
+    if not _valid_sha(base):
+        print("error: --base must be a full 40-hex SHA")
+        return 1
+    root = args.worktree_root or os.path.join(
+        os.path.dirname(os.path.abspath(repo)), os.path.basename(os.path.abspath(repo)) + "-wt")
+    by_id = tasks_by_id(graph)
+    ready = ready_tasks(graph)
+    for tid in args.task:
+        if tid not in by_id:
+            print("error: unknown task %s" % tid)
+            return 1
+        if tid not in ready:
+            print("error: %s is not ready (status %s or blockers unmet)"
+                  % (tid, by_id[tid].get("status")))
+            return 1
+    chosen = [t for t in ready if not args.task or t in args.task]
+    project = os.path.basename(os.path.abspath(repo))
+    plan_arg = os.path.abspath(args.plan)
+    rows = []
+    for tid in chosen:
+        task = by_id[tid]
+        branch = _dispatch_slug(task)
+        worktree = os.path.join(root, branch)
+        start_cmd = ["jstack", "--plan", plan_arg, "start", tid, "--branch", branch,
+                     "--base", base, "--worktree", worktree, "--create"]
+        start_args = argparse.Namespace(branch=branch, base=base, worktree=worktree,
+                                        create=True, adopt=False)
+        refusals = start_errors(graph, task, start_args, repo)
+        if args.brief_dir:
+            prompt = "Read the brief %s and follow it." % os.path.join(
+                os.path.abspath(args.brief_dir), "%s.md" % tid)
+        else:
+            prompt = "<brief for %s>" % tid
+        row = {"task": tid, "title": task.get("title"), "scope": task.get("scope") or [],
+               "branch": branch, "base": base, "worktree": worktree,
+               "start": start_cmd, "start_ok": not refusals, "start_refusals": refusals,
+               "lock_acquire": ["jstack", "lock", "acquire", "--project", project,
+                                "--pid", "<pid>", "--pid-start", "<ps -o lstart= -p pid>",
+                                "--label", "%s heavy" % tid, "--timeout", "7200"],
+               "lock_release": ["jstack", "lock", "release", "--project", project,
+                                "--pid", "<pid>"]}
+        try:
+            compiled = agents.compile_agent_argv(
+                args.profile, args.vendor, prompt=prompt, binary=args.binary,
+                worktree=worktree, allow_commit=args.allow_commit,
+                test_commands=args.test_command, model=args.model)
+            row["agent"] = compiled.to_dict()
+            row["agent_refusal"] = None
+        except agents.AgentProfileError as exc:
+            row["agent"] = None
+            row["agent_refusal"] = str(exc)
+        rows.append(row)
+    overlaps = []
+    for i, a in enumerate(rows):
+        for b in rows[i + 1:]:
+            if any(scopes_overlap(x, y) for x in a["scope"] for y in b["scope"]):
+                overlaps.append((a["task"], b["task"]))
+    if args.as_json:
+        print(json.dumps({"dry_run": True, "base": base, "tasks": rows,
+                          "serialize": [list(p) for p in overlaps]}, indent=2, sort_keys=True))
+        return 0
+    if not rows:
+        print("dispatch (dry run): no ready tasks")
+        return 0
+    print("dispatch (dry run): %d ready task(s), base %s; nothing was started or written"
+          % (len(rows), base))
+    for row in rows:
+        print("")
+        print("%s %s" % (row["task"], row["title"] or ""))
+        print("  scope: %s" % (", ".join(row["scope"]) or "-"))
+        print("  1. %s" % shlex.join(row["start"]))
+        if row["start_ok"]:
+            print("     start check: ok")
+        else:
+            for refusal in row["start_refusals"]:
+                print("     start would refuse: %s" % refusal)
+        if row["agent"]:
+            agent = row["agent"]
+            print("  2. (cd %s && %s)" % (shlex.quote(row["worktree"]), shlex.join(agent["argv"])))
+            print("     profile %s, vendor %s, enforcement %s"
+                  % (agent["profile"], agent["vendor"], agent["enforcement"]))
+        else:
+            print("  2. agent refused: %s" % row["agent_refusal"])
+        print("  3. heavy gates: %s" % shlex.join(row["lock_acquire"]))
+        print("     ...run the heavy command, then: %s" % shlex.join(row["lock_release"]))
+    for a, b in overlaps:
+        print("")
+        print("serialize: %s and %s have overlapping scopes; start only one of them now" % (a, b))
+    return 0
 
 
 def _rollback_created_worktree(repo, branch, resolved_worktree,
@@ -2722,6 +2871,31 @@ def main(argv=None):
     start_p.add_argument("--create", action="store_true",
                          help="create the branch and worktree at --base under the plan lock "
                               "(without it, both must already exist on that base)")
+    start_p.add_argument("--adopt", action="store_true",
+                         help="record a branch already built in an existing worktree: its head may be "
+                              "ahead of --base (base must be an ancestor) and every file changed since "
+                              "--base must lie within scope and artifacts; records tip_sha")
+    disp_p = sub.add_parser("dispatch", help="plan the next starts: per ready task, print the start command, "
+                            "the compiled agent argv and the heavy-work lock lines (--dry-run only; starts nothing)")
+    disp_p.add_argument("--dry-run", action="store_true", required=False,
+                        help="required in this version: print, never start or write")
+    disp_p.add_argument("--task", action="append", default=[], help="limit to these ready tasks (repeatable)")
+    disp_p.add_argument("--vendor", required=True, help="claude|codex|muse|agy")
+    disp_p.add_argument("--binary", required=True, help="absolute vendor binary path (never resolved from PATH)")
+    disp_p.add_argument("--profile", default="build", help="agent profile (default build)")
+    disp_p.add_argument("--model", default=None)
+    disp_p.add_argument("--allow-commit", action="store_true",
+                        help="build only: let the agent commit on its own branch")
+    disp_p.add_argument("--test-command", action="append", default=[],
+                        help="named test command for review/build (repeatable)")
+    disp_p.add_argument("--base", default=None,
+                        help="full 40-hex base SHA (default: head of the delivery branch)")
+    disp_p.add_argument("--worktree-root", default=None,
+                        help="parent directory for new worktrees (default: <repo>-wt next to the repo)")
+    disp_p.add_argument("--brief-dir", default=None,
+                        help="directory holding one brief per task, <TASK>.md; the prompt names it "
+                             "(default: a <brief for TASK> placeholder)")
+    disp_p.add_argument("--json", action="store_true", dest="as_json")
     trans_p = sub.add_parser("transition", help="move a task to a new status, with guards")
     trans_p.add_argument("task")
     trans_p.add_argument("new_status")
@@ -3070,6 +3244,8 @@ def _run(args):
         for tid in ready_tasks(graph):
             print(tid)
         return 0
+    if args.command == "dispatch":
+        return dispatch_plan(args, graph, repo)
     if args.command == "render":
         if args.write:
             save_plan(args.plan, text, graph)
@@ -3178,6 +3354,10 @@ def _run(args):
         # working directory instead of the repo.
         task["branch"], task["base_sha"], task["worktree"] = (
             args.branch, args.base, resolved or args.worktree)
+        adopted_head = None
+        if getattr(args, "adopt", False):
+            adopted_head = _norm(_branch_ref_head(repo, args.branch))
+            task["tip_sha"] = adopted_head
         task["status"] = "in_progress"
         try:
             save_plan(args.plan, text, graph)
@@ -3204,7 +3384,14 @@ def _run(args):
             if got and got[0] == 0 and got[1]:
                 print("warning: %s: worktree %s is dirty (uncommitted changes); "
                       "prove mode starts from it as found" % (task["id"], resolved))
-        print("%s: in_progress (branch %s, base %s)" % (task["id"], args.branch, args.base))
+        if adopted_head:
+            counted = run_git(repo, "rev-list", "--count", "%s..%s" % (args.base, adopted_head))
+            commits = counted[1].strip() if counted and counted[0] == 0 else "?"
+            print("%s: in_progress (adopted branch %s, base %s, tip %s, %s commit(s) since base); "
+                  "transition to review when it is ready" % (task["id"], args.branch, args.base,
+                                                             adopted_head, commits))
+        else:
+            print("%s: in_progress (branch %s, base %s)" % (task["id"], args.branch, args.base))
         return 0
     if args.command == "transition":
         errors = validate(graph) + transition_errors(graph, task, args.new_status, repo)

@@ -2583,6 +2583,141 @@ class StartCreate(TempDir):
             self.assertTrue(os.path.isdir(wt))
 
 
+class StartAdopt(TempDir):
+    """start --adopt records a branch that already has commits on top of
+    --base, refusing out-of-scope work, a non-descendant and --create."""
+
+    def setup_branch(self, files=("src/t1/a.py",)):
+        repo = self.make_repo()
+        base = git(repo, "rev-parse", "main")
+        plan = write_plan(self.dir, graph(task("T1")))
+        wt = os.path.join(self.dir, "wt-t1")
+        git(repo, "worktree", "add", "-q", "-b", "feat/t1", wt, base)
+        for rel in files:
+            path = os.path.join(wt, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as handle:
+                handle.write("x\n")
+        git(wt, "add", ".")
+        git(wt, "commit", "-q", "-m", "work")
+        return repo, base, plan, wt
+
+    def start(self, plan, repo, base, wt, *extra):
+        return run_cli("--plan", plan, "--repo", repo, "start", "T1", "--branch", "feat/t1",
+                       "--base", base, "--worktree", wt, *extra)
+
+    def test_without_adopt_refusal_names_the_flag(self):
+        repo, base, plan, wt = self.setup_branch()
+        code, out = self.start(plan, repo, base, wt)
+        self.assertEqual(code, 1)
+        self.assertIn("--adopt", out)
+
+    def test_adopt_records_branch_base_and_tip(self):
+        repo, base, plan, wt = self.setup_branch()
+        code, out = self.start(plan, repo, base, wt, "--adopt")
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 commit(s) since base", out)
+        _, g = jc.load_plan(plan)
+        t = g["tasks"][0]
+        self.assertEqual((t["status"], t["base_sha"], t["tip_sha"]),
+                         ("in_progress", base, git(repo, "rev-parse", "feat/t1")))
+        self.assertEqual(run_cli("--plan", plan, "--repo", repo, "transition", "T1", "review")[0], 0)
+
+    def test_adopt_refuses_out_of_scope_work_and_writes_nothing(self):
+        repo, base, plan, wt = self.setup_branch(files=("src/t1/a.py", "other/b.py"))
+        before = open(plan).read()
+        code, out = self.start(plan, repo, base, wt, "--adopt")
+        self.assertEqual(code, 1)
+        self.assertIn("other/b.py", out)
+        self.assertEqual(open(plan).read(), before)
+
+    def test_adopt_refuses_base_that_is_not_an_ancestor(self):
+        repo, base, plan, wt = self.setup_branch()
+        with open(os.path.join(repo, "f.txt"), "a") as handle:
+            handle.write("main moved\n")
+        git(repo, "commit", "-q", "-am", "main moved")
+        code, out = self.start(plan, repo, git(repo, "rev-parse", "main"), wt, "--adopt")
+        self.assertEqual(code, 1)
+        self.assertIn("not an ancestor", out)
+
+    def test_adopt_and_create_are_exclusive(self):
+        repo, base, plan, wt = self.setup_branch()
+        code, out = self.start(plan, repo, base, wt, "--adopt", "--create")
+        self.assertEqual(code, 1)
+        self.assertIn("exclusive", out)
+
+
+class DispatchDryRun(TempDir):
+    """dispatch --dry-run prints start, agent and lock lines per ready task
+    and writes nothing."""
+
+    def setup_plan(self, *tasks):
+        repo = self.make_repo()
+        plan = write_plan(self.dir, graph(*(tasks or (task("T1"),))))
+        return repo, plan
+
+    def dispatch(self, plan, repo, *extra):
+        return run_cli("--plan", plan, "--repo", repo, "dispatch", "--vendor", "muse",
+                       "--binary", "/usr/local/bin/muse", "--allow-commit", *extra)
+
+    def test_requires_dry_run(self):
+        repo, plan = self.setup_plan()
+        code, out = self.dispatch(plan, repo)
+        self.assertEqual(code, 1)
+        self.assertIn("--dry-run", out)
+
+    def test_prints_commands_and_writes_nothing(self):
+        repo, plan = self.setup_plan()
+        before = open(plan).read()
+        code, out = self.dispatch(plan, repo, "--dry-run")
+        self.assertEqual(code, 0, out)
+        base = git(repo, "rev-parse", "main")
+        self.assertIn("start T1 --branch t1-t1 --base %s" % base, out)
+        self.assertIn("--create", out)
+        self.assertIn("start check: ok", out)
+        self.assertIn("/usr/local/bin/muse", out)
+        self.assertIn("jstack lock acquire", out)
+        self.assertEqual(open(plan).read(), before)
+        self.assertEqual(git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+    def test_printed_start_command_works(self):
+        repo, plan = self.setup_plan()
+        code, out = self.dispatch(plan, repo, "--dry-run", "--json")
+        self.assertEqual(code, 0, out)
+        row = json.loads(out)["tasks"][0]
+        argv = row["start"][1:]  # drop the "jstack" program name
+        argv[argv.index("--plan") + 1] = plan
+        self.assertEqual(run_cli("--repo", repo, *argv)[0], 0)
+        _, g = jc.load_plan(plan)
+        self.assertEqual(g["tasks"][0]["status"], "in_progress")
+
+    def test_flags_overlapping_ready_tasks(self):
+        repo, plan = self.setup_plan(task("T1", scope=["src/"]), task("T2", scope=["src/x/"]))
+        code, out = self.dispatch(plan, repo, "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("serialize: T1 and T2", out)
+
+    def test_reports_start_refusal_and_agent_refusal(self):
+        repo, plan = self.setup_plan(task("T0", status="in_progress", scope=["src/t1/"]),
+                                     task("T1"))
+        code, out = run_cli("--plan", plan, "--repo", repo, "dispatch", "--dry-run",
+                            "--vendor", "muse", "--binary", "/usr/local/bin/muse")
+        self.assertEqual(code, 0, out)
+        self.assertIn("start would refuse", out)
+        self.assertIn("agent refused", out)  # build without --allow-commit on muse
+
+    def test_unknown_or_unready_task_refused(self):
+        repo, plan = self.setup_plan()
+        self.assertEqual(self.dispatch(plan, repo, "--dry-run", "--task", "T9")[0], 1)
+
+    def test_relative_binary_refused(self):
+        repo, plan = self.setup_plan()
+        code, out = run_cli("--plan", plan, "--repo", repo, "dispatch", "--dry-run",
+                            "--vendor", "muse", "--binary", "muse")
+        self.assertEqual(code, 1)
+        self.assertIn("absolute", out)
+
+
 class PerTaskIntegration(TempDir):
     def test_task_integration_branch_overrides_graph(self):
         t = task("T1", integration_branch="int/money")

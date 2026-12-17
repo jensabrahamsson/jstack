@@ -45,8 +45,10 @@ as `-`.
 
 Machine-readable graph (single source of truth for status; the table
 above is its generated view). Validate and drive transitions with the
-`delivery-graph` CLI: `jstack validate|ready|check <task>|status|start|transition`.
-Start a task with `jstack start <task> --branch B --base SHA --worktree PATH`.
+`delivery-graph` CLI: `jstack validate|ready|dispatch --dry-run|check <task>|status|start|transition`.
+Start a task with `jstack start <task> --branch B --base SHA --worktree PATH`
+(`--create` makes the branch and worktree; `--adopt` records a branch that
+already has commits on top of the base).
 A task may set its own `integration_branch` (a non-empty string; omit it
 to inherit); it overrides the graph value.
 Record evidence with `jstack record-review|record-verification|record-attempt|set-tip`
