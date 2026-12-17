@@ -191,6 +191,8 @@ class CoreBoundary(unittest.TestCase):
                 proc.wait(timeout=10)
 
     def test_version_surface(self):
+        if not os.path.exists(os.path.join(REPO_ROOT, "README.md")):
+            self.skipTest("vendored copy: the jstack repo root is not present")
         code, text = self.run_core("--version")
         self.assertEqual(code, 0, text)
         self.assertIn("jstack %s" % jc.CORE_VERSION, text)
@@ -226,6 +228,8 @@ class CoreBoundary(unittest.TestCase):
     def test_readme_names_every_surface(self):
         # T20-AC4: the documented table and the machine-readable
         # surface cannot drift apart without this test failing.
+        if not os.path.exists(os.path.join(REPO_ROOT, "README.md")):
+            self.skipTest("vendored copy: the jstack repo root is not present")
         with open(os.path.join(REPO_ROOT, "README.md"),
                   encoding="utf-8") as handle:
             readme = handle.read()

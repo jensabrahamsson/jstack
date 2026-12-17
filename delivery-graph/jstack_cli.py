@@ -199,7 +199,10 @@ def load_plan(path):
         raise PlanError("cannot read plan %s: %s" % (path, exc))
     match = BLOCK_RE.search(text)
     if not match:
-        raise PlanError("no ```jstack-graph block found in %s" % path)
+        raise PlanError("no ```jstack-graph block found in %s; add one (see "
+                        "delegated-autonomy/templates/PLAN.md for a minimal block "
+                        "with tasks and an optional mandate object), then run "
+                        "`jstack validate`" % path)
     try:
         graph = json.loads(match.group(1))
     except ValueError as exc:

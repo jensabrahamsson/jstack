@@ -125,6 +125,13 @@ def holder_path(home=None, path=None):
     """The holder-record path: `path` if given, else under `home`."""
     if path:
         return os.path.abspath(path)
+    if home is None:
+        env_dir = os.environ.get("JSTACK_LOCK_DIR")
+        if env_dir:
+            # Lets sandboxed builders (which may not write under ~/.local)
+            # share one lock with the coordinator: point every party at
+            # the same writable directory.
+            return os.path.join(os.path.abspath(env_dir), HOLDER_NAME)
     base = home or os.path.expanduser("~")
     return os.path.join(base, ".local", "share", "jstack", HOLDER_NAME)
 
@@ -701,6 +708,18 @@ def release(project=None, run_id=None, pid=None, pid_start=None,
         raise LockError("release needs the holder identity: --run-id or --pid")
     target = holder_path(home=home, path=path)
     probe = _start_probe_outside_guard(target, process_start)
+    if pid is not None and pid_start is None:
+        # A caller that presents a live pid but no start time proves it by
+        # the pid's own probed start time (the same probe acquire records
+        # when --pid-start is omitted). A dead pid probes to None and does
+        # not inherit release rights; a later acquire reclaims it instead.
+        start_of = process_start if process_start is not None else _process_start_time
+        try:
+            probed = start_of(pid)
+        except Exception:
+            probed = None
+        if probed:
+            pid_start = str(probed)
     with _guard(target):
         record, raw_state, reason = _read_holder_locked(target)
         if raw_state == "free":
@@ -709,8 +728,14 @@ def release(project=None, run_id=None, pid=None, pid_start=None,
             raise LockError("%s; refusing to remove a corrupt holder record" % reason)
         if not _holder_matches(record, project, run_id, pid, pid_start):
             view = _view_locked(target, now, pid_alive, probe)
+            hint = ""
+            if record.get("pid") is not None and pid == record.get("pid") \
+                    and record.get("pid_start") is not None:
+                hint = ("; the recorded holder pid is no longer the process "
+                        "that took the lock (pass its --pid-start, or let the "
+                        "next acquire reclaim a dead holder)")
             raise LockError("not the holder (%s); refusing to release the "
-                            "heavy-work lock" % view["line"])
+                            "heavy-work lock%s" % (view["line"], hint))
         _remove_holder_locked(target)
         return record
 
