@@ -221,6 +221,30 @@ class InstallTests(Base):
         self.assertIn("already installed", out.getvalue())
         self.assertEqual(len(self.runner.calls), n)
 
+    def test_same_config_reinstall_repins_stale_code(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.install()
+        spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False, agent_bin="/usr/bin/claude")
+        pinned = os.path.join(os.path.dirname(spec["cli"]), "jstack_cli.py")
+        os.chmod(os.path.dirname(pinned), 0o755)
+        os.chmod(pinned, 0o644)
+        with open(pinned, "a", encoding="utf-8") as fh:
+            fh.write("# stale\n")
+        os.chmod(pinned, 0o444)
+        os.chmod(os.path.dirname(pinned), 0o555)
+        self.assertFalse(hb._pinned_is_current(spec))
+        n = len(self.runner.calls)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(), 0)
+        self.assertIn("pinned code updated", out.getvalue())
+        self.assertTrue(hb._pinned_is_current(spec))
+        self.assertEqual(len(self.runner.calls), n)  # no scheduler reload needed
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.install()
+        self.assertIn("nothing changed", out.getvalue())
+
     def test_detects_installed_from_disk_without_graph_record(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.install()
