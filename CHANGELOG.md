@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.0.0-rc1 - 2026-12-18
+
+Release candidate. Test plan for reviewers: `TESTING-2.0.0-rc1.md` (includes known issues).
 
 ### Added
 - **Project-configurable quality checks.** Opt-in `.jstack/quality.json` policy (v1 schema in `delivery-graph/reference/quality-policy.schema.md`, design trace in `delivery-graph/reference/quality-checks-design.md`): `jstack quality policy|preflight|answer|add-run-check|record-review|gate` plus `run-verification --check-id`. Preflight is a read-only resolved-plan preview (interactive only on a TTY; required questions block only dependent tasks, optional ones never stall CI). Mandatory evidence binds revision, policy hash/version, check or skill version, criteria and runner; declared/loaded/attempted reviews and attested records never satisfy mandatory checks, and stale evidence is rejected at integration, candidate and landing transitions. The CI gate exits 1 with `--json` blockers, detects policy weakening against `--base`, and can rerun deterministic commands. Projects without a policy behave exactly as before. Fictional Markdown formatter example with a deterministic fake reviewer under `delivery-graph/examples/md-table/`.
