@@ -67,6 +67,21 @@ class PlanningRename(tq.TempRepo):
                             for b in res["blockers"]), res)
 
 
+class CandidateSelection(tq.TempRepo):
+    def test_candidate_without_the_task_still_selects_its_checks(self):
+        pol = ci_policy()
+        pol["checks"][0]["stage"] = "candidate"
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        head = self.commit_all("task change")
+        t = task("T2", base_sha=base, tip_sha=head, review={"sha": head})
+        # The candidate is the base: it does not contain the task yet.
+        res = q.evaluate_checks(graph(t), pol, resolved_ok(pol), t, revision=base,
+                                stage="candidate", repo=self.repo)
+        self.assertIn("t", {b["check"] for b in res["blockers"]}, res)
+
+
 class FakeReviewerDiffs(tq.TempRepo):
     def test_binary_file_in_diff_does_not_crash_the_reviewer(self):
         shutil.copytree(EXAMPLE, self.repo, dirs_exist_ok=True)

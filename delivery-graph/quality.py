@@ -745,8 +745,13 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
     changed = None
     head = check_revision_head(task, revision)
     if repo and task.get("base_sha") and head:
-        diff = diff_files(repo, task.get("base_sha"), head)
-        changed = DIFF_UNREADABLE if diff is None else diff
+        # Select from the task's own diff plus the evaluated revision's: a
+        # candidate that does not (yet) contain the task still selects its checks.
+        own = check_revision_head(task, None)
+        diffs = [diff_files(repo, task.get("base_sha"), rev)
+                 for rev in dict.fromkeys(r for r in (own, head) if r)]
+        changed = (DIFF_UNREADABLE if any(d is None for d in diffs)
+                   else sorted(set().union(*diffs)))
     for check in applicable_checks(graph, policy, task, stage=stage, changed=changed):
         if check.get("stage") == "candidate":
             check_revision = revision or graph.get("candidate_sha") or review_sha
