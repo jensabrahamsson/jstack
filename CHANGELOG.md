@@ -1,6 +1,10 @@
 # Changelog
 
-## 2.0.0-rc3 - local release candidate
+## 2.0.0-rc4 - 2026-12-18
+
+Release candidate. Quality guards after rc3: strict JSON command results (exact PASS verdict, no blockers, explicit required assessments), the latest task run counts for strict checks, exact-path tests-only scopes, CI reads committed policies directly, and a warning when no policy is configured (`--require-policy` blocks). Details in `delivery-graph/reference/quality-policy.schema.md`.
+
+## 2.0.0-rc3 - 2026-12-18
 
 Builds on the completed rc2 changes below. See [the rc3 test plan](TESTING-2.0.0-rc3.md).
 
