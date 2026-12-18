@@ -7,12 +7,13 @@ existing verification/review evidence in the plan graph, and a CI gate
 reports machine-readable blockers. Projects without a policy are a
 no-op here, preserving pre-existing behavior exactly.
 
-Trust boundary: this module can verify that evidence claims a revision,
-a policy version/hash, a check or skill version, covered criteria and a
-runner identity, and (with rerun) that a deterministic command passes
-now. It cannot prove an AI reviewer actually read the diff or was
-independent; CI must rerun deterministic commands and repository
-settings must require this gate. See
+Trust boundary: in CI nothing the change can write is trusted. The gate
+reads the policy from the protected base, selects checks from the real
+BASE..HEAD diff, reruns commands itself and accepts review evidence only
+from a store outside the work tree, bound to HEAD, base, policy hash,
+skill, runner, run id and the policy sources. It cannot prove an AI
+reviewer actually read the diff; repository settings must require the
+gate and protect the policy and workflows. See
 ``reference/quality-checks-design.md``.
 """
 
@@ -665,7 +666,8 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
         else:
             advisory.append(entry)
     # Planning-only authorization: implementation files in the diff block.
-    if repo and task_authorized_scope(policy, task) == "planning":
+    if repo and task_authorized_scope(policy, task) == "planning" \
+            and (task.get("tip_sha") or (task.get("review") or {}).get("sha")):  # not started: no diff yet
         base = task.get("base_sha")
         changed_now = diff_files(repo, base, head)
         if changed_now is None:
