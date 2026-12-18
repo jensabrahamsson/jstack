@@ -784,8 +784,9 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
     Mandatory non-pass evidence blocks; advisory non-pass stays visible.
     ``revision`` None means: task stage at reviewed/tip SHA, candidate
     stage at the graph candidate (or tip). With a repo, glob selection
-    uses the task's actual diff and evidence is bound to the policy
-    sources at HEAD. Review records are re-verified against the run
+    uses the task's actual diff; command evidence is bound to the policy
+    sources at the revision it tested, review evidence to the sources at
+    HEAD (where record-review binds them). Review records are re-verified against the run
     registry (``run_lookup``, default: the repo's registry) so a
     hand-edited review never passes.
     """
@@ -798,8 +799,22 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
         blockers.append({"task": task.get("id"), "check": None, "kind": "policy",
                          "reason": "invalid policy: %s" % "; ".join(resolved.get("errors") or [])})
     review_sha = ((task.get("review") or {}).get("sha") or task.get("tip_sha"))
-    if sources_now is None and repo:
-        sources_now = source_hashes(repo, policy, "HEAD")
+    sources_cache = {}
+
+    def sources_at(rev):
+        """Source hashes bound at ``rev``. An explicit ``sources_now`` wins.
+
+        Command evidence (run-verification) binds the sources of the
+        revision it tested; review evidence (record-review) binds HEAD.
+        """
+        if sources_now is not None:
+            return sources_now
+        if not repo:
+            return None
+        key = rev or "HEAD"
+        if key not in sources_cache:
+            sources_cache[key] = source_hashes(repo, policy, key)
+        return sources_cache[key]
     changed = None
     head = check_revision_head(task, revision)
     if repo and task.get("base_sha") and head:
@@ -816,10 +831,11 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
         else:
             check_revision = revision or review_sha
         if check.get("kind") == "command":
-            state, reason = _command_evidence(task, check, check_revision, current_hash, sources_now)
+            state, reason = _command_evidence(task, check, check_revision, current_hash,
+                                              sources_at(check_revision))
         else:
             state, reason = _review_evidence(
-                task, check, check_revision, current_hash, sources_now,
+                task, check, check_revision, current_hash, sources_at("HEAD"),
                 run_check=_run_checker(task, check, run_lookup, run_uses))
         entry = {"task": task.get("id"), "check": check.get("id"), "kind": check.get("kind"),
                  "stage": check.get("stage"), "origin": check.get("origin"),

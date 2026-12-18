@@ -8,11 +8,13 @@ python3 -m unittest discover -s delivery-graph/tests -p 'test_quality*.py'
 import copy
 import hashlib
 import json
+import os
 import platform
 import sys
 import unittest
 
-from test_quality import SHA_A, SHA_B, SHA_C, policy, q
+from test_quality import (SHA_A, SHA_B, SHA_C, TempRepo, cli_run, graph, policy, q,
+                          resolved_ok, task, with_sources)
 
 CMD = ["python3", "-m", "unittest"]
 
@@ -133,6 +135,76 @@ class CanonicalJson(unittest.TestCase):
         self.assertEqual(q.policy_hash(pol), expected)
         self.assertEqual(q.canonical_json(pol),
                          json.dumps(pol, sort_keys=True, separators=(",", ":")))
+
+
+class EvidenceRevisionBinding(TempRepo):
+    """Command evidence binds the policy sources at the revision it tested,
+    not at the repository HEAD (run-verification records them there)."""
+
+    def setUp(self):
+        super().setUp()
+        self.pol = {
+            "version": 1,
+            "sources": {"requirements": "REQUIREMENTS.md"},
+            "checks": [
+                {"id": "unit", "kind": "command", "mandatory": True, "stage": "task",
+                 "criteria": ["AC1"], "command": ["true"]},
+                {"id": "cand", "kind": "command", "mandatory": True, "stage": "candidate",
+                 "criteria": ["AC1"], "command": ["true"]},
+            ],
+        }
+        self.res = resolved_ok(self.pol)
+        self.write_requirements("R1\n")
+        self.write_policy_file(self.pol)
+        self.first = self.commit_all("first")
+
+    def write_requirements(self, body):
+        with open(os.path.join(self.repo, "REQUIREMENTS.md"), "w") as handle:
+            handle.write(body)
+
+    def record(self, check_id, rev, bind_rev=None):
+        """A cli-run pass for check_id at rev, sources bound at bind_rev (default rev)."""
+        rec = cli_run(check_id, rev, self.pol, criteria=("AC1",), argv=["true"], command="true")
+        return with_sources(rec, self.repo, self.pol, rev=bind_rev or rev)
+
+    def task_stage(self, t, revision):
+        return q.evaluate_checks(graph(t), self.pol, self.res, t, revision=revision,
+                                 stage="task", repo=self.repo)
+
+    def test_source_edit_at_head_does_not_stale_evidence_at_its_revision(self):
+        t = task("T1", tip_sha=self.first, verifications=[self.record("unit", self.first)])
+        self.write_requirements("R2\n")
+        self.commit_all("edit requirements at HEAD")
+        result = self.task_stage(t, self.first)
+        self.assertEqual(result["blockers"], [], result)
+        self.assertIn("unit", result["satisfied"])
+
+    def test_binding_to_other_source_content_is_stale_at_evidence_revision(self):
+        self.write_requirements("R2\n")
+        second = self.commit_all("edit requirements")
+        t = task("T1", tip_sha=self.first,
+                 verifications=[self.record("unit", self.first, bind_rev=second)])
+        result = self.task_stage(t, self.first)
+        self.assertEqual([(b["check"], b["state"]) for b in result["blockers"]],
+                         [("unit", "stale")], result)
+        self.assertIn("requirement/decision sources", result["blockers"][0]["reason"])
+
+    def test_candidate_move_makes_recorded_command_check_stale(self):
+        t = task("T1", status="integrated", tip_sha=self.first,
+                 verifications=[self.record("cand", self.first)])
+        at_first = q.evaluate_checks(graph(t, candidate_sha=self.first), self.pol, self.res,
+                                     t, stage="candidate", repo=self.repo)
+        self.assertEqual(at_first["blockers"], [], at_first)
+        with open(os.path.join(self.repo, "f.txt"), "w") as handle:
+            handle.write("moved\n")
+        second = self.commit_all("candidate moves")
+        moved = q.evaluate_checks(graph(t, candidate_sha=second), self.pol, self.res, t,
+                                  stage="candidate", repo=self.repo)
+        cand = [b for b in moved["blockers"] if b["check"] == "cand"]
+        self.assertEqual(len(cand), 1, moved)
+        self.assertEqual(cand[0]["state"], "stale")
+        self.assertEqual(cand[0]["revision"], second)
+        self.assertIn("old revision", cand[0]["reason"])
 
 
 if __name__ == "__main__":
