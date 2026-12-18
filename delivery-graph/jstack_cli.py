@@ -3174,6 +3174,31 @@ def main(argv=None):
                                 "--registry alone also enters machine-wide "
                                 "mode (implies --all) "
                                 "(default: ~/.local/share/jstack/projects.json)")
+    def _poll_seconds_arg(value):
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(
+                "poll seconds must be an integer number of seconds")
+        if not 1 <= seconds <= 86400:
+            raise argparse.ArgumentTypeError(
+                "poll seconds must be between 1 and 86400")
+        return seconds
+    cockpit_p.add_argument("--poll-seconds", type=_poll_seconds_arg, default=120,
+                           help="browser refresh interval in seconds "
+                                "(default 120; 300 for occasional monitoring). "
+                                "Page cadence only: never forces the git or "
+                                "quota cache lifetimes")
+    cockpit_p.add_argument("--open", action="store_true",
+                           help="single action: reuse a verified running "
+                                "cockpit for this project/overview or start a "
+                                "detached loopback server, open the browser "
+                                "after it responds, print its URL, and exit")
+    cockpit_p.add_argument("--stop", action="store_true",
+                           help="stop cockpit servers recorded in the cockpit "
+                                "state file (identity-proven pids only) and exit")
+    cockpit_p.add_argument("--ephemeral-fallback", action="store_true",
+                           help=argparse.SUPPRESS)
     # Projects registry (projects.py): parser registration only here, imported
     # lazily in the dispatch branch, like run/cockpit. Register/unregister
     # write the registry file only; they never take the plan lock.

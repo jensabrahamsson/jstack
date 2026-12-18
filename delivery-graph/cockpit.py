@@ -52,6 +52,7 @@ Python standard library only.
 
 import copy
 import datetime
+import errno
 import html
 import json
 import os
@@ -61,8 +62,16 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import webbrowser
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None
 
 DEFAULT_PORT = 7654
 POLL_SECONDS = 120
@@ -3107,7 +3116,8 @@ def _refresh_allowed(headers):
     return True
 
 
-def make_handler(snapshot_fn, overview_fn=None, project_fn=None):
+def make_handler(snapshot_fn, overview_fn=None, project_fn=None,
+                 identity_fn=None):
     """Return a handler class answering GET/HEAD on the allowed paths.
 
     ``snapshot_fn(refresh=False)`` returns a snapshot dict. With
@@ -3171,7 +3181,16 @@ def make_handler(snapshot_fn, overview_fn=None, project_fn=None):
                 return
             parsed = urlparse(self.path)
             path = parsed.path
-            if path == "/healthz":
+            if path == "/healthz" or path == "/api/identity.json":
+                if identity_fn is not None:
+                    try:
+                        identity = identity_fn()
+                    except Exception:
+                        identity = None
+                    if identity is not None:
+                        self._send(200, json.dumps(identity, ensure_ascii=False),
+                                   "application/json; charset=utf-8")
+                        return
                 self._send(200, "ok\n", "text/plain; charset=utf-8")
                 return
             # Route table: kind is "page" (HTML) or "json"; fn is the
@@ -3241,6 +3260,175 @@ def make_handler(snapshot_fn, overview_fn=None, project_fn=None):
     return CockpitHandler
 
 
+def _realpath_or_none(path):
+    return os.path.realpath(path) if path else None
+
+
+def _single_identity(collector):
+    return {
+        "ok": True, "service": "jstack-cockpit", "v": 1, "mode": "single",
+        "poll_seconds": getattr(collector, "poll_seconds", POLL_SECONDS),
+        "pid": os.getpid(),
+        "plan_path": _realpath_or_none(getattr(collector, "plan_path", None)),
+        "registry": None, "projects": [],
+    }
+
+
+def _multi_identity(multi):
+    projects = []
+    for entry in multi.entries():
+        if entry.get("broken") or not entry.get("plan_path"):
+            continue
+        projects.append({"id": entry.get("id"),
+                         "plan_path": _realpath_or_none(entry.get("plan_path"))})
+    return {
+        "ok": True, "service": "jstack-cockpit", "v": 1, "mode": "multi",
+        "poll_seconds": getattr(multi, "poll_seconds", POLL_SECONDS),
+        "pid": os.getpid(),
+        "plan_path": None,
+        "registry": _realpath_or_none(getattr(multi, "registry_file", None)),
+        "projects": projects,
+    }
+
+
+def _process_start(pid):
+    """Best-effort pid start time (machinelock probe format), or None."""
+    try:
+        import machinelock
+        return machinelock._process_start_time(pid)
+    except Exception:
+        return None
+
+
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def cockpit_state_dir(home=None):
+    """Directory of the cockpit server state file (`cockpit.json`)."""
+    override = os.environ.get("JSTACK_COCKPIT_STATE_DIR")
+    if override:
+        return os.path.abspath(override)
+    lock_dir = os.environ.get("JSTACK_LOCK_DIR")
+    if lock_dir:
+        return os.path.abspath(lock_dir)
+    base = home or os.path.expanduser("~")
+    return os.path.join(base, ".local", "share", "jstack")
+
+
+def cockpit_state_path(home=None):
+    return os.path.join(cockpit_state_dir(home=home), "cockpit.json")
+
+
+def _load_state(home=None):
+    path = cockpit_state_path(home=home)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {"v": 1, "servers": []}
+    if not isinstance(data, dict) or not isinstance(data.get("servers"), list):
+        return {"v": 1, "servers": []}
+    return {"v": 1, "servers": [e for e in data["servers"] if isinstance(e, dict)]}
+
+
+def _save_state(servers, home=None):
+    directory = cockpit_state_dir(home=home)
+    os.makedirs(directory, exist_ok=True)
+    _atomic_write(cockpit_state_path(home=home),
+                  json.dumps({"v": 1, "servers": servers}, indent=2) + "\n")
+
+
+def _register_server(entry, home=None):
+    """Record a running server so a later `--open` can find it.
+    Best-effort: writes are atomic (no torn reads) and never locked,
+    so a serving child cannot deadlock against the `--open` parent
+    that holds the state flock while waiting for this record."""
+    try:
+        servers = [e for e in _load_state(home=home)["servers"]
+                   if not (e.get("pid") == entry.get("pid")
+                           and e.get("port") == entry.get("port"))]
+        servers.append(entry)
+        _save_state(servers, home=home)
+    except Exception:
+        pass
+
+
+def _unregister_server(pid, port, home=None):
+    try:
+        servers = [e for e in _load_state(home=home)["servers"]
+                   if not (e.get("pid") == pid and e.get("port") == port)]
+        _save_state(servers, home=home)
+    except Exception:
+        pass
+
+
+@contextmanager
+def _state_lock(home=None):
+    """Exclusive advisory lock serializing `--open` find-or-start."""
+    handle = None
+    if fcntl is not None:
+        try:
+            directory = cockpit_state_dir(home=home)
+            os.makedirs(directory, exist_ok=True)
+            handle = open(os.path.join(directory, "cockpit.lock"), "a+")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            if handle is not None:
+                handle.close()
+            handle = None
+    try:
+        yield
+    finally:
+        if handle is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            handle.close()
+
+
+def _state_entry(pid, port, mode, poll_seconds, plan_path=None, registry=None):
+    return {
+        "pid": pid, "pid_start": _process_start(pid), "port": port,
+        "mode": mode, "poll_seconds": poll_seconds,
+        "plan_path": _realpath_or_none(plan_path),
+        "registry": _realpath_or_none(registry),
+        "started_at": _iso(_resolve_now(None)),
+    }
+
+
+def _bind_server(port, handler, fallback_ephemeral=False):
+    """Bind ThreadingHTTPServer to literal 127.0.0.1. With
+    `fallback_ephemeral`, a port already in use (by any service)
+    falls back to an OS-allocated free port instead of failing;
+    the other service is left alone."""
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    except OSError as exc:
+        if fallback_ephemeral and port and exc.errno == errno.EADDRINUSE:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        else:
+            raise
+    server.daemon_threads = True
+    return server
+
+
 def make_server(plan, repo=None, runs_dir=None, port=0, runner=None,
                 home=None, now=None, pid_alive=None, agy_dir=None,
                 poll_seconds=POLL_SECONDS):
@@ -3252,15 +3440,16 @@ def make_server(plan, repo=None, runs_dir=None, port=0, runner=None,
     collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
                           runner=runner, now=now, pid_alive=pid_alive,
                           agy_dir=agy_dir, poll_seconds=poll_seconds)
-    server = ThreadingHTTPServer(("127.0.0.1", port),
-                                 make_handler(collector.snapshot))
-    server.daemon_threads = True
+    server = _bind_server(port, make_handler(
+        collector.snapshot,
+        identity_fn=lambda: _single_identity(collector)))
     return server, collector
 
 
 def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
           home=None, now=None, pid_alive=None, collector=None, agy_dir=None,
-          poll_seconds=POLL_SECONDS):
+          poll_seconds=POLL_SECONDS, fallback_ephemeral=False,
+          state_home=None):
     """Serve the cockpit in the foreground until interrupted.
 
     Binds ``ThreadingHTTPServer`` to the literal ``127.0.0.1`` and
@@ -3270,16 +3459,22 @@ def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
         collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
                               runner=runner, now=now, pid_alive=pid_alive,
                               agy_dir=agy_dir, poll_seconds=poll_seconds)
-    server = ThreadingHTTPServer(("127.0.0.1", port),
-                                 make_handler(collector.snapshot))
-    server.daemon_threads = True
+    server = _bind_server(port, make_handler(
+        collector.snapshot,
+        identity_fn=lambda: _single_identity(collector)),
+        fallback_ephemeral=fallback_ephemeral)
     actual_port = server.server_address[1]
+    entry = _state_entry(os.getpid(), actual_port, "single",
+                         collector.poll_seconds,
+                         plan_path=collector.plan_path)
+    _register_server(entry, home=state_home)
     print("http://127.0.0.1:%d/" % actual_port, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        _unregister_server(entry["pid"], entry["port"], home=state_home)
         server.server_close()
     return 0
 
@@ -3292,17 +3487,17 @@ def make_server_multi(registry=None, home=None, port=0, runner=None,
     multi = MultiCollector(registry=registry, home=home, runner=runner,
                            now=now, pid_alive=pid_alive, agy_dir=agy_dir,
                            poll_seconds=poll_seconds)
-    server = ThreadingHTTPServer(
-        ("127.0.0.1", port),
-        make_handler(multi.snapshot, overview_fn=multi.overview,
-                     project_fn=multi.snapshot_project))
-    server.daemon_threads = True
+    server = _bind_server(port, make_handler(
+        multi.snapshot, overview_fn=multi.overview,
+        project_fn=multi.snapshot_project,
+        identity_fn=lambda: _multi_identity(multi)))
     return server, multi
 
 
 def serve_multi(registry=None, home=None, port=DEFAULT_PORT, runner=None,
                 now=None, pid_alive=None, multi=None, agy_dir=None,
-                poll_seconds=POLL_SECONDS):
+                poll_seconds=POLL_SECONDS, fallback_ephemeral=False,
+                state_home=None):
     """Serve the machine-wide cockpit until interrupted: overview at
     ``/``, one cockpit per registered project at ``/p/<id>/``, all on
     the one loopback port."""
@@ -3310,20 +3505,287 @@ def serve_multi(registry=None, home=None, port=DEFAULT_PORT, runner=None,
         multi = MultiCollector(registry=registry, home=home, runner=runner,
                                now=now, pid_alive=pid_alive, agy_dir=agy_dir,
                                poll_seconds=poll_seconds)
-    server = ThreadingHTTPServer(
-        ("127.0.0.1", port),
-        make_handler(multi.snapshot, overview_fn=multi.overview,
-                     project_fn=multi.snapshot_project))
-    server.daemon_threads = True
+    server = _bind_server(port, make_handler(
+        multi.snapshot, overview_fn=multi.overview,
+        project_fn=multi.snapshot_project,
+        identity_fn=lambda: _multi_identity(multi)),
+        fallback_ephemeral=fallback_ephemeral)
     actual_port = server.server_address[1]
+    entry = _state_entry(os.getpid(), actual_port, "multi",
+                         multi.poll_seconds, registry=multi.registry_file)
+    _register_server(entry, home=state_home)
     print("http://127.0.0.1:%d/" % actual_port, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        _unregister_server(entry["pid"], entry["port"], home=state_home)
         server.server_close()
     return 0
+
+
+# --------------------------------------------------------------------------
+# Open-or-reuse (single action): identity probe, spawn, wait, stop
+# --------------------------------------------------------------------------
+
+def fetch_identity(port, timeout=0.5):
+    """GET /healthz on 127.0.0.1:`port` and parse the identity JSON.
+
+    Returns None for a non-cockpit service, a legacy cockpit that
+    answers plain "ok", or any connection/parse failure: a listening
+    port alone is never proof of a reusable cockpit."""
+    import http.client
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=timeout)
+        try:
+            conn.request("GET", "/healthz")
+            resp = conn.getresponse()
+            body = resp.read()
+        finally:
+            conn.close()
+    except (OSError, ValueError):
+        return None
+    if resp.status != 200:
+        return None
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("service") != "jstack-cockpit":
+        return None
+    return data
+
+
+def reuse_suffix(identity, all_mode=False, plan_path=None, registry_path=None):
+    """URL path suffix on the server described by `identity` that
+    serves the request, or None when it does not. Identity is
+    verified by the caller (see fetch_identity); this is pure."""
+    if not identity or identity.get("service") != "jstack-cockpit":
+        return None
+    if all_mode:
+        if identity.get("mode") == "multi" and registry_path and \
+                _realpath_or_none(identity.get("registry")) == \
+                _realpath_or_none(registry_path):
+            return "/"
+        return None
+    if identity.get("mode") == "single" and plan_path and \
+            _realpath_or_none(identity.get("plan_path")) == \
+            _realpath_or_none(plan_path):
+        return "/"
+    if identity.get("mode") == "multi" and plan_path:
+        for project in identity.get("projects") or []:
+            if _realpath_or_none(project.get("plan_path")) == \
+                    _realpath_or_none(plan_path) and project.get("id"):
+                return "/p/%s/" % project["id"]
+    return None
+
+
+def find_existing_cockpit(all_mode=False, plan_path=None, registry_path=None,
+                          home=None, fetch_fn=None,
+                          preferred_port=DEFAULT_PORT):
+    """(port, suffix, identity) of a reusable running cockpit, or
+    None. Probes state-file ports first, then the preferred port."""
+    fetch = fetch_fn or fetch_identity
+    ports = []
+    for entry in _load_state(home=home)["servers"]:
+        port = entry.get("port")
+        if isinstance(port, int) and port not in ports:
+            ports.append(port)
+    if preferred_port and preferred_port not in ports:
+        ports.append(preferred_port)
+    for port in ports:
+        identity = fetch(port)
+        suffix = reuse_suffix(identity, all_mode=all_mode,
+                              plan_path=plan_path,
+                              registry_path=registry_path)
+        if suffix is not None:
+            return port, suffix, identity
+    return None
+
+
+def jstack_wrapper_path():
+    """The real jstack executable next to this module (never bare
+    `jstack`, which may resolve to an unrelated tool on PATH)."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "jstack")
+
+
+def _spawn_cockpit_child(all_mode=False, plan_path=None, registry_path=None,
+                         runs_dir=None, repo=None, port=DEFAULT_PORT,
+                         poll_seconds=POLL_SECONDS, home=None):
+    """Start a detached loopback cockpit child and return its Popen.
+
+    The child is its own session leader (the coding agent stays
+    available for further conversation), binds 127.0.0.1 preferring
+    `port` with ephemeral fallback, registers itself in the state
+    file, and appends its output to cockpit-server.log there."""
+    directory = cockpit_state_dir(home=home)
+    os.makedirs(directory, exist_ok=True)
+    argv = [sys.executable, jstack_wrapper_path()]
+    if not all_mode and plan_path:
+        argv += ["--plan", os.path.abspath(plan_path)]
+    if repo:
+        argv += ["--repo", os.path.abspath(repo)]
+    argv += ["cockpit"]
+    if all_mode:
+        argv += ["--all"]
+        if registry_path:
+            argv += ["--registry", os.path.abspath(registry_path)]
+    elif runs_dir:
+        argv += ["--runs-dir", runs_dir]
+    argv += ["--port", str(int(port)), "--poll-seconds", str(int(poll_seconds)),
+             "--ephemeral-fallback"]
+    env = dict(os.environ)
+    env["JSTACK_COCKPIT_STATE_DIR"] = directory
+    log_handle = open(os.path.join(directory, "cockpit-server.log"), "ab")
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                stdout=log_handle, stderr=subprocess.STDOUT,
+                                start_new_session=True, env=env)
+    finally:
+        log_handle.close()
+    return proc
+
+
+def _wait_for_child(pid, home=None, timeout=5.0, fetch_fn=None,
+                    sleep_fn=None, monotonic_fn=None):
+    """Wait until the spawned child answers its identity probe.
+
+    Learns the actual port from the child's state-file record (or
+    its printed URL in the log). Returns (port, identity); raises
+    TimeoutError when the child never responds."""
+    fetch = fetch_fn or fetch_identity
+    sleep_fn = sleep_fn or time.sleep
+    monotonic_fn = monotonic_fn or time.monotonic
+    deadline = monotonic_fn() + timeout
+    rejected_ports = set()
+    while True:
+        candidate_ports = []
+        for entry in _load_state(home=home)["servers"]:
+            if entry.get("pid") == pid and isinstance(entry.get("port"), int):
+                candidate_ports.append(entry["port"])
+        log_path = os.path.join(cockpit_state_dir(home=home),
+                                "cockpit-server.log")
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as handle:
+                tail = handle.read()[-65536:]
+            for match in re.finditer(r"http://127\.0\.0\.1:(\d+)/", tail):
+                candidate_ports.append(int(match.group(1)))
+        except OSError:
+            pass
+        for port in candidate_ports:
+            if port in rejected_ports:
+                continue
+            identity = fetch(port)
+            if identity is None:
+                continue
+            if identity.get("pid") not in (None, pid):
+                rejected_ports.add(port)
+                continue
+            return port, identity
+        if monotonic_fn() >= deadline:
+            raise TimeoutError(
+                "cockpit server (pid %s) did not respond within %.1f seconds"
+                % (pid, timeout))
+        sleep_fn(0.05)
+
+
+def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
+                        runs_dir=None, repo=None, port=DEFAULT_PORT,
+                        poll_seconds=POLL_SECONDS, home=None,
+                        fetch_fn=None, spawn_fn=None, wait_fn=None):
+    """Reuse a verified running cockpit or start one detached.
+
+    Returns {"url", "port", "suffix", "reused", "pid",
+    "poll_seconds"} where poll_seconds is the effective interval
+    of the server that answered (a reused server keeps its own).
+    Raises TimeoutError when a newly spawned server never responds.
+    The find-or-start sequence runs under the state flock so two
+    simultaneous opens cannot both spawn."""
+    poll_seconds = validate_poll_seconds(poll_seconds)
+    fetch = fetch_fn or fetch_identity
+    with _state_lock(home=home):
+        existing = find_existing_cockpit(
+            all_mode=all_mode, plan_path=plan_path,
+            registry_path=registry_path, home=home, fetch_fn=fetch,
+            preferred_port=port)
+        if existing is not None:
+            found_port, suffix, identity = existing
+            return {
+                "url": "http://127.0.0.1:%d%s" % (found_port, suffix),
+                "port": found_port, "suffix": suffix, "reused": True,
+                "pid": identity.get("pid"),
+                "poll_seconds": identity.get("poll_seconds") or poll_seconds,
+            }
+        spawn = spawn_fn or _spawn_cockpit_child
+        proc = spawn(all_mode=all_mode, plan_path=plan_path,
+                     registry_path=registry_path, runs_dir=runs_dir,
+                     repo=repo, port=port, poll_seconds=poll_seconds,
+                     home=home)
+        wait = wait_fn or _wait_for_child
+        try:
+            actual_port, identity = wait(proc.pid, home=home, fetch_fn=fetch)
+        except TypeError:
+            actual_port, identity = wait(proc.pid)
+        suffix = reuse_suffix(identity, all_mode=all_mode,
+                              plan_path=plan_path,
+                              registry_path=registry_path)
+        if suffix is None:
+            # A freshly spawned child serves this request at "/"
+            # in its own mode (single: its plan; --all: overview).
+            suffix = "/"
+        return {
+            "url": "http://127.0.0.1:%d%s" % (actual_port, suffix),
+            "port": actual_port, "suffix": suffix, "reused": False,
+            "pid": proc.pid,
+            "poll_seconds": identity.get("poll_seconds") or poll_seconds,
+        }
+
+
+def stop_cockpits(home=None, fetch_fn=None, kill_fn=None,
+                  process_start_fn=None, pid_alive_fn=None):
+    """Stop recorded cockpit servers, proving identity first.
+
+    A pid is signalled only when its recorded pid_start still
+    matches, or the identity probe at its recorded port reports
+    that same pid. Dead records are pruned; unproven live pids are
+    left alone and reported as refused. Returns {"stopped",
+    "refused", "pruned"} lists of state entries."""
+    import signal as _signal
+    fetch = fetch_fn or fetch_identity
+    kill = kill_fn or os.kill
+    start_of = process_start_fn or _process_start
+    alive = pid_alive_fn or _pid_alive
+    kept, stopped, refused, pruned = [], [], [], []
+    for entry in _load_state(home=home)["servers"]:
+        pid, port = entry.get("pid"), entry.get("port")
+        if not alive(pid):
+            pruned.append(entry)
+            continue
+        proved = False
+        recorded_start = entry.get("pid_start")
+        if recorded_start and start_of(pid) == recorded_start:
+            proved = True
+        if not proved and isinstance(port, int):
+            identity = fetch(port)
+            if identity is not None and identity.get("pid") == pid:
+                proved = True
+        if not proved:
+            refused.append(entry)
+            kept.append(entry)
+            continue
+        try:
+            kill(pid, _signal.SIGTERM)
+        except OSError:
+            refused.append(entry)
+            kept.append(entry)
+            continue
+        stopped.append(entry)
+    try:
+        _save_state(kept, home=home)
+    except Exception:
+        pass
+    return {"stopped": stopped, "refused": refused, "pruned": pruned}
 
 
 # --------------------------------------------------------------------------
@@ -3348,18 +3810,100 @@ def _atomic_write(path, text):
         raise
 
 
+def _open_in_browser(url, opener=None):
+    """Best-effort browser launch; returns (launched, error_text).
+    A failed launch never hides the URL, which is printed first."""
+    open_fn = opener or webbrowser.open
+    try:
+        launched = open_fn(url)
+    except Exception as exc:
+        return False, str(exc)
+    if launched is False:
+        return False, "browser open returned false"
+    return True, ""
+
+
 def dispatch_cockpit(args, plan_path, repo):
     """Run `cockpit [--port N] [--html FILE] [--runs-dir DIR]`, or the
     machine-wide `cockpit --all [--registry FILE]` overview server.
 
+    ``--open`` makes it a single action: reuse a verified running
+    cockpit serving this project (or the overview) when one exists,
+    otherwise start a detached loopback server (port 7654 preferred,
+    OS-allocated when occupied), open the browser only after it
+    responds, print the URL, and exit so the caller stays available.
+    ``--stop`` stops recorded cockpit servers (identity-proven).
+    Without `--open` the historical foreground behavior is kept.
+
     Read-only: takes no plan lock and writes nothing except the
-    explicit ``--html`` file. Machine-wide mode serves every project
+    explicit ``--html`` file, the cockpit state file
+    (``cockpit.json`` pid/port records) and, with ``--open``, the
+    detached server itself. Machine-wide mode serves every project
     in the registry on the one port; ``--html`` then exports the
     overview page as a static snapshot.
     """
-    if getattr(args, "all", False) or getattr(args, "registry", None):
-        multi = MultiCollector(registry=getattr(args, "registry", None))
-        html_path = getattr(args, "html", None)
+    try:
+        poll_seconds = validate_poll_seconds(
+            getattr(args, "poll_seconds", None) or POLL_SECONDS)
+    except ValueError as exc:
+        print("error: %s" % exc)
+        return 1
+    html_path = getattr(args, "html", None)
+    if getattr(args, "stop", False):
+        if getattr(args, "open", False) or html_path:
+            print("error: --stop cannot be combined with --open or --html")
+            return 1
+        result = stop_cockpits()
+        for entry in result["stopped"]:
+            print("stopped cockpit pid %s (port %s)"
+                  % (entry.get("pid"), entry.get("port")))
+        for entry in result["refused"]:
+            print("warning: not stopping unproven pid %s (port %s)"
+                  % (entry.get("pid"), entry.get("port")))
+        if not result["stopped"] and not result["refused"]:
+            print("no cockpit servers recorded")
+        return 1 if result["refused"] else 0
+    all_mode = bool(getattr(args, "all", False)
+                    or getattr(args, "registry", None))
+    registry_path = None
+    if all_mode:
+        import projects as _projects
+        registry_path = _projects.registry_path(path=getattr(args, "registry", None))
+    if getattr(args, "open", False):
+        if html_path:
+            print("error: --open and --html are exclusive "
+                  "(a static export never opens a server)")
+            return 1
+        plan_abs = os.path.abspath(plan_path) if plan_path else None
+        if not all_mode and (not plan_abs or not os.path.isfile(plan_abs)):
+            print("error: no readable plan at %s; pass --plan FILE "
+                  "or run from the project directory" % (plan_path or "?"))
+            return 1
+        port = getattr(args, "port", DEFAULT_PORT) or DEFAULT_PORT
+        try:
+            result = ensure_cockpit_open(
+                all_mode=all_mode, plan_path=plan_abs,
+                registry_path=registry_path,
+                runs_dir=getattr(args, "runs_dir", None), repo=repo,
+                port=port, poll_seconds=poll_seconds)
+        except (TimeoutError, OSError, ValueError) as exc:
+            print("error: %s" % exc)
+            return 1
+        # Print the clickable URL before any browser launch attempt.
+        print(result["url"], flush=True)
+        print("%s (pid %s, poll %ss)"
+              % ("reused cockpit" if result["reused"] else "started cockpit",
+                 result["pid"], result["poll_seconds"]))
+        print("stop with: %s cockpit --stop" % jstack_wrapper_path())
+        launched, error = _open_in_browser(result["url"])
+        if not launched:
+            print("warning: could not open a browser (%s); "
+                  "open the URL above" % error)
+        return 0
+    fallback = bool(getattr(args, "ephemeral_fallback", False))
+    if all_mode:
+        multi = MultiCollector(registry=getattr(args, "registry", None),
+                               poll_seconds=poll_seconds)
         if html_path:
             _atomic_write(html_path, render_html(
                 multi.overview(), static=True,
@@ -3367,10 +3911,11 @@ def dispatch_cockpit(args, plan_path, repo):
             print(html_path)
             return 0
         port = getattr(args, "port", DEFAULT_PORT) or DEFAULT_PORT
-        return serve_multi(port=port, multi=multi)
+        return serve_multi(port=port, multi=multi,
+                           fallback_ephemeral=fallback)
     runs_dir = getattr(args, "runs_dir", None)
-    collector = Collector(plan_path, repo=repo, runs_dir=runs_dir)
-    html_path = getattr(args, "html", None)
+    collector = Collector(plan_path, repo=repo, runs_dir=runs_dir,
+                          poll_seconds=poll_seconds)
     if html_path:
         snapshot = collector.snapshot()
         _atomic_write(html_path, render_html(snapshot, static=True))
@@ -3378,7 +3923,7 @@ def dispatch_cockpit(args, plan_path, repo):
         return 0
     port = getattr(args, "port", DEFAULT_PORT) or DEFAULT_PORT
     return serve(plan_path, repo=repo, runs_dir=runs_dir, port=port,
-                 collector=collector)
+                 collector=collector, fallback_ephemeral=fallback)
 
 
 
