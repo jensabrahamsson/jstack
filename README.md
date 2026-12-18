@@ -392,13 +392,16 @@ policy (schema: `delivery-graph/reference/quality-policy.schema.md`;
 complete fictional example: `delivery-graph/examples/md-table/`).
 jstack then shows a preflight summary and open questions before the
 first dispatch, runs mandatory deterministic checks through
-`run-verification --check-id`, requires completed structured results
-from independent reviewers (`quality record-review` — a declared skill
-is never a pass), and enforces bound evidence (revision, policy hash,
-skill version, criteria) at review, integration, candidate and landing
-transitions. `jstack quality gate --ci --base B --evidence-dir D` is the
-CI form: it trusts only the base policy, the real diff, commands it
-reruns and review evidence from a store the PR cannot write. Projects
+`run-verification --check-id` (exactly the policy's argv), requires
+completed structured results from independent reviewer runs (`quality
+record-review` — a declared skill is never a pass), and enforces bound
+evidence (revision, policy hash, skill version, criteria, reviewer run)
+at review, integration, candidate and landing transitions. That local
+evidence is attestation-level. `jstack quality gate --ci --base B
+--evidence-dir D` is the CI form and the trust boundary: it trusts only
+the base policy and plan, the real diff, commands it reruns and review
+evidence from a store the PR cannot write, and changes to
+`protected_paths` (such as tests) need a covering passing review. Projects
 without a policy behave exactly as before. Repository settings must
 require the gate and protect the policy and workflows; see the design
 note for the trust boundary and required settings.

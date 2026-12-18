@@ -99,7 +99,10 @@ list) or `skill` (`name@version`) plus optional `runner` allowlist and
 Run-specific additions live only in the graph (`quality.run_checks`, or
 per-task via `jstack quality add-run-check`) and are never written to the
 policy file. Whether an addition is run-scoped or proposed as policy is
-the operator's explicit choice; nothing is persisted silently.
+the operator's explicit choice; nothing is persisted silently:
+`add-run-check --propose-policy` writes the check to
+`.jstack/quality.proposed.json` instead, preflight lists pending
+proposals, and only an operator edit of the policy puts one in effect.
 
 ### Preflight (read-only preview + interactive conversation)
 
@@ -112,9 +115,11 @@ machine-readably. Unanswered graph questions are listed; required ones
 block only their dependent tasks, optional ones never block and never
 wait in non-interactive/CI runs (exit 0). `--interactive` (TTY only)
 asks focused questions with a recommended option; answers bind via
-`jstack quality answer QID --text ...` with a context hash, so resume
-never re-asks unless the policy/task inputs materially changed.
-`--answer QID=text` on preflight is the scriptable equivalent.
+`jstack quality answer QID --text ...`; every answer path (also
+`--answer QID=text` on preflight and `--interactive`) records the bound
+task's input hash and the task-plus-policy hash, and `ready`, `start`,
+`transition` and preflight reopen the question when either changed, so
+resume never re-asks otherwise.
 
 ### Enforcement
 
@@ -129,22 +134,34 @@ never re-asks unless the policy/task inputs materially changed.
   Independent tasks are unaffected.
 - Dispatch output lists the applicable checks per task (builder brief
   lines) so requirements and constraints travel with the brief.
-- Deterministic checks run through the existing `run-verification`
-  (now stamping `check_id` and the policy hash). Mandatory command
-  evidence must be `cli-run`, passing, at the reviewed/candidate
-  revision, covering the check's criteria, bound to the current policy
-  hash and the sha256 of every `sources` file. Attested records do not
-  satisfy a mandatory check locally; CI reruns the command instead of
-  trusting any record. Which checks apply to a task is decided by
-  matching `applies_to.globs` against the task's actual diff
-  (`base_sha..` reviewed revision), not its declared `scope`.
+- Deterministic checks run through the existing `run-verification`:
+  `--check-id ID` runs exactly the policy's argv for that check (a
+  different argv is refused; the argv may be omitted) and stamps
+  `check_id`, the policy hash and the source hashes. Mandatory command
+  evidence must be `cli-run`, passing, with the policy argv, at the
+  reviewed/candidate revision, covering the check's criteria, bound to
+  the current policy hash and the sha256 of every `sources` file.
+  Attested records do not satisfy a mandatory check locally; CI reruns
+  the command instead of trusting any record. Which checks apply to a
+  task is decided by matching `applies_to.globs` against the task's
+  actual diff (`base_sha..` reviewed revision, plus `base_sha..`
+  candidate for candidate-stage checks), not its declared `scope`. Every
+  diff listing is `git -c core.quotePath=false diff --name-only -z
+  --no-renames`, so both sides of a rename and non-ASCII paths match.
 - Independent reviews run through existing agent profiles (coordinator
   invokes; jstack compiles and refuses). Results are recorded with
   `jstack quality record-review TASK --result-file F`: a structured JSON
   result (verdict, findings with criterion + severity, reviewed SHA,
   skill+version, run id, reviewer/runner). The run id must name a
-  completed run in the run registry, and the record is bound to the
-  policy hash and the sources hashes. Malformed files are refused
+  `reviewer` run of the same task in the run registry (so never the
+  builder run) that finished with exit 0, declared the required skill
+  `name@version` and reviewed exactly the result's SHA (`run register
+  --head`), and it may back only one review. The record is bound to the
+  policy hash and the sources hashes, and every gated transition and the
+  local gate re-check it against the registry, so a review hand-edited
+  into the plan fails. Finding severities are a fixed list (`blocker`,
+  `major` block; `minor`, `advisory`, `info` do not; anything else is
+  malformed and fails closed). Malformed files are refused
   (nothing recorded, gate stays blocked); `fail`/`timeout` results are
   recorded as non-pass evidence feeding the bounded repair loop
   (`record-attempt`), and checks re-run after corrections.
@@ -190,6 +207,23 @@ by the `$CI` environment variable alone) trusts only:
   file at HEAD. Any mismatch is stale and a blocker. A review recorded
   only in the plan is "untrusted (plan-recorded)" and never counts.
 
+**Local evidence is attestation-level; CI is the trust boundary.**
+Everything above that is recorded in the plan or the run registry
+(`cli-run` records, reviews, run records) is written by whoever can
+write those files. The local checks catch mistakes, stale evidence and
+hand-edited records that do not match the registry; they do not stop a
+participant who forges both. CI never reads them.
+
+**A rerun proves less than it seems.** CI reruns the change's own
+command with the change's own test code: a pass proves only that this
+command exits 0 in this tree. A change can edit the tests or add a
+module that shadows the runner (`unittest/`, `sitecustomize.py`, a
+`.pth` file). Policies therefore run commands isolated (`python3 -I`,
+so the checkout is not on `sys.path`) and list such paths in
+`protected_paths`: in CI a change touching one is a blocker unless a
+mandatory review whose `applies_to` covers it passed. That review, not
+the rerun, is the guard.
+
 **Evidence is unsigned.** Being outside the work tree is not the same as
 being unwritable: whoever can write the evidence dir can pass the gate.
 `bind-evidence` binds a result to revisions and hashes but does not
@@ -209,12 +243,20 @@ the base policy selects; nothing recorded in the plan substitutes.
    change's code**.
 
 Both are required status checks. The combined mode (neither flag) reruns
-commands and reads evidence in one process. It snapshots HEAD, the diff,
-all refs (including `refs/replace`) and the evidence listing before the
-reruns and blocks with "workspace or evidence changed during rerun" if
-any differ afterwards. That is defence in depth only; it is weaker than
-the split, because code that runs next to the evidence store can still
-read it, or forge it where the snapshot cannot see.
+commands and reads evidence in one process, so it refuses (exit 2) when
+the evidence dir is writable by the gate's user: it needs a read-only
+mount (note that root can always write). It also snapshots HEAD, the
+diff, all refs (including `refs/replace`) and the evidence listing
+before the reruns and blocks with "workspace or evidence changed during
+rerun" if any differ afterwards. That is defence in depth only; the
+split is the recommended layout, because code that runs next to the
+evidence store can still read it, or leave a process behind. Signed
+evidence (a reviewer-job key the gate verifies) is future work.
+
+Every CI mode refuses (exit 2) a dirty work tree, untracked files
+included, before anything runs. Task-specific authorization comes from
+the plan as committed at `--base` (or the policy's default scope when
+there is none); tasks a change adds to its own plan never widen it.
 
 In CI mode a missing plan file is an empty graph, so repositories
 without jstack can use the gate (the policy still comes from `--base`).
@@ -242,6 +284,17 @@ Required repository setup (otherwise the gate is advisory):
    outside the work tree.
 5. **No secrets** reach PR-triggered jobs that run untrusted code;
    reviewer/verification identities are separate from merge credentials.
+6. **Test what merges.** Run the gate on the merge commit, or require
+   branches to be up to date with the base before merging; otherwise
+   two changes that each passed can merge into an untested combination.
+7. **Approvals follow the code.** Dismiss stale approvals when new
+   commits are pushed, or require approval of the most recent push.
+8. **The gate workflow comes from the base.** A `pull_request` workflow
+   runs the workflow file of the pull request itself, which the change
+   can edit. Run the gate from a workflow defined on the base branch
+   (for example `pull_request_target` that checks out the pull request
+   head only as data, or a separate trusted workflow), and never give
+   secrets to a job that executes the change's code.
 
 ## 3. Commands added
 
@@ -250,11 +303,12 @@ Required repository setup (otherwise the gate is advisory):
 | `quality policy show` | Resolved policy, hash, source, errors (read-only) |
 | `quality preflight` | Summary + open questions (read-only; `--interactive` asks) |
 | `quality answer QID --text T` | Bind an answer to run/task (plan write) |
-| `quality add-run-check TASK ...` | Run-scoped check in the graph only |
+| `quality add-run-check TASK ...` | Run-scoped check in the graph only; `--propose-policy` writes `.jstack/quality.proposed.json` instead |
 | `quality record-review TASK --result-file F` | Record a structured review result |
 | `quality gate` | Local pass/fail, or `--ci --base B --evidence-dir D` trusted CI gate (exit 1 blockers, 2 usage) |
 | `quality bind-evidence` | Trusted reviewer job: bind a result to base/HEAD/policy/sources into the evidence dir |
-| `run-verification --check-id ID` | Stamp policy check binding on cli-run evidence |
+| `run-verification --check-id ID` | Run the policy argv of check ID and stamp the binding on cli-run evidence |
+| `run register --head SHA --skill name@version` | Reviewer run bound to the reviewed commit and skill version |
 
 Core stays provider-independent: reviewers are reached only through the
 existing `agents.py` profiles; the deterministic fake reviewer in the
