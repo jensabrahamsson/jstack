@@ -210,9 +210,13 @@ by the `$CI` environment variable alone) trusts only:
 **Local evidence is attestation-level; CI is the trust boundary.**
 Everything above that is recorded in the plan or the run registry
 (`cli-run` records, reviews, run records) is written by whoever can
-write those files. The local checks catch mistakes, stale evidence and
-hand-edited records that do not match the registry; they do not stop a
-participant who forges both. CI never reads them.
+write those files. Locally, a builder can register its own reviewer run
+(`run register --role reviewer ... --head SHA`, then `run finish`) and
+record the review from it. A local review therefore shows that a
+reviewer run was recorded for this revision, not that an independent
+reviewer approved the change. The local checks catch mistakes, stale
+evidence and hand-edited records that do not match the registry. CI
+never reads them: CI is the trust boundary.
 
 **A rerun proves less than it seems.** CI reruns the change's own
 command with the change's own test code: a pass proves only that this
@@ -222,7 +226,32 @@ module that shadows the runner (`unittest/`, `sitecustomize.py`, a
 so the checkout is not on `sys.path`) and list such paths in
 `protected_paths`: in CI a change touching one is a blocker unless a
 mandatory review whose `applies_to` covers it passed. That review, not
-the rerun, is the guard.
+the rerun, is the guard. `protected_paths` is not the whole list: the
+rerun also executes every module the command imports, so unprotected
+code under test can end the run with exit 0 (for example `os._exit(0)`
+in a module, before any test runs). A mandatory review's `applies_to`
+must therefore cover every path the rerun command imports or executes,
+not only the `protected_paths` entries.
+
+**CI authorization comes from the plan committed at BASE.** CI maps the
+task ids of the plan as committed at `--base` through the policy's
+`authorization.tasks`; the change's own plan, including its
+`authorized_scope`, is ignored. jstack's usual agent-owned plan,
+`ops/PLAN.md`, is git-ignored, so it is usually absent at BASE and CI
+then uses the policy's `default_scope` only. That fails closed, by
+design.
+
+**The CI checkout must be fresh.** The CI dirty-tree check runs
+`git status --porcelain --untracked-files=all`, which does not list
+git-ignored files, and the PR controls `.gitignore`. A reused workspace
+can hold ignored files from an earlier run that the gate never sees.
+Gate a fresh clone of the revision, not a reused workspace.
+
+**Run the CI gate on a case-sensitive file system.** On macOS's default
+case-insensitive file system a committed `Tests/x.py` is written into
+the existing `tests/` directory, while the diff and the glob still say
+`Tests/x.py`, so `tests/**` does not match it. Run CI on Linux or another
+case-sensitive file system.
 
 **Evidence is unsigned.** Being outside the work tree is not the same as
 being unwritable: whoever can write the evidence dir can pass the gate.

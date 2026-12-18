@@ -147,9 +147,26 @@ is still closed, then look for new ones.
   POSIX-only (documented) and untested on Windows.
 - **Cockpit quota probe.** The probe runs `agy usage --json`, which can create
   `~/.gemini` if absent (documented in the README).
-- **Local evidence is attestation-level.** Someone who can edit both the plan
-  and the run registry can forge local evidence. CI with the two-job
+- **Local evidence is attestation-level.** A builder can register its own
+  reviewer run locally (`run register --role reviewer ... --head`, then
+  `run finish`) and record the review from it, so a local review shows a
+  recorded reviewer run, not an independent approval. CI with the two-job
   layout is the trust boundary. Signed evidence is future work.
+- **A mandatory review must cover every path the rerun executes.**
+  `protected_paths` is not the whole list: unprotected code under test can
+  end the run with exit 0 (for example `os._exit(0)` in a module). Cover
+  every path the rerun command imports or executes.
+- **CI authorization needs the plan at BASE.** CI maps task ids from the
+  plan committed at `--base` through the policy's `authorization.tasks`.
+  jstack's usual agent-owned `ops/PLAN.md` is git-ignored, so it is usually
+  absent there and CI uses `default_scope` only. This fails closed, by
+  design.
+- **The CI checkout must be fresh.** The dirty-tree check ignores
+  git-ignored files and the PR controls `.gitignore`. Gate a fresh clone,
+  not a reused workspace.
+- **Run the CI gate on a case-sensitive file system.** On macOS a committed
+  `Tests/x.py` is written into `tests/` while the diff still says
+  `Tests/x.py`, so `tests/**` does not match it.
 - **Protected paths are enforced in CI only.**
 - **The combined-mode writable check relies on `os.access`.** Root can always
   write.
@@ -157,9 +174,6 @@ is still closed, then look for new ones.
   `dispatch`, `transition` and `start` do.
 - **No live AI reviewer was exercised.** All review tests use the
   deterministic fake reviewer.
-- **Final review.** The final Opus review of round 4 had not finished when
-  this candidate was cut; any findings will be listed in the release notes
-  for 2.0.0.
 
 ## 5. How to report
 

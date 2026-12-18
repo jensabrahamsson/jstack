@@ -46,7 +46,12 @@ that can shadow the test runner (`tests/**`, `unittest/**`,
 `*.pth`). A CI rerun executes the change's own code, so in CI a change
 touching a protected path is a blocker unless a mandatory review check
 whose `applies_to` covers that path has a valid passing result. Removing
-a protected path at the head is policy weakening.
+a protected path at the head is policy weakening. `protected_paths` and
+`planning_paths` use the same glob forms as `applies_to`: `tests`,
+`tests/` and `tests/**` all cover the files below `tests/`. The covering
+review must cover every path the rerun imports or executes, not only the
+protected ones: unprotected code under test can end the run with exit 0
+(for example `os._exit(0)` in a module).
 
 `checks[]`: each has `id`, `kind` (`command`|`review`), `mandatory` (bool),
 `stage` (`task`|`candidate`), `criteria` (non-empty list), optional
@@ -108,8 +113,9 @@ registry that is a `reviewer` run of the same task (never the builder
 run), finished with exit 0, declared the required skill `name@version`
 (`run register --skill compat-review@1`) and reviewed exactly `sha`
 (`run register --head SHA`), and that backs no other review record. This
-is attestation-level: it catches mistakes and hand-edited records, not a
-forged registry. CI never relies on it (see below).
+is attestation-level: it catches mistakes and hand-edited records, but a
+builder can register its own reviewer run (`run register --role reviewer`,
+then `run finish`) and it passes. CI never relies on it (see below).
 
 ## Answers and proposals
 
@@ -154,7 +160,10 @@ plan is ignored; a plan-only review is reported "untrusted
 authorization, `required`, `sources`, `protected_paths`) is a blocker.
 A rerun proves only that the change's own command exits 0 with the
 change's own test code; `protected_paths` plus a covering review is the
-guard against a change that edits its tests or shadows the runner. See
+guard against a change that edits its tests or shadows the runner, and
+that review must cover every path the rerun executes, not only the
+protected ones. Locally, review evidence is attestation-level (a builder
+can register its own reviewer run). See
 `quality-checks-design.md` for the trust boundary and the required
 repository settings (required status check, CODEOWNERS on
 `.jstack/quality.json` and workflows, jstack and policy run from the
