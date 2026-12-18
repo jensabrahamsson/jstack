@@ -1201,6 +1201,117 @@ def _project_run(record, moment, pid_alive=None, head_times=None, agy=None):
     }
 
 
+def _quality_mod():
+    try:
+        import quality
+        return quality
+    except Exception:
+        return None
+
+
+def _quality_entry(e, mandatory):
+    return {"check": _clean_str(e.get("check")), "kind": _clean_str(e.get("kind")),
+            "stage": _clean_str(e.get("stage")), "mandatory": mandatory,
+            "state": _clean_str(e.get("state")) or "blocked",
+            "reason": _clean_str(e.get("reason")) or ""}
+
+
+def _quality_review_info(task, check_id):
+    best = None
+    for rec in _as_list(task.get("quality_reviews")):
+        if isinstance(rec, dict) and rec.get("check_id") == check_id:
+            best = rec
+    return ({"sha": _clean_str(best.get("sha")), "runner": _clean_str(best.get("runner")),
+             "run_id": _clean_str(best.get("run_id"))} if best else None)
+
+
+def _next_step(entry):
+    state, cid = entry.get("state"), entry.get("check")
+    if entry.get("kind") == "review":
+        return {"missing": "run review %s" % cid,
+                "stale": "re-run review %s on the current revision" % cid}.get(
+                    state, "fix findings, then re-run review %s" % cid)
+    return {"missing": "run verification %s" % cid,
+            "stale": "re-run verification %s" % cid,
+            "untrusted": "re-run verification %s via the CLI" % cid}.get(
+                state, "repair the code, then re-run verification %s" % cid)
+
+
+def collect_quality(graph, repo):
+    """Read-only quality view built from the gate's own functions.
+
+    Returns None when there is no policy, so the snapshot of a project
+    without a policy is unchanged.
+    """
+    quality = _quality_mod()
+    if quality is None or not repo or not isinstance(graph, dict):
+        return None
+    try:
+        resolved = quality.resolve_policy(repo)
+        if resolved.get("state") == "absent":
+            return None
+        policy = resolved.get("policy")
+        out = {"policy_hash": _clean_str(resolved.get("hash")),
+               "policy_state": resolved.get("state"),
+               "candidate_sha": _clean_str(graph.get("candidate_sha")),
+               "candidate": None, "tasks": {}, "counts": {"blocked": 0}}
+        if resolved.get("state") != "ok" or not isinstance(policy, dict):
+            out["policy_errors"] = [str(e) for e in resolved.get("errors") or []][:5]
+            return out
+        sources = quality.source_hashes(repo, policy, "HEAD")
+        lookup = quality.registry_lookup(repo)
+        blocked = 0
+        cand_states = []
+        for task in _as_list(graph.get("tasks")):
+            if not isinstance(task, dict) or not task.get("id"):
+                continue
+            res = quality.evaluate_checks(graph, policy, resolved, task, repo=repo,
+                                          sources_now=sources, run_lookup=lookup)
+            by_id = {c.get("id"): c for c in quality.applicable_checks(graph, policy, task)}
+            checks = [_quality_entry(e, True) for e in res["blockers"] if e.get("check")]
+            checks += [_quality_entry(e, False) for e in res["advisory"]
+                       if e.get("kind") != "finding" and e.get("check")]
+            for cid in res["satisfied"]:
+                c = by_id.get(cid) or {}
+                checks.append(_quality_entry({"check": cid, "kind": c.get("kind"),
+                                              "stage": c.get("stage"), "state": "pass"},
+                                             bool(c.get("mandatory"))))
+            other = [_clean_str(e.get("reason")) for e in res["blockers"] if not e.get("check")]
+            for c in checks:
+                c["review"] = (_quality_review_info(task, c["check"])
+                               if c["kind"] == "review" else None)
+                if c["stage"] == "candidate":
+                    cand_states.append(c["state"])
+            bad = [c for c in checks if c["mandatory"] and c["state"] != "pass"]
+            rounds = task.get("review_rounds")
+            repair = task.get("repair") if isinstance(task.get("repair"), dict) else {}
+            attempts = [a for a in _as_list(repair.get("attempts")) if isinstance(a, dict)]
+            failed = sum(1 for v in _as_list(task.get("verifications"))
+                         if isinstance(v, dict) and v.get("result") == "fail")
+            if bad or other:
+                first = (bad[0]["check"] + ": " + bad[0]["reason"]) if bad else other[0]
+                why = "blocked because %s" % first
+                nxt = _next_step(bad[0]) if bad else "fix the policy or diff problem above"
+            else:
+                why, nxt = "no quality blocker", "none"
+            blocked += len(bad) + len(other)
+            out["tasks"][task["id"]] = {
+                "checks": checks, "other_blockers": other,
+                "failed_verifications": failed,
+                "review_rounds": rounds if isinstance(rounds, int) else 0,
+                "repair_attempts": len(attempts),
+                "summary": why, "next": nxt}
+        out["counts"] = {"blocked": blocked}
+        if cand_states:
+            out["candidate"] = {"pass": all(s == "pass" for s in cand_states),
+                                "states": sorted(set(cand_states))}
+        return out
+    except Exception as exc:
+        return {"policy_state": "error", "policy_errors": [str(exc)[:200]],
+                "tasks": {}, "counts": {"blocked": 0}, "candidate": None,
+                "candidate_sha": None}
+
+
 def _project_task(task, git_info):
     review = task.get("review") if isinstance(task.get("review"), dict) else None
     verifications = []
@@ -2151,6 +2262,9 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
                   + ([git_error] if git_error and git_error != "no git repo" else []),
         "sources": collector.source_ages(moment) if collector else {},
     }
+    quality_view = collect_quality(graph, repo)
+    if quality_view is not None:
+        snapshot["quality"] = quality_view
     snapshot["blockers"] = _blockers(tasks_proj, snapshot)
     snapshot["lamps"] = warning_lights(snapshot)
     return snapshot
@@ -2272,6 +2386,8 @@ def _overview_card(entry, snap):
         "done_tasks": sum(1 for t in tasks if t.get("status") == "done"),
         "total_tasks": len(tasks),
     }
+    if snap.get("quality"):
+        fields["counts"]["quality_blocked"] = (snap["quality"].get("counts") or {}).get("blocked", 0)
     fields["frontier"] = list(snap.get("frontier") or [])
     fields["next_tick_approx"] = (snap.get("heartbeat") or {}).get("next_tick_approx")
     return fields
@@ -2797,6 +2913,24 @@ function panelEvidence(p){
     (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Task</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ No evidence recorded yet.</div>') +
     '<h3 class="mt14">Flight recorder — timeline</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ No events in the snapshot.</span></li>')+"</ol></section>";
 }
+function panelQuality(p){
+  const q=p.quality;
+  if(!q) return "";
+  if(q.policy_state!=="ok") return '<section class="panel span12"><header><h2>Quality</h2><span class="src">quality policy</span></header><div class="notice">Quality policy state: '+esc(q.policy_state||"unknown")+" "+esc((q.policy_errors||[]).join("; "))+"</div></section>";
+  const lvl=s=>s==="pass"?"ok":(s==="fail"||s==="blocked")?"red":(s==="stale"||s==="missing"||s==="untrusted")?"amber":"unknown";
+  const rows=p.tasks.filter(t=>q.tasks[t.id]).map(t=>{
+    const x=q.tasks[t.id];
+    const cs=x.checks.map(c=>chip(lvl(c.state),c.check+" "+c.state+(c.mandatory?"":" (advisory)"))+(c.reason?' <span class="faint">'+esc(c.reason)+"</span>":"")+(c.review?' <span class="faint mono">reviewed '+esc(c.review.sha||"-")+" · runner "+esc(c.review.runner||"-")+" · run "+esc(c.review.run_id||"-")+"</span>":"")).join("<br>");
+    return '<tr class="clickable" data-task="'+esc(t.id)+'"><td><strong>'+esc(t.id)+"</strong></td><td>"+(cs||"no applicable checks")+"</td>" +
+      "<td>failed verifications "+x.failed_verifications+" · review rounds "+x.review_rounds+" · repair attempts "+x.repair_attempts+"</td>" +
+      "<td>"+esc(x.summary)+"<br>next: "+esc(x.next)+"</td></tr>";
+  }).join("");
+  const cand=q.candidate?chip(q.candidate.pass?"ok":"amber","candidate "+(q.candidate_sha||"-")+": candidate-stage checks "+(q.candidate.pass?"pass":q.candidate.states.join("/"))):chip("unknown","candidate "+(q.candidate_sha||"-")+": no candidate-stage checks");
+  const live=(p.runs||[]).filter(r=>r.liveness==="live").map(r=>"<li>"+esc(r.task||"-")+" "+esc(r.role||"-")+" · profile "+esc(r.profile||"-")+" · model "+esc(r.model_requested||"-")+" · effort "+esc(r.effort||"-")+"</li>").join("");
+  return '<section class="panel span12"><header><h2>Quality</h2><span class="src">quality policy · same checks as the gate</span></header>'+cand+
+    '<div class="tablewrap"><table><thead><tr><th>Task</th><th>Checks</th><th>Attempts</th><th>Blocked because / next</th></tr></thead><tbody>'+rows+"</tbody></table></div>"+
+    '<h3 class="mt12">Active agent runs</h3>'+(live?"<ul>"+live+"</ul>":'<p class="faint">No live runs.</p>')+"</section>";
+}
 function sourceAges(p){
   const s=p.sources||{}; const names={plan:"plan",registry:"registry",heartbeat:"heartbeat",git:"git",quota:"quota",agy:"agy"};
   return '<div class="srcages">'+Object.keys(names).map(k=>{ const e=s[k]||{};
@@ -2813,7 +2947,8 @@ function projectCards(p){
       : '<span class="card-row">'+chip("info", (card.counts.live_runs||0)+" live agents of "+(card.counts.total_runs||0))+
       chip(card.counts.blockers?"red":"ok", (card.counts.blockers||0)+" blockers")+
       chip(card.counts.open_questions?"amber":"ok", (card.counts.open_questions||0)+" unanswered questions")+
-      chip(card.counts.reserved?"amber":"unknown", (card.counts.reserved||0)+" reserved decisions")+"</span>" +
+      chip(card.counts.reserved?"amber":"unknown", (card.counts.reserved||0)+" reserved decisions")+
+      (card.counts.quality_blocked!=null?chip(card.counts.quality_blocked?"red":"ok", card.counts.quality_blocked+" quality blockers"):"")+"</span>" +
       '<span class="card-meta">Tasks done: '+esc(String(card.counts.done_tasks||0))+" of "+esc(String(card.counts.total_tasks||0))+" · frontier: "+esc((card.frontier||[]).join(", ")||"—")+"</span>" +
       '<span class="segs" aria-hidden="true">'+Array.from({length:10},(_,i)=>'<span class="seg'+(card.counts.total_tasks && i < Math.round(10*card.counts.done_tasks/card.counts.total_tasks)?" on":"")+'"></span>').join("")+"</span>" +
       '<span class="card-row"><span class="tag">autopilot: '+(card.next_tick_approx? "next tick ≈ "+fmtTime(card.next_tick_approx) : "unknown")+'</span><span class="tag">integration: '+esc(card.integration_branch||"unknown")+"</span></span>" +
@@ -2868,7 +3003,7 @@ function render(){
     '<div class="lamps" role="group" aria-label="Warning lamps">'+(p.lamps||[]).map(lampHtml).join("")+"</div>" +
     '<p class="faint">Hover over a lamp for its reason. Shape and level words always carry the meaning: ● GREEN, ▲ AMBER, ◆ RED, □ UNKNOWN. Unknown is grey — never zero and never green.</p>' +
     sourceAges(p) +
-    '<div class="grid">'+panelAutopilot(p)+panelBlockers(p)+panelGraph(p)+panelAgents(p)+panelGit(p)+panelQuota(p)+panelEvidence(p)+"</div>" +
+    '<div class="grid">'+panelAutopilot(p)+panelBlockers(p)+panelGraph(p)+panelAgents(p)+panelQuality(p)+panelGit(p)+panelQuota(p)+panelEvidence(p)+"</div>" +
     '<footer>Read-only cockpit for one project. The plan and the CLI gates decide status; the cockpit is never a second source of truth and can never move a task. Click tasks and agents for detail panels.</footer></main>';
   const rb=document.getElementById("refreshBtn");
   if(rb) rb.addEventListener("click", ()=>{ fetchSnapshot(true); });
