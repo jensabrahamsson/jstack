@@ -307,7 +307,9 @@ below coexist without contradicting each other:
   snapshot (`cockpit.py`), and the read-only MCP server over stdio
   (`mcp_server.py`, also `jstack mcp`). The core runs with no host
   installed at all: given a plan and a git repository it answers
-  `validate`, `status`, `run list`, `msg list`, `cockpit --html` and
+  `validate`, `status`, `run list`, `msg list`, `cockpit --html`,
+  `cockpit --open` (single-action browser open with verified reuse
+  of a running cockpit, 120 s default page refresh) and
   MCP reads from a plain Python 3.10+ interpreter (pinned by
   `delivery-graph/tests/test_plugin_core_boundary.py` with an empty
   temporary HOME and a PATH that contains no host binary). Its only

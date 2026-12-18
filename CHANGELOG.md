@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **`jstack cockpit --open` (single action), `--poll-seconds`, `--stop`.** "Show Cockpit" is now one command: reuse a running cockpit whose `/healthz` identity proves it serves the requested project (or a machine-wide server containing it), otherwise start a detached loopback server (port 7654 preferred, OS-allocated when occupied), open the browser after it responds, print the URL and exit. `--all --open` serves the overview; `--stop` signals only identity-proven recorded pids (`cockpit.json` state). Foreground `cockpit` without `--open` is unchanged, and static `--html` exports never poll or open a server.
+### Changed
+- **Cockpit page refresh: 120 s single source of truth.** `POLL_SECONDS` is now 120 (was 10) and the snapshot's `poll_seconds` — settable via `--poll-seconds` (validated; 300 for occasional monitoring) — drives the displayed interval and the browser timer in both views; the separate hard-coded `POLL_MS` is gone. Polling pauses while hidden and fetches once on return when stale/due (otherwise waits out the remainder), keeps one request in flight, restarts the countdown after a successful manual refresh, shows the last successful update time, and keeps last good data flagged stale after failures. Page cadence stays separate from the git/quota cache lifetimes.
+
 ## 1.1.0 - 2026-12-18
 
 ### Fixed

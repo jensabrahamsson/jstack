@@ -739,12 +739,24 @@ class TestCadence(CockpitCase):
             "git", "-C", self.tmp, "rev-parse", "--verify", "HEAD"), 1)
 
     def test_browser_poll_pauses_when_hidden(self):
-        """AC4 (client half): 10 s poll, hidden-tab pause, manual refresh."""
-        snap = {"project": {"name": "x"}, "tasks": [], "lamps": []}
+        """Poll: snapshot-driven interval, hidden-tab pause, manual refresh.
+
+        The page timer must read poll_seconds from the snapshot (the
+        single source of truth) with only the 120 s default as a
+        missing-value fallback; no second hard-coded interval."""
+        snap = {"project": {"name": "x"}, "tasks": [], "lamps": [],
+                "poll_seconds": 120}
         page = cockpit.render_html(snap)
         self.assertIn("document.hidden", page)
         self.assertIn("visibilitychange", page)
-        self.assertIn("10000", page)
+        self.assertIn("SNAPSHOT.poll_seconds", page)
+        self.assertNotIn("POLL_MS", page)
+        self.assertNotIn("10000", page)
+        # One request in flight; next poll scheduled after settle.
+        self.assertIn("fetchInFlight", page)
+        self.assertIn("schedulePoll(pollMs())", page)
+        # Returning to a fresh tab waits the remaining time.
+        self.assertIn("pollMs() - elapsed", page)
         self.assertIn("/api/snapshot.json", page)
         self.assertIn("refresh=1", page)
         self.assertIn("FÖRÅLDRAD", page)  # stale banner for failed polls
@@ -916,8 +928,11 @@ class TestHandlerLogic(CockpitCase):
 
     def test_serve_binds_literal_loopback_in_source(self):
         import inspect
-        for fn in (cockpit.serve, cockpit.make_server):
-            self.assertIn('"127.0.0.1"', inspect.getsource(fn))
+        for fn in (cockpit.serve, cockpit.make_server, cockpit._bind_server):
+            self.assertTrue(
+                '"127.0.0.1"' in inspect.getsource(fn)
+                or "_bind_server" in inspect.getsource(fn),
+                fn.__name__)
         source = pathlib.Path(SKILL, "cockpit.py").read_text(encoding="utf-8")
         self.assertNotIn('"0.0.0.0"', source)
         self.assertNotIn("'0.0.0.0'", source)
@@ -970,7 +985,10 @@ class TestServer(CockpitCase):
         self.assertEqual(resp.status, 404)
         resp, data = self.request("GET", "/healthz")
         self.assertEqual(resp.status, 200)
-        self.assertEqual(data.strip(), b"ok")
+        identity = json.loads(data.decode("utf-8"))
+        self.assertEqual(identity["service"], "jstack-cockpit")
+        self.assertEqual(identity["mode"], "single")
+        self.assertIn("plan_path", identity)
 
     def test_routes_headers_and_no_cors(self):
         resp, data = self.request("GET", "/")
@@ -1669,6 +1687,324 @@ class TestAgyObservedContext(CockpitCase):
             self.assertEqual(len(calls), 1)
             col.snapshot(refresh=True)
             self.assertEqual(len(calls), 2)
+
+
+class TestPollIntervalAndOpen(CockpitCase):
+    """Single-action open: poll interval, verified reuse, port
+    fallback, browser failure, stop. Fakes only: no fixed port, no
+    real browser, no real child process."""
+
+    def _identity(self, **kw):
+        base = {"ok": True, "service": "jstack-cockpit", "v": 1,
+                "mode": "single", "poll_seconds": 120, "pid": 4242,
+                "plan_path": None, "registry": None, "projects": []}
+        base.update(kw)
+        return base
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_page_script_is_syntactically_valid(self):
+        """The rendered page script must parse (a missing `+` in
+        the agents panel once made the whole script unparseable)."""
+        import subprocess as _sp
+        snap = {"project": {"name": "x"}, "tasks": [], "lamps": [],
+                "poll_seconds": 300, "generated_at": NOW.isoformat()}
+        page = cockpit.render_html(snap)
+        start = page.index("<script nonce=")
+        end = page.rindex("</script>")
+        script = page[page.index(">", start) + 1:end]
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", delete=False) as handle:
+            handle.write(script)
+            path = handle.name
+        self.addCleanup(os.unlink, path)
+        result = _sp.run([shutil.which("node"), "--check", path],
+                         capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def _run_page_harness(self, static, poll_seconds):
+        import subprocess as _sp
+        plan = write_plan(self.tmp, make_graph(task("T1", status="ready")))
+        snap = self.collector(plan, poll_seconds=poll_seconds).snapshot()
+        page = cockpit.render_html(snap, static=static)
+        start = page.index("<script nonce=")
+        end = page.rindex("</script>")
+        script = page[page.index(">", start) + 1:end]
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", delete=False) as handle:
+            handle.write(script)
+            path = handle.name
+        self.addCleanup(os.unlink, path)
+        harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "cockpit_page_harness.js")
+        result = _sp.run([shutil.which("node"), harness, path,
+                          "1" if static else "0", str(poll_seconds)],
+                         capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_page_refresh_behavior_120(self):
+        self._run_page_harness(False, 120)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_page_refresh_behavior_300(self):
+        self._run_page_harness(False, 300)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_static_export_never_polls(self):
+        self._run_page_harness(True, 120)
+
+    def test_ensure_terminates_child_when_wait_fails(self):
+        plan = write_plan(self.tmp, make_graph(task("T1")))
+        calls = []
+
+        class FakeProc:
+            pid = 6161
+
+            def terminate(self):
+                calls.append("terminate")
+
+            def wait(self, timeout=None):
+                calls.append(("wait", timeout))
+                raise RuntimeError("still running")
+
+            def kill(self):
+                calls.append("kill")
+
+        def fake_wait(pid, home=None, fetch_fn=None):
+            raise TimeoutError("never answered")
+
+        cockpit._save_state([{"pid": 6161, "port": 1}, {"pid": 7, "port": 2}],
+                            home=self.home)
+        with self.assertRaises(TimeoutError):
+            cockpit.ensure_cockpit_open(
+                plan_path=plan, home=self.home, fetch_fn=lambda p: None,
+                spawn_fn=lambda **kw: FakeProc(), wait_fn=fake_wait)
+        self.assertEqual(calls, ["terminate", ("wait", 2), "kill"])
+        pids = [e["pid"] for e in cockpit._load_state(home=self.home)["servers"]]
+        self.assertEqual(pids, [7])
+
+    def test_poll_defaults_and_validation(self):
+        graph = make_graph(task("T1", status="ready"))
+        plan = write_plan(self.tmp, graph)
+        snap = self.collector(plan).snapshot()
+        self.assertEqual(snap["poll_seconds"], 120)
+        snap300 = self.collector(plan, poll_seconds=300).snapshot()
+        self.assertEqual(snap300["poll_seconds"], 300)
+        # Git/quota lifetimes stay separate from the poll cadence.
+        self.assertEqual(snap300["git_ttl_seconds"], cockpit.GIT_TTL_SECONDS)
+        self.assertEqual(snap300["quota_ttl_seconds"],
+                         cockpit.QUOTA_TTL_SECONDS)
+        for bad in (0, -1, 86401, 1.5, "120", None, True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                cockpit.validate_poll_seconds(bad)
+        with self.assertRaises(ValueError):
+            cockpit.Collector(plan, poll_seconds=0)
+
+    def test_poll_agrees_across_modes_and_page(self):
+        graph = make_graph(task("T1", status="ready"))
+        plan = write_plan(self.tmp, graph)
+        multi = cockpit.MultiCollector(
+            registry=os.path.join(self.tmp, "no-projects.json"),
+            home=self.home, runner=self.runner, now=self.clock,
+            poll_seconds=300)
+        self.assertEqual(multi.overview()["poll_seconds"], 300)
+        broken = cockpit._broken_project_snapshot(
+            {"id": "x-1", "name": "x"}, {}, NOW, poll_seconds=300)
+        self.assertEqual(broken["poll_seconds"], 300)
+        page = cockpit.render_html({"poll_seconds": 300, "tasks": [],
+                                    "lamps": [], "project": {"name": "x"}})
+        self.assertIn('"poll_seconds":300', page)
+        self.assertIn("SNAPSHOT.poll_seconds", page)
+        static = cockpit.render_html({"poll_seconds": 300}, static=True)
+        self.assertIn("const STATIC_EXPORT = true", static)
+
+    def test_cli_poll_validation(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                jc.main(["cockpit", "--poll-seconds", "0"])
+        self.assertEqual(caught.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                jc.main(["cockpit", "--poll-seconds", "abc"])
+
+    def test_reuse_suffix_identity_rules(self):
+        plan = os.path.join(self.tmp, "PLAN.md")
+        other = os.path.join(self.tmp, "other", "PLAN.md")
+        single = self._identity(plan_path=os.path.realpath(plan))
+        self.assertEqual(cockpit.reuse_suffix(single, plan_path=plan), "/")
+        self.assertIsNone(cockpit.reuse_suffix(single, plan_path=other))
+        self.assertIsNone(cockpit.reuse_suffix(single, all_mode=True,
+                                               registry_path="/tmp/r.json"))
+        registry = os.path.join(self.tmp, "projects.json")
+        multi = self._identity(
+            mode="multi", registry=os.path.realpath(registry),
+            projects=[{"id": "demo-1a2b3c4d",
+                       "plan_path": os.path.realpath(plan)}])
+        self.assertEqual(cockpit.reuse_suffix(multi, plan_path=plan),
+                         "/p/demo-1a2b3c4d/")
+        self.assertIsNone(cockpit.reuse_suffix(multi, plan_path=other))
+        self.assertEqual(cockpit.reuse_suffix(
+            multi, all_mode=True, registry_path=registry), "/")
+        self.assertIsNone(cockpit.reuse_suffix(
+            multi, all_mode=True, registry_path="/tmp/elsewhere.json"))
+        self.assertIsNone(cockpit.reuse_suffix(
+            {"service": "something-else"}, plan_path=plan))
+        self.assertIsNone(cockpit.reuse_suffix(None, plan_path=plan))
+
+    def test_healthz_identity_json_via_handler(self):
+        handler_cls = cockpit.make_handler(
+            lambda refresh=False: {"v": 1},
+            identity_fn=lambda: self._identity(
+                plan_path="/tmp/demo/PLAN.md", poll_seconds=300))
+        raw = (b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+               b"Connection: close\r\n\r\n")
+        sock = _FakeSock(raw)
+        handler_cls(sock, ("127.0.0.1", 54321), _StubServer())
+        body = sock._out.getvalue().decode("utf-8")
+        self.assertIn('"service": "jstack-cockpit"', body)
+        self.assertIn('"poll_seconds": 300', body)
+
+    def test_ensure_reuses_without_spawning(self):
+        plan = write_plan(self.tmp, make_graph(task("T1")))
+        ident = self._identity(plan_path=os.path.realpath(plan))
+        spawns = []
+
+        def fake_spawn(**kw):
+            spawns.append(kw)
+            raise AssertionError("must not spawn when reusing")
+
+        result = cockpit.ensure_cockpit_open(
+            plan_path=plan, home=self.home,
+            fetch_fn=lambda port: ident if port == 7654 else None,
+            spawn_fn=fake_spawn, poll_seconds=300)
+        self.assertTrue(result["reused"])
+        self.assertEqual(result["url"], "http://127.0.0.1:7654/")
+        self.assertEqual(result["pid"], 4242)
+        self.assertEqual(result["poll_seconds"], 120)  # server's own
+        self.assertEqual(spawns, [])
+
+    def test_ensure_spawns_once_then_reuses(self):
+        plan = write_plan(self.tmp, make_graph(task("T1")))
+        state = {"ident": None}
+        spawns = []
+
+        class FakeProc:
+            pid = 5151
+
+        def fake_fetch(port):
+            return state["ident"]
+
+        def fake_spawn(**kw):
+            spawns.append(kw)
+            state["ident"] = self._identity(
+                pid=5151, plan_path=os.path.realpath(plan))
+            return FakeProc()
+
+        def fake_wait(pid, home=None, fetch_fn=None):
+            return 50123, state["ident"]
+
+        first = cockpit.ensure_cockpit_open(
+            plan_path=plan, home=self.home, fetch_fn=fake_fetch,
+            spawn_fn=fake_spawn, wait_fn=fake_wait)
+        self.assertFalse(first["reused"])
+        self.assertEqual(first["url"], "http://127.0.0.1:50123/")
+        second = cockpit.ensure_cockpit_open(
+            plan_path=plan, home=self.home, fetch_fn=fake_fetch,
+            spawn_fn=fake_spawn, wait_fn=fake_wait)
+        self.assertTrue(second["reused"])
+        self.assertEqual(len(spawns), 1)
+        self.assertEqual(spawns[0]["poll_seconds"], 120)
+
+    def test_bind_fallback_leaves_other_service_alone(self):
+        handler = cockpit.make_handler(lambda refresh=False: {"v": 1})
+        try:
+            first = cockpit._bind_server(0, handler)
+        except PermissionError:
+            self.skipTest("loopback bind not permitted in this environment")
+        self.addCleanup(first.server_close)
+        taken = first.server_address[1]
+        with self.assertRaises(OSError):
+            cockpit._bind_server(taken, handler)
+        second = cockpit._bind_server(taken, handler,
+                                      fallback_ephemeral=True)
+        self.addCleanup(second.server_close)
+        self.assertNotEqual(second.server_address[1], taken)
+        self.assertEqual(second.server_address[0], "127.0.0.1")
+
+    def test_browser_launch_failure_is_reported_not_fatal(self):
+        def boom(url):
+            raise RuntimeError("no browser here")
+
+        launched, error = cockpit._open_in_browser("http://127.0.0.1:7654/",
+                                                   opener=boom)
+        self.assertFalse(launched)
+        self.assertIn("no browser here", error)
+        launched, _error = cockpit._open_in_browser(
+            "http://127.0.0.1:7654/", opener=lambda url: False)
+        self.assertFalse(launched)
+        opened = []
+        launched, _error = cockpit._open_in_browser(
+            "http://127.0.0.1:7654/",
+            opener=lambda url: opened.append(url) or True)
+        self.assertTrue(launched)
+        self.assertEqual(opened, ["http://127.0.0.1:7654/"])
+
+    def test_dispatch_open_prints_url_before_browser(self):
+        plan = write_plan(self.tmp, make_graph(task("T1")))
+        args = type("A", (), {
+            "all": False, "registry": None, "html": None, "open": True,
+            "stop": False, "port": 7654, "poll_seconds": 300,
+            "runs_dir": None, "ephemeral_fallback": False,
+        })()
+        fake_result = {"url": "http://127.0.0.1:7654/", "port": 7654,
+                       "suffix": "/", "reused": False, "pid": 5151,
+                       "poll_seconds": 300}
+        out = io.StringIO()
+        with mock.patch.object(cockpit, "ensure_cockpit_open",
+                               return_value=fake_result) as ensure, \
+                mock.patch.object(cockpit, "_open_in_browser",
+                                  return_value=(False, "boom")), \
+                contextlib.redirect_stdout(out):
+            rc = cockpit.dispatch_cockpit(args, plan, self.repo)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("http://127.0.0.1:7654/", text)
+        self.assertIn("warning", text)
+        self.assertEqual(ensure.call_args.kwargs["poll_seconds"], 300)
+
+    def test_stop_proves_identity_before_signalling(self):
+        entries = [
+            {"pid": 111, "pid_start": "start-a", "port": 7654},
+            {"pid": 222, "pid_start": "start-b", "port": 7655},
+            {"pid": 333, "pid_start": "start-c", "port": 7656},
+        ]
+        cockpit._save_state(entries, home=self.home)
+        killed = []
+        result = cockpit.stop_cockpits(
+            home=self.home,
+            pid_alive_fn=lambda pid: pid != 333,
+            process_start_fn=lambda pid: "start-a" if pid == 111 else "moved",
+            fetch_fn=lambda port: self._identity(pid=222) if port == 7655 else None,
+            kill_fn=lambda pid, sig: killed.append(pid))
+        self.assertEqual(sorted(killed), [111, 222])
+        self.assertEqual([e["pid"] for e in result["stopped"]], [111, 222])
+        self.assertEqual([e["pid"] for e in result["pruned"]], [333])
+        self.assertEqual(result["refused"], [])
+        self.assertEqual(cockpit._load_state(home=self.home)["servers"], [])
+
+    def test_stop_refuses_unproven_live_pid(self):
+        cockpit._save_state(
+            [{"pid": 999, "pid_start": "recorded", "port": 7654}],
+            home=self.home)
+        killed = []
+        result = cockpit.stop_cockpits(
+            home=self.home, pid_alive_fn=lambda pid: True,
+            process_start_fn=lambda pid: "different",
+            fetch_fn=lambda port: None,
+            kill_fn=lambda pid, sig: killed.append(pid))
+        self.assertEqual(killed, [])
+        self.assertEqual([e["pid"] for e in result["refused"]], [999])
 
 
 if __name__ == "__main__":

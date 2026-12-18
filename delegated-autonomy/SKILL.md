@@ -453,6 +453,12 @@ You coordinate. Builders and reviewers do focused work.
   that began before its start is recorded with `jstack start --adopt`;
   `jstack dispatch --dry-run` prints the start, agent and lock commands
   for every ready task without running them.
+- **"Show Cockpit" is one action.** Run `<skill dir>/delivery-graph/jstack
+  cockpit --open` (or `--all --open` for "Show all projects") and give the
+  operator the printed URL; the command reuses a verified running cockpit
+  or starts a detached one and exits, so you stay available. Never
+  register a project or start an agent merely to display the cockpit.
+  Stop it with `cockpit --stop`. Details: delivery-graph, Cockpit.
 - **Assume other sessions share the machine and the repository.** Do
   multi-step work in your own worktree, not the main checkout. Run
   `git branch --show-current` right before every commit, stage explicit
