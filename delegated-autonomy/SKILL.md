@@ -453,6 +453,24 @@ You coordinate. Builders and reviewers do focused work.
   that began before its start is recorded with `jstack start --adopt`;
   `jstack dispatch --dry-run` prints the start, agent and lock commands
   for every ready task without running them.
+- **Quality policy and preflight (when the project opts in).** If the
+  repo has `.jstack/quality.json`, run `jstack quality preflight` before
+  the first dispatch and show the operator the resolved goal, applicable
+  checks, authorized vs blocked work and open questions. Ask only
+  unresolved questions, with a recommendation; bind answers with
+  `jstack quality answer` so resume never re-asks. Required questions
+  block only their dependent tasks — keep independent tasks moving.
+  Optional suggestions never stall an authorized unattended run, and
+  non-interactive/CI runs never wait for input. A run-scoped check added
+  at the operator's request goes through `jstack quality add-run-check`
+  (plan only); ask whether it should also become a proposed policy
+  change, and never persist that silently. For mandatory review skills,
+  invoke the reviewer through the existing agent profiles and record
+  its structured result with `jstack quality record-review`; a skill
+  merely declared on a run record, or a reviewer that merely exited, is
+  not a pass. Feed blocking findings into the bounded repair loop and
+  re-run affected checks after corrections. Before landing, `jstack
+  quality gate` must pass at the combined candidate.
 - **Assume other sessions share the machine and the repository.** Do
   multi-step work in your own worktree, not the main checkout. Run
   `git branch --show-current` right before every commit, stage explicit

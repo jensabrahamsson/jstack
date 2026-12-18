@@ -360,6 +360,7 @@ its own version, and whether it is core or a vendor adapter.
 | message queue | messages.py | 1 | core |
 | machine lock | machinelock.py | 1 | core |
 | cockpit | cockpit.py | 1.1.0 | core |
+| quality policy | quality.py | 1 | core |
 | mcp server | mcp_server.py | 1.1.0 | core |
 | mcp protocol | mcp_server.py | 2024-11-05 | core |
 | agent profiles | agents.py | unversioned | adapter |
@@ -383,6 +384,24 @@ them. Adding a host means adding or reusing an adapter row here, not
 changing a core row.
 
 ---
+
+### Project quality checks (optional)
+
+Projects can opt in with a version-controlled `.jstack/quality.json`
+policy (schema: `delivery-graph/reference/quality-policy.schema.md`;
+complete fictional example: `delivery-graph/examples/md-table/`).
+jstack then shows a preflight summary and open questions before the
+first dispatch, runs mandatory deterministic checks through
+`run-verification --check-id`, requires completed structured results
+from independent reviewers (`quality record-review` — a declared skill
+is never a pass), and enforces bound evidence (revision, policy hash,
+skill version, criteria) at review, integration, candidate and landing
+transitions. `jstack quality gate` is the CI form: exit 1 with
+machine-readable blockers, `--base` detection of policy weakening, and
+optional `--rerun-commands`. Projects without a policy behave exactly
+as before. CI must rerun deterministic commands itself and repository
+settings must require the gate on the protected branch; see the schema
+doc for the trust boundary.
 
 ## Works well with
 
