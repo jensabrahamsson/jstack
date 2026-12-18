@@ -3180,13 +3180,15 @@ def main(argv=None):
         except (TypeError, ValueError):
             raise argparse.ArgumentTypeError(
                 "poll seconds must be an integer number of seconds")
-        if not 1 <= seconds <= 86400:
-            raise argparse.ArgumentTypeError(
-                "poll seconds must be between 1 and 86400")
+        import cockpit  # lazy, like dispatch_cockpit
+        try:
+            cockpit.validate_poll_seconds(seconds)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc))
         return seconds
-    cockpit_p.add_argument("--poll-seconds", type=_poll_seconds_arg, default=120,
+    cockpit_p.add_argument("--poll-seconds", type=_poll_seconds_arg, default=None,
                            help="browser refresh interval in seconds "
-                                "(default 120; 300 for occasional monitoring). "
+                                "(default 120, the cockpit constant; 300 for occasional monitoring). "
                                 "Page cadence only: never forces the git or "
                                 "quota cache lifetimes")
     cockpit_p.add_argument("--open", action="store_true",

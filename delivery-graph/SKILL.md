@@ -134,7 +134,7 @@ from the repo root).
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
 | `jstack msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
 | `jstack agent argv\|profiles` | Agent profiles (below): compile one profile+vendor pair to its exact argv, or refuse it with exit 1. Writes nothing, never touches the plan, starts no agent |
-| `jstack cockpit [--port 7654] [--runs-dir DIR] [--poll-seconds 120\|300]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and writes nothing |
+| `jstack cockpit [--port 7654] [--runs-dir DIR] [--poll-seconds 120\|300]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and never writes the plan; the only file it writes is its own state record `~/.local/share/jstack/cockpit.json` (pid/port, so `--open` and `--stop` can find it) |
 | `jstack cockpit --open [--poll-seconds 300]` | Single action (below): reuse a verified running cockpit for this project or start a detached loopback server, open the browser once it responds, print the URL and exit. Serves this project's plan only; registers nothing, starts no agent, writes no plan |
 | `jstack cockpit --all --open` | Same single action for the machine-wide overview of every registered project |
 | `jstack cockpit --stop` | Stop cockpit servers recorded in `~/.local/share/jstack/cockpit.json` (only identity-proven pids are signalled) and exit |
@@ -145,7 +145,7 @@ from the repo root).
 | `jstack lock acquire [--project NAME] (--run-id ID \| --pid N) [--pid-start TEXT] [--label TEXT] [--timeout SECONDS]` | Take the machine-wide heavy-work lock (below): one heavy job per machine, not per repo. Needs a run id or a pid so it can be released later. Waits up to `--timeout` (finite seconds only), then refuses with exit 1 naming the holder |
 | `jstack lock show [--json]` | Show the current lock holder and its honest liveness (`live`/`dead`/`unknown`/`corrupt`); read-only, creates nothing |
 | `jstack lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; for a pid-only holder the recorded start time must match: given with `--pid-start`, or, when omitted, probed from the live `--pid` (so a holder that let acquire probe its start can release by pid alone while alive). A dead or reused pid, or a wrong identity, exits 1 with a hint and removes nothing. The lock directory defaults to `~/.local/share/jstack`; `JSTACK_LOCK_DIR` (or `--lock-dir`) points every party, including sandboxed builders that cannot write under `~/.local`, at one shared writable directory |
-| `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit ever writes |
+| `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit writes besides its `cockpit.json` state record |
 | `jstack mcp [--role R]` | Read-only MCP server over stdio (below): hand-written JSON-RPC 2.0, standard library only, no network transport. Exposes only the read tools, at every role; the heartbeat never uses it |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
@@ -345,7 +345,7 @@ and never shows brief, report, log or `last-run.out` contents.
 **"Show Cockpit" in one action.** When the operator says "Show
 Cockpit" (or "Show all projects"), run exactly one command with the
 real jstack executable — `<skill dir>/delivery-graph/jstack` (the
-macOS `jstack` on `PATH` is an unrelated Java tool; never rely on
+JDK's `jstack` on `PATH` is an unrelated Java tool; never rely on
 bare `jstack` resolution): `cockpit --open` for the current project
 (the plan `--plan` discovery already selects, default `PLAN.md` in
 the working directory), `cockpit --all --open` for the overview,
@@ -365,7 +365,12 @@ project, start an agent, dispatch work or modify a delivery graph
 merely to display it: `--open` does none of those. Stop the server
 with `<skill dir>/delivery-graph/jstack cockpit --stop` (only
 identity-proven pids are signalled). Without `--open`, `jstack
-cockpit` keeps its foreground behavior unchanged.
+cockpit` keeps its foreground behavior unchanged. Detached-server
+management (`--open` starting a server, `--stop`) is POSIX-only
+(macOS and Linux); on Windows use the foreground `jstack cockpit`.
+When `--open` reuses a server whose interval differs from
+`--poll-seconds`, it prints a note: stop it with `--stop` and
+reopen to change the interval.
 
 Refresh is tiered: the browser polls every 120 seconds by default
 (`--poll-seconds`, validated; 300 for occasional monitoring) and

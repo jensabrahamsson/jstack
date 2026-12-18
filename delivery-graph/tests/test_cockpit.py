@@ -1721,6 +1721,69 @@ class TestPollIntervalAndOpen(CockpitCase):
                          capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def _run_page_harness(self, static, poll_seconds):
+        import subprocess as _sp
+        plan = write_plan(self.tmp, make_graph(task("T1", status="ready")))
+        snap = self.collector(plan, poll_seconds=poll_seconds).snapshot()
+        page = cockpit.render_html(snap, static=static)
+        start = page.index("<script nonce=")
+        end = page.rindex("</script>")
+        script = page[page.index(">", start) + 1:end]
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", delete=False) as handle:
+            handle.write(script)
+            path = handle.name
+        self.addCleanup(os.unlink, path)
+        harness = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "cockpit_page_harness.js")
+        result = _sp.run([shutil.which("node"), harness, path,
+                          "1" if static else "0", str(poll_seconds)],
+                         capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0,
+                         result.stdout + result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_page_refresh_behavior_120(self):
+        self._run_page_harness(False, 120)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_page_refresh_behavior_300(self):
+        self._run_page_harness(False, 300)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_static_export_never_polls(self):
+        self._run_page_harness(True, 120)
+
+    def test_ensure_terminates_child_when_wait_fails(self):
+        plan = write_plan(self.tmp, make_graph(task("T1")))
+        calls = []
+
+        class FakeProc:
+            pid = 6161
+
+            def terminate(self):
+                calls.append("terminate")
+
+            def wait(self, timeout=None):
+                calls.append(("wait", timeout))
+                raise RuntimeError("still running")
+
+            def kill(self):
+                calls.append("kill")
+
+        def fake_wait(pid, home=None, fetch_fn=None):
+            raise TimeoutError("never answered")
+
+        cockpit._save_state([{"pid": 6161, "port": 1}, {"pid": 7, "port": 2}],
+                            home=self.home)
+        with self.assertRaises(TimeoutError):
+            cockpit.ensure_cockpit_open(
+                plan_path=plan, home=self.home, fetch_fn=lambda p: None,
+                spawn_fn=lambda **kw: FakeProc(), wait_fn=fake_wait)
+        self.assertEqual(calls, ["terminate", ("wait", 2), "kill"])
+        pids = [e["pid"] for e in cockpit._load_state(home=self.home)["servers"]]
+        self.assertEqual(pids, [7])
+
     def test_poll_defaults_and_validation(self):
         graph = make_graph(task("T1", status="ready"))
         plan = write_plan(self.tmp, graph)

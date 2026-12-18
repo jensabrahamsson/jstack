@@ -2828,7 +2828,7 @@ function renderOverview(p){
     '<span class="crumbs">Flygledning — alla projekt</span>' +
     '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
     '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
-    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||120)+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
+    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+p.poll_seconds+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
     "</span></div></div>" +
     '<main class="wrap">' +
     '<div class="pagehead"><h1>Flygledning — alla jstack-projekt på maskinen</h1></div>' +
@@ -2856,7 +2856,7 @@ function render(){
     '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' + crumbs +
     '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
     '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
-    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||120)+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
+    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+p.poll_seconds+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
     "</span></div></div>" +
     '<main class="wrap">' +
     '<div class="pagehead"><h1>'+esc(proj.name||"projekt")+"</h1>" +
@@ -2969,7 +2969,8 @@ setInterval(()=>{ if(snapshotStale) return; document.querySelectorAll(".runtime[
 let pollTimer = null;
 let fetchInFlight = null;
 let lastOkClientMs = Date.now();
-function pollMs(){ const s = SNAPSHOT && Number(SNAPSHOT.poll_seconds); return (Number.isFinite(s) && s > 0 ? s : 120) * 1000; }
+function pollMs(){ return Number(SNAPSHOT.poll_seconds) * 1000; }
+let manualQueued = false;
 function schedulePoll(delay){
   if(STATIC_EXPORT) return;
   if(pollTimer !== null) clearTimeout(pollTimer);
@@ -2978,7 +2979,7 @@ function schedulePoll(delay){
 }
 async function fetchSnapshot(manual){
   if(STATIC_EXPORT) return;
-  if(fetchInFlight) return fetchInFlight;
+  if(fetchInFlight){ if(manual) manualQueued = true; return fetchInFlight; }
   fetchInFlight = (async ()=>{
     try{
       const res = await fetch(SNAPSHOT_URL + (manual? "?refresh=1" : ""), {headers:{"Accept":"application/json"}});
@@ -2989,6 +2990,7 @@ async function fetchSnapshot(manual){
       snapshotStale = true;
       const st=document.getElementById("stale"); if(st){ st.classList.add("show"); }
     } finally { fetchInFlight = null; }
+    if(manualQueued){ manualQueued = false; return fetchSnapshot(true); }
     schedulePoll(pollMs());
   })();
   return fetchInFlight;
@@ -2998,7 +3000,7 @@ document.addEventListener("visibilitychange", ()=>{
   if(document.hidden){ if(pollTimer !== null){ clearTimeout(pollTimer); pollTimer = null; } return; }
   if(fetchInFlight) return;
   const elapsed = Date.now() - lastOkClientMs;
-  if(elapsed >= pollMs()) fetchSnapshot(false); else schedulePoll(pollMs() - elapsed);
+  if(snapshotStale || elapsed >= pollMs()) fetchSnapshot(false); else schedulePoll(pollMs() - elapsed);
 });
 render();
 if(!STATIC_EXPORT) schedulePoll(pollMs());
@@ -3181,7 +3183,7 @@ def make_handler(snapshot_fn, overview_fn=None, project_fn=None,
                 return
             parsed = urlparse(self.path)
             path = parsed.path
-            if path == "/healthz" or path == "/api/identity.json":
+            if path == "/healthz":
                 if identity_fn is not None:
                     try:
                         identity = identity_fn()
@@ -3690,6 +3692,25 @@ def _wait_for_child(pid, home=None, timeout=5.0, fetch_fn=None,
         sleep_fn(0.05)
 
 
+def _abandon_child(proc, home=None):
+    """Terminate a spawned child that never became ready (terminate,
+    wait 2 s, kill) and drop its state entry."""
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+    except Exception:
+        pass
+    try:
+        servers = [e for e in _load_state(home=home)["servers"]
+                   if e.get("pid") != proc.pid]
+        _save_state(servers, home=home)
+    except Exception:
+        pass
+
+
 def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
                         runs_dir=None, repo=None, port=DEFAULT_PORT,
                         poll_seconds=POLL_SECONDS, home=None,
@@ -3711,6 +3732,10 @@ def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
             preferred_port=port)
         if existing is not None:
             found_port, suffix, identity = existing
+            have = identity.get("poll_seconds")
+            if have and have != poll_seconds:
+                print("note: existing cockpit polls every %s s; stop it "
+                      "with --stop and reopen to change" % have)
             return {
                 "url": "http://127.0.0.1:%d%s" % (found_port, suffix),
                 "port": found_port, "suffix": suffix, "reused": True,
@@ -3725,8 +3750,9 @@ def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
         wait = wait_fn or _wait_for_child
         try:
             actual_port, identity = wait(proc.pid, home=home, fetch_fn=fetch)
-        except TypeError:
-            actual_port, identity = wait(proc.pid)
+        except BaseException:
+            _abandon_child(proc, home=home)
+            raise
         suffix = reuse_suffix(identity, all_mode=all_mode,
                               plan_path=plan_path,
                               registry_path=registry_path)
