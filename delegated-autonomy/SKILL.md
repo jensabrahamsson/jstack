@@ -97,7 +97,7 @@ since replaced.
 
 - The log and the latest operator decisions win over the heartbeat text.
   Follow the current plan, and mention once that the prompt is stale.
-- Each durable heartbeat (1.0) runs one cheap local check (plan, log, git
+- Each durable heartbeat runs one cheap local check (plan, log, git
   and worktree state) and records findings; it does not advance work or run
   network/production checks. (A short, actively supervised session-scoped
   check-in may start the next *planned* step when due, but never starts
@@ -116,12 +116,12 @@ since replaced.
   `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--log LOG] [--caffeinate] [--allow-unenforced-sandbox] [--dry-run]`.
   Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`
   (plus `run`, called by the wrapper).
-- **A 1.0 heartbeat observes and records only.** It cannot advance work: no
+- **A durable heartbeat observes and records only.** It cannot advance work: no
   commits, tests, builds, agents, network or production checks. Findings land
   as an uncommitted edit to the log (never the plan), which the next coordinator session
   reviews and commits (edits pile up in the worktree between sessions; the
   session lock keeps ticks away while you work). An "advance work" mode is a
-  possible future opt-in, not in 1.0. Production checks belong in
+  possible future opt-in, not in this release. Production checks belong in
   server-side timers.
 - **What the heartbeat agent may do.** Claude runs with
   `--permission-mode dontAsk`, `--setting-sources user` (repo
@@ -230,7 +230,9 @@ block (section 1) and the requirements, and get the operator's
 confirmation before the first delegation. If the project already has a
 plan, map the roles to its files instead (below) and add only the graph
 with `init --add-graph`. Details and flags: "REQUIREMENTS.md, PLAN.md and
-LOG.md" below.
+LOG.md" below. In this skill `jstack` means
+`<jstack>/delivery-graph/jstack`, where `<jstack>` is your jstack clone (for
+example `~/jstack`); a bare `jstack` on `PATH` can be the JDK's Java tool.
 
 Chat history is not memory. Keep it on disk:
 
@@ -335,7 +337,7 @@ the code history: in an untracked or ignored ops folder, or on a
 dedicated branch. At the repo root, every event becomes a commit, every
 builder branch carries a stale copy, and worktrees conflict over them.
 `jstack --plan ops/PLAN.md init [--until <ISO time with TZ>]
-[--delivery-boundary <text>] [--heartbeat 30m]` creates all three from
+[--delivery-boundary <text>] [--heartbeat 30m]` (the heartbeat needs `--until`) creates all three from
 the templates in one step (empty graph, mandate window and graph
 `mandate` object filled from the flags, first log line), never
 overwrites an existing file, warns when the plan or log is not
@@ -453,12 +455,16 @@ You coordinate. Builders and reviewers do focused work.
   that began before its start is recorded with `jstack start --adopt`;
   `jstack dispatch --dry-run` prints the start, agent and lock commands
   for every ready task without running them.
-- **"Show Cockpit" is one action.** Run `<skill dir>/delivery-graph/jstack
-  cockpit --open` (or `--all --open` for "Show all projects") and give the
-  operator the printed URL; the command reuses a verified running cockpit
-  or starts a detached one and exits, so you stay available. Never
-  register a project or start an agent merely to display the cockpit.
-  Stop it with `cockpit --stop`. Details: delivery-graph, Cockpit.
+- **"Show Cockpit" is one action.** Run the real executable
+  `delivery-graph/jstack cockpit --open` (from the jstack clone, or
+  `~/.claude/skills/delivery-graph/jstack` when linked; never a bare
+  `jstack`, which may be the JDK's tool), or `cockpit --all --open` for
+  "Show all projects". Give the operator the printed URL. The command
+  reuses a verified running cockpit or starts a detached, read-only one,
+  then exits, so you stay available. Never register a project, start an
+  agent or change a plan merely to display the cockpit. Stop it with
+  `cockpit --stop`. Detached mode is POSIX-only. For a static file instead of
+  a server, `cockpit --html FILE`. Details: delivery-graph, Cockpit.
 - **Assume other sessions share the machine and the repository.** Do
   multi-step work in your own worktree, not the main checkout. Run
   `git branch --show-current` right before every commit, stage explicit

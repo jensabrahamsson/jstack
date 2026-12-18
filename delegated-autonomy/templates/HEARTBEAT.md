@@ -12,12 +12,12 @@ the durable heartbeat. Run `jstack session start` while you work
 interactively (again to refresh it, `jstack session stop` when done) so
 ticks skip instead of colliding.
 
-A durable tick (1.0) is **observe and record only**. It reads local state,
+A durable tick is **observe and record only**. It reads local state,
 checks what it can without network, and records findings in the log only
 as an uncommitted edit that the next coordinator session reviews and commits.
 It cannot commit, run tests, start builds or agents, reach the network or
 check production, and must not claim to. Advancing work on its own is a
-possible future opt-in, not part of 1.0; production checks belong in
+possible future opt-in, not part of this release; production checks belong in
 server-side timers.
 
 ```

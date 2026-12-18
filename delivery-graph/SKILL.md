@@ -113,10 +113,13 @@ or via the `jstack` entry script next to it (`--plan` defaults to
 Tests: `python3 -m unittest discover -s <skill>/tests` (or `./run_tests.sh`
 from the repo root).
 
+In the examples below, `jstack` means the entry script `delivery-graph/jstack` in the jstack clone (or `~/.claude/skills/delivery-graph/jstack` when linked). A bare `jstack` on `PATH` can be the JDK's unrelated Java tool.
+
 | Command | What it enforces |
 |---|---|
 | `jstack init [--log F] [--requirements F] [--title T] [--until ISO] [--delivery-boundary TEXT] [--add-graph] [--heartbeat EVERY [--agent A] [--caffeinate]] [--dry-run]` | One-step setup from the delegated-autonomy templates (they must sit next to this skill): `--plan` from `templates/PLAN.md` with an empty graph (the template's example tasks removed), the generated view and, with `--until`, the mandate window line and a graph `mandate` object (`until`, optional `delivery_boundary`, `advance_allowed: false`); the log (default `LOG.md` next to the plan) with a first `jstack init` line; `REQUIREMENTS.md` (default at the repo root). An existing file is never overwritten: it is kept and reported. An existing plan without a graph refuses unless `--add-graph`, which appends an empty graph section. Refuses `--heartbeat` or `--delivery-boundary` without `--until` and an `--until` without a timezone, before writing anything. Warns when the plan or log is not git-ignored. `--heartbeat` then runs `heartbeat install` with the same plan, log and `--until`; `--dry-run` writes nothing |
-| `jstack validate` | Unique task IDs, valid statuses, existing dependencies (tasks or declared questions), no dependency cycles, no task without a work area (`scope`), requirement trace or acceptance criteria, non-empty per-task `integration_branch` (if set), full 40-hex `base_sha`/`tip_sha` (if set), well-formed review/verification/repair records, and well-formed `limits` and `review_rounds`, and the shape of the optional graph-level `mandate` object when present (see Mandate below), and the shape of the optional per-task `artifacts` list when present (relative file paths only: no absolute paths, no `..`, no empty strings, no duplicates, and nothing that normalises to `.` or outside the repository; T12 comparisons normalise spellings such as `./x` and `a//b` with `posixpath.normpath` without rewriting stored paths; plans without the field validate unchanged). Prints a warning (never an error) for a task with more acceptance criteria than `limits.max_acceptance_criteria` (default 5), and a warning naming both tasks when two tasks share an `artifacts` entry (or one task's artifact overlaps the other's scope or artifacts) using the same prefix and glob rules as scope overlap; only `start` refuses the parallel start |
+| `jstack version [--json]` | Print the core version and every host surface with its owner module and version (the README table). `--json` emits the machine-readable capabilities. Loads no plan, writes nothing. `jstack --version` prints the core version only |
+| `jstack validate` |
 | `jstack ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
 | `jstack check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), files changed from the recorded `base_sha` to `tip_sha` (or the branch head) outside `scope` plus `artifacts` (same prefix and glob rules as scope overlap; a diff that cannot be read is reported as `unknown`, never invented, and tasks already `integrated`/`verified`/`done` only get a warning), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (below), and restart warnings for that task (including worktree presence). Exits 1 when files outside scope and artifacts changed before integration, when such a task is not proven merged into its target, when no git repository is available, or when a `done` task has no landed record. Earlier statuses need no merge proof |
 | `jstack status [--write]` | Validates the graph, prints the generated status view (including `MANDATE EXPIRED` when the mandate end has passed, named separately from any heartbeat expiry) and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |
@@ -129,23 +132,23 @@ from the repo root).
 | `jstack run-verification T3 --criteria AC1,AC2 [--timeout SECONDS] [--lock-timeout SECONDS] [--lock-dir DIR] [--env KEY=VALUE ...] [--environment E] -- CMD ARG...` | Run CMD itself (an argv list after `--`, never a shell string) in the task's recorded worktree behind the machine lock (T4) and the plan lock, with a finite command timeout and a cleaned environment (only `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ` and explicit `--env` values reach the command; parent secrets never do). The CLI writes the record itself: `result` is `pass` only at exit code 0 (a failed or timed-out run records `fail` and exits 1), `revision` is the worktree `HEAD` at run time, plus `exit_code`, `started_at`/`ended_at`, `output_sha256` of the full combined output, its byte count and a short scrubbed `output_tail` (explicit `--env` values are replaced with `***`; note the command's own output may still contain secrets it read itself, so keep the tail short and treat it as untrusted). Command arguments are stored verbatim in the record (`command` and `argv`), so never pass a secret as a command argument; pass secrets through `--env` instead, whose values are not stored. HEAD and cleanliness are re-checked after the run: if the worktree changed during the run (HEAD moved or the tree became dirty) the record is `fail`, never `pass`. Refuses before writing anything (and before running) on a missing/dirty/non-worktree worktree, an unexecutable command, bad timeouts, or when the machine lock is held (`--lock-timeout` waits first), so two heavy verifications never run at once. Prefer this over `record-verification` whenever the CLI can run the check |
 | `jstack record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
-| `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. Install refuses (writing nothing, `--dry-run` included) when `--until` is past the graph mandate's end or the mandate object is invalid; the refusal names heartbeat end and mandate end separately. See delegated-autonomy, Heartbeats |
-| `jstack session start\|stop\|status` | Coordinator session lock that heartbeat ticks respect (`start` takes or refreshes it) |
+| `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. Install refuses (writing nothing, `--dry-run` included) when `--until` is past the graph mandate's end or the mandate object is invalid; the refusal names heartbeat end and mandate end separately. See delegated-autonomy, Heartbeats |
+| `jstack session start [--pid N] [--ttl SECONDS]`, `session stop`, `session status` | Coordinator session lock that heartbeat ticks respect. `start` takes or refreshes it (`--pid` ties it to the coordinator process, `--ttl` defaults to twice the heartbeat interval); `stop` releases it; `status` says whether a session is active (exit 1 when none) |
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
 | `jstack msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
 | `jstack agent argv\|profiles` | Agent profiles (below): compile one profile+vendor pair to its exact argv, or refuse it with exit 1. Writes nothing, never touches the plan, starts no agent |
-| `jstack cockpit [--port 7654] [--runs-dir DIR] [--poll-seconds 120\|300]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and never writes the plan; the only file it writes is its own state record `~/.local/share/jstack/cockpit.json` (pid/port, so `--open` and `--stop` can find it) |
-| `jstack cockpit --open [--poll-seconds 300]` | Single action (below): reuse a verified running cockpit for this project or start a detached loopback server, open the browser once it responds, print the URL and exit. Serves this project's plan only; registers nothing, starts no agent, writes no plan |
-| `jstack cockpit --all --open` | Same single action for the machine-wide overview of every registered project |
+| `jstack cockpit [--port 7654] [--runs-dir DIR] [--poll-seconds N]` | Foreground read-only loopback cockpit for this one project (below), until stopped. Binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and never writes the plan. Its state record `~/.local/share/jstack/cockpit.json` (pid, port, mode) lets `--open` and `--stop` find it. `--poll-seconds` sets the browser refresh interval (default 120; 300 for occasional monitoring) |
+| `jstack cockpit --open [--poll-seconds N]` | Single action (below): reuse a verified running cockpit for this project, or start a detached loopback server, open the browser once it responds, print the URL and exit. Serves this project's plan only. Registers nothing, starts no agent, writes no plan. Besides `cockpit.json`, writes `cockpit.lock` and `cockpit-server.log` in the same state directory |
+| `jstack cockpit --all --open` | The same single action for the machine-wide overview of every project in the registry ("Show all projects"). When port 7654 is taken by any other service, including a project cockpit, the OS picks a free port |
 | `jstack cockpit --stop` | Stop cockpit servers recorded in `~/.local/share/jstack/cockpit.json` (only identity-proven pids are signalled) and exit |
 | `jstack cockpit --all [--registry FILE] [--port 7654]` | Machine-wide cockpit: one server on the one port for every project in the registry — air-traffic-control overview at `/` (worst lamp per project), one cockpit per project at `/p/<registry-id>/` with a project switcher, shared account quota fetched once, git serialised across projects. `--html FILE` with `--all` exports the overview page. `--registry FILE` alone also enters machine-wide mode (it implies `--all`) |
-| `jstack project register [PLAN] [--name NAME]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
+| `jstack project register [PLAN] [--name NAME] [--registry FILE]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
 | `jstack project list [--json]` | List registered projects; broken entries are flagged and counted, never fatal |
 | `jstack project unregister ID` | Remove one project by registry id (writes the registry file only; unknown id exits 1) |
 | `jstack lock acquire [--project NAME] (--run-id ID \| --pid N) [--pid-start TEXT] [--label TEXT] [--timeout SECONDS]` | Take the machine-wide heavy-work lock (below): one heavy job per machine, not per repo. Needs a run id or a pid so it can be released later. Waits up to `--timeout` (finite seconds only), then refuses with exit 1 naming the holder |
 | `jstack lock show [--json]` | Show the current lock holder and its honest liveness (`live`/`dead`/`unknown`/`corrupt`); read-only, creates nothing |
 | `jstack lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; for a pid-only holder the recorded start time must match: given with `--pid-start`, or, when omitted, probed from the live `--pid` (so a holder that let acquire probe its start can release by pid alone while alive). A dead or reused pid, or a wrong identity, exits 1 with a hint and removes nothing. The lock directory defaults to `~/.local/share/jstack`; `JSTACK_LOCK_DIR` (or `--lock-dir`) points every party, including sandboxed builders that cannot write under `~/.local`, at one shared writable directory |
-| `jstack cockpit --html FILE` | Static cockpit snapshot export: writes one self-contained HTML file atomically and exits without opening a port. The only file the cockpit writes besides its `cockpit.json` state record |
+| `jstack cockpit --html FILE` | Static snapshot: one self-contained HTML file, written atomically, then exit. No port, no polling, no state record. `--all --html FILE` exports the overview |
 | `jstack mcp [--role R]` | Read-only MCP server over stdio (below): hand-written JSON-RPC 2.0, standard library only, no network transport. Exposes only the read tools, at every role; the heartbeat never uses it |
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
@@ -342,35 +345,43 @@ nothing. Declared context is not observed context: the page shows
 declared skills and declared files (path, bytes, first 12 hash
 characters) from the registry, marks observed context unknown in v1,
 and never shows brief, report, log or `last-run.out` contents.
-**"Show Cockpit" in one action.** When the operator says "Show
-Cockpit" (or "Show all projects"), run exactly one command with the
-real jstack executable — `<skill dir>/delivery-graph/jstack` (the
-JDK's `jstack` on `PATH` is an unrelated Java tool; never rely on
-bare `jstack` resolution): `cockpit --open` for the current project
-(the plan `--plan` discovery already selects, default `PLAN.md` in
-the working directory), `cockpit --all --open` for the overview,
-`cockpit --open --poll-seconds 300` for occasional monitoring.
-`--open` reuses a running cockpit only after its `/healthz` identity
-proves it serves the requested project or overview (a listening
-port alone is never enough; recorded servers are also found via
-`~/.local/share/jstack/cockpit.json`), otherwise it starts a
-detached loopback server (port 7654 preferred; when occupied by any
-other service it is left alone and the OS allocates a free port),
-opens the browser only after the server answers, prints the
-clickable URL (also when browser launch fails), and exits — you stay
-available for conversation, no background shell job of yours is
-needed. If the project is ambiguous (more than one plausible plan),
-ask one short question instead of guessing. Never register a
-project, start an agent, dispatch work or modify a delivery graph
-merely to display it: `--open` does none of those. Stop the server
-with `<skill dir>/delivery-graph/jstack cockpit --stop` (only
-identity-proven pids are signalled). Without `--open`, `jstack
-cockpit` keeps its foreground behavior unchanged. Detached-server
-management (`--open` starting a server, `--stop`) is POSIX-only
-(macOS and Linux); on Windows use the foreground `jstack cockpit`.
-When `--open` reuses a server whose interval differs from
-`--poll-seconds`, it prints a note: stop it with `--stop` and
-reopen to change the interval.
+
+**"Show Cockpit" in one action.** When the operator says "Show Cockpit"
+(or "Show all projects"), run exactly one command with the real jstack
+executable: `delivery-graph/jstack` in the jstack clone (for example
+`~/jstack/delivery-graph/jstack`), or `~/.claude/skills/delivery-graph/jstack`
+when the skill is linked. Never a bare `jstack`: on a machine with a JDK it
+resolves to an unrelated Java tool.
+
+- `cockpit --open` for the current project. The plan is `--plan`, default
+  `PLAN.md` in the working directory.
+- `cockpit --all --open` for "Show all projects": every project in the
+  projects registry (`project register` adds one).
+- `cockpit --open --poll-seconds 300` for occasional monitoring. The default
+  is 120 seconds.
+
+`--open` reuses a running cockpit only after its `/healthz` identity proves
+it serves the requested project or overview. A listening port alone is never
+enough; recorded servers are found through `cockpit.json`. Otherwise it starts
+a detached loopback server, preferring port 7654, opens the browser only after
+the server answers, prints the clickable URL (also when no browser can be
+launched) and exits. You stay available for conversation; no background shell
+job of yours is needed. If the project is ambiguous (more than one plausible
+plan), ask one short question instead of guessing. Never register a project,
+start an agent, dispatch work or modify a delivery graph merely to display it.
+When a reused server polls at a different interval than the one requested,
+`--open` prints a note: stop it with `--stop` and reopen to change the
+interval. Stop the server with `<executable> cockpit --stop`; only
+identity-proven pids are signalled.
+
+The cockpit is read-only: it takes no plan lock and writes no plan. Its state
+lives in `~/.local/share/jstack/` (`cockpit.json`, `cockpit.lock`,
+`cockpit-server.log`; `JSTACK_COCKPIT_STATE_DIR` overrides the directory). For
+a file instead of a server, use `cockpit --html FILE`.
+
+Starting and stopping detached servers (`--open`, `--stop`) is POSIX-only
+(macOS and Linux). On Windows use the foreground `jstack cockpit`; the
+detached mode is not supported there.
 
 Refresh is tiered: the browser polls every 120 seconds by default
 (`--poll-seconds`, validated; 300 for occasional monitoring) and
@@ -390,7 +401,7 @@ heartbeat files by mtime signature, git at most every 45 seconds (or
 on the manual refresh button), and quota every 5 minutes, with each
 source's age shown on the page. Every subprocess has a timeout and
 runs at low priority (`nice`); git is collected sequentially and
-never fetched. Unknown is its own grey state (`okänt`), never 0 and
+never fetched. Unknown is its own grey state, never 0 and
 never green, and no agent is ever called sandboxed or isolated. The
 eleven warning lamps carry shape, colour and word together.
 `cockpit --html FILE` writes the same page as a static snapshot.
@@ -550,7 +561,7 @@ serially across projects under one lock on top of each project's own
 fails the overview or the other projects. All T2 security properties
 carry over: literal `127.0.0.1` bind, `GET`/`HEAD` only, strict `Host`,
 no CORS, nonce-based CSP with no inline style attributes, read-only,
-and grey `okänt` for anything unknown.
+and the grey unknown state for anything that cannot be proven.
 
 Rules are enforced only where work goes through the CLI: a task starts
 with `start <task> ...` (or `transition <task> in_progress`), integrates with

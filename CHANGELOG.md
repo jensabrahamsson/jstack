@@ -3,9 +3,18 @@
 ## Unreleased
 
 ### Added
-- **`jstack cockpit --open` (single action), `--poll-seconds`, `--stop`.** "Show Cockpit" is now one command: reuse a running cockpit whose `/healthz` identity proves it serves the requested project (or a machine-wide server containing it), otherwise start a detached loopback server (port 7654 preferred, OS-allocated when occupied), open the browser after it responds, print the URL and exit. `--all --open` serves the overview; `--stop` signals only identity-proven recorded pids (`cockpit.json` state). Foreground `cockpit` without `--open` is unchanged, and static `--html` exports never poll or open a server.
+- **`jstack cockpit --open` and `--stop`: "Show Cockpit" in one action.** `--open` reuses a running cockpit only when its `/healthz` identity proves it serves the requested project (or the machine-wide overview with `--all --open`). Otherwise it starts a detached loopback server (port 7654 preferred, an OS-chosen port when it is taken), opens the browser after the server responds, prints the URL and exits. `--stop` signals only identity-proven pids recorded in the cockpit state file. Detached mode is POSIX-only. Foreground `cockpit` is unchanged without `--open`, and `--html` exports never open a server or poll.
+- **`jstack cockpit --poll-seconds N`.** Browser refresh interval, validated (1 to 86400 s; default 120, 300 for occasional monitoring). It sets page cadence only and never forces the git (45 s) or quota (5 min) cache lifetimes. `--open` prints a note when a reused server polls at a different interval than the one requested.
+- **`/healthz` identity.** `/healthz` now returns JSON (service, mode, pid, plan or registry, poll interval) instead of plain `ok`, so `--open` and `--stop` can verify a server.
+- **Docs.** README gains a Cockpit section. The delivery-graph and delegated-autonomy skills document the real executable path, `--open`, `--all --open`, `--poll-seconds`, `--stop`, the read-only state files and the POSIX-only detached mode.
+
 ### Changed
-- **Cockpit page refresh: 120 s single source of truth.** `POLL_SECONDS` is now 120 (was 10) and the snapshot's `poll_seconds` — settable via `--poll-seconds` (validated; 300 for occasional monitoring) — drives the displayed interval and the browser timer in both views; the separate hard-coded `POLL_MS` is gone. Polling pauses while hidden and fetches once on return when stale/due (otherwise waits out the remainder), keeps one request in flight, restarts the countdown after a successful manual refresh, shows the last successful update time, and keeps last good data flagged stale after failures. Page cadence stays separate from the git/quota cache lifetimes.
+- **Cockpit refresh: one interval.** `POLL_SECONDS` is now 120 s (was 10 s). The snapshot's `poll_seconds` drives both the Python side and the browser timer; the hard-coded `POLL_MS` is gone. The page pauses while hidden and, on return, fetches once if the data is stale or due. One request is in flight at a time, a manual refresh restarts the countdown, and after a failure the last good data stays visible with a stale banner and the time of the last successful update.
+- **Repository.** `.handoff/` (builder reports) is git-ignored.
+
+### Fixed
+- **Cockpit page script.** The agents panel was missing a `+` in its string concatenation, a bug in the page script that has been there since 1.1.0.
+- **CLI help.** `jstack session stop` and `jstack session status` had no help text; they now have one.
 
 ## 1.1.0 - 2026-12-18
 

@@ -75,6 +75,10 @@ python3 <skill>/openai_usage.py \
   [--format markdown|json|records]
 ```
 
+- `--goal` names the report. `--prices FILE` pins a price table (default: the
+  newest one in `prices/`). `--assume-tier` (`standard`, `batch`, `flex`,
+  `fast` or `ultrafast`) prices calls that have no observed or configured
+  tier and records that as an assumption.
 - **Codex runs** listed in the attribution file are found by thread id
   under `--codex-home` (default `$CODEX_HOME`, else `~/.codex`), together
   with every subagent thread below them (`parent_thread_id`).
@@ -157,7 +161,11 @@ file is missing, and planning that was never measured.
    The Codex thread id is the `thread_id` of the `thread.started` event
    (`codex exec --json`) or the UUID at the end of the session file name.
    Every retry gets its own entry with the next attempt number. List the
-   orchestrator's own OpenAI runs too. Work that is not an OpenAI call,
+   orchestrator's own OpenAI runs too. When the runs are registered with
+   `jstack run register` (the delivery-graph skill), `jstack run attribution
+   --goal <goal> --out ops/usage-attribution.json` writes this form from the
+   run registry: measurable Codex runs keep their thread id, and every other
+   run is `source: none` with a note. Work that is not an OpenAI call,
    or that you can't measure, gets `"source": "none"` and a note; it then
    shows as not measured instead of silently missing.
 2. **When your own code calls the OpenAI API**, append one line per
