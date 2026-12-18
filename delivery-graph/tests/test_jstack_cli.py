@@ -124,6 +124,107 @@ class Validate(unittest.TestCase):
         self.assertTrue(any("verifications[0] missing revision" in e for e in errs), errs)
 
 
+CV_CAND = "c" * 40
+CV_TIP = "d" * 40
+
+
+def shared_cv(cv_id="cv-1", revision=CV_CAND, covers=None, expected=None, **over):
+    """A structurally valid candidate_verifications record, built with the
+    same pure helpers the CLI uses; ``over`` edits the record afterwards."""
+    covers = {"T1": ["AC1"]} if covers is None else covers
+    expected = [("T1", CV_TIP, None)] if expected is None else expected
+    ctx = jc._quality.verification_context(revision, None, ["true"], 60.0, None, None, {},
+                                           "cli-run", expected, covers)
+    rec = {"id": cv_id, "kind": "cli-run", "attested": False, "result": "pass",
+           "revision": revision, "command": "true", "argv": ["true"],
+           "environment": "cli-run", "criteria": ["AC1"], "exit_code": 0,
+           "started_at": "2026-12-11T09:00:00+00:00",
+           "ended_at": "2026-12-11T09:00:01+00:00", "timeout_seconds": 60.0,
+           "timed_out": False, "output_sha256": "0" * 64, "output_bytes": 0,
+           "output_tail": "", "context": ctx,
+           "context_key": jc._quality.context_key(ctx)}
+    rec.update(over)
+    return rec
+
+
+class CandidateVerificationValidation(unittest.TestCase):
+    def valid_graph(self, *records):
+        return graph(task("T1", status="integrated", tip_sha=CV_TIP),
+                     task("T2", status="ready"), candidate_sha=CV_CAND,
+                     candidate_verifications=list(records))
+
+    def test_absent_empty_and_null_fields_are_valid(self):
+        self.assertEqual(jc.validate(graph(task("T1"))), [])
+        self.assertEqual(jc.validate(self.valid_graph()), [])
+        g = graph(task("T1"))
+        g["candidate_verifications"] = None
+        self.assertEqual(jc.validate(g), [])
+
+    def test_well_formed_record_is_valid(self):
+        g = self.valid_graph(shared_cv(covers={"T1": ["AC1"]}))
+        self.assertEqual(jc.validate(g), [])
+
+    def test_duplicate_id_errors(self):
+        errs = jc.validate(self.valid_graph(shared_cv("cv-1"), shared_cv("cv-1")))
+        self.assertIn("duplicate candidate verification id: cv-1", errs)
+
+    def test_id_must_be_cv_n(self):
+        for bad in ("cv-0", "cv-x", "run-1", "", None):
+            with self.subTest(bad=bad):
+                errs = jc.validate(self.valid_graph(shared_cv(bad)))
+                self.assertTrue(any("must be cv-<n>" in e for e in errs), errs)
+
+    def test_unknown_task_in_covers_errors(self):
+        rec = shared_cv(covers={"T1": ["AC1"], "T9": ["AC1"]},
+                        expected=[("T1", CV_TIP, None), ("T9", CV_TIP, None)])
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("unknown task T9" in e for e in errs), errs)
+        covers_only = shared_cv(covers={"T2": ["AC1"]}, expected=[("T1", CV_TIP, None)])
+        errs = jc.validate(self.valid_graph(covers_only))
+        self.assertTrue(any("covers names task T2" in e and "expected set" in e
+                            for e in errs), errs)
+
+    def test_tampered_context_key_errors(self):
+        rec = shared_cv()
+        rec["context"]["argv"] = ["false"]  # edited without recomputing the key
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("context_key does not match" in e for e in errs), errs)
+
+    def test_revision_must_equal_context_candidate(self):
+        other = "e" * 40
+        rec = shared_cv(revision=other)
+        rec["revision"] = CV_CAND  # the context names another candidate
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("is not context.candidate_sha" in e for e in errs), errs)
+
+    def test_cli_run_shape_and_result_are_checked(self):
+        errs = jc.validate(self.valid_graph(shared_cv(kind="attested")))
+        self.assertTrue(any("kind must be cli-run" in e for e in errs), errs)
+        errs = jc.validate(self.valid_graph(shared_cv(exit_code=1)))
+        self.assertTrue(any("cli-run pass requires exit_code 0" in e for e in errs), errs)
+        rec = shared_cv()
+        del rec["argv"]
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("missing argv" in e for e in errs), errs)
+
+    def test_non_list_and_non_object_entries_error(self):
+        g = self.valid_graph()
+        g["candidate_verifications"] = {"cv-1": shared_cv()}
+        self.assertIn("candidate_verifications must be a list", jc.validate(g))
+        errs = jc.validate(self.valid_graph("not-an-object"))
+        self.assertTrue(any("must be an object" in e for e in errs), errs)
+
+    def test_expected_and_covers_shape_errors(self):
+        rec = shared_cv(expected=[("T1", "not-a-sha", None)])
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("tip for T1 must be a full 40-hex" in e for e in errs), errs)
+        rec = shared_cv()
+        rec["context"]["covers"]["T1"] = "AC1"  # the builder would normalise this; a file need not
+        rec["context_key"] = jc._quality.context_key(rec["context"])
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("covers[T1] must be a list" in e for e in errs), errs)
+
+
 class Ready(unittest.TestCase):
     def test_ready_computation(self):
         g = graph(task("T1"),
