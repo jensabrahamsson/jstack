@@ -198,8 +198,13 @@ jstack --plan PLAN.md run-verification T2 --candidate-worktree ../demo-candidate
 
 Use the existing task ID. The command records the result against the
 combined commit and leaves T2's branch and worktree assignment in place.
-Repeat for each task that requires this evidence. A failed check on the
-combined commit can block verification even when both branches passed.
+Repeat for each task that requires this evidence. `--check-id` must name a
+candidate-stage check; a task-stage check is refused there. Without
+`--check-id`, the argv after `--` is recorded as ordinary `cli-run` evidence at
+the combined commit. That evidence satisfies the `verified` gate, but it is
+attestation-level and not a policy check, so CI does not trust it. A failed
+check on the combined commit can block verification even when both branches
+passed.
 Keep the plan outside the candidate's tracked files so that writing a
 record leaves the checkout clean for the next run.
 
