@@ -3,7 +3,7 @@
 **Stop supervising your coding agent. Delegate to it.**
 
 jstack is a set of agent skills for running Claude Code, Codex or Gemini
-(`agy`) the way you would run a senior team. Version 2.0.0-rc1. You give it a goal that spans
+(`agy`) the way you would run a senior team. Version 2.0.0-rc2. You give it a goal that spans
 days or weeks, a mandate and clear boundaries. It plans the work,
 delegates to sub-agents, verifies the results, ships through gates and
 keeps a written record. It interrupts you only for the decisions that
@@ -287,7 +287,7 @@ add `~/jstack/delivery-graph` to `PATH`), and `openai-usage` needs Python
 3.9 or later; both use only the Python standard library. Run all tests from
 the repo root with `sh run_tests.sh` (no dependencies).
 
-**Versioning.** jstack follows [semver](https://semver.org); this is 2.0.0-rc1 (release candidate).
+**Versioning.** jstack follows [semver](https://semver.org); this is 2.0.0-rc2 (release candidate).
 See [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -376,7 +376,7 @@ Every host starts and versions the core the same way, whatever the
 host:
 
 ```bash
-python3 delivery-graph/jstack --version        # jstack 2.0.0-rc1
+python3 delivery-graph/jstack --version        # jstack 2.0.0-rc2
 python3 delivery-graph/jstack version          # core version, then every surface
 python3 delivery-graph/jstack version --json   # machine-readable capabilities
 python3 delivery-graph/jstack_cli.py --plan PLAN.md mcp   # read-only MCP over stdio
@@ -390,15 +390,15 @@ its own version, and whether it is core or a vendor adapter.
 
 | Surface | Owner module | Version | Core or adapter |
 |---|---|---|---|
-| cli | jstack_cli.py | 2.0.0-rc1 | core |
+| cli | jstack_cli.py | 2.0.0-rc2 | core |
 | graph | jstack_cli.py | 1 | core |
 | run registry | runs.py | 1 | core |
 | projects registry | projects.py | 1 | core |
 | message queue | messages.py | 1 | core |
 | machine lock | machinelock.py | 1 | core |
-| cockpit | cockpit.py | 2.0.0-rc1 | core |
+| cockpit | cockpit.py | 2.0.0-rc2 | core |
 | quality policy | quality.py | 1 | core |
-| mcp server | mcp_server.py | 2.0.0-rc1 | core |
+| mcp server | mcp_server.py | 2.0.0-rc2 | core |
 | mcp protocol | mcp_server.py | 2024-11-05 | core |
 | agent profiles | agents.py | unversioned | adapter |
 | heartbeat | heartbeat.py | unversioned | adapter |
