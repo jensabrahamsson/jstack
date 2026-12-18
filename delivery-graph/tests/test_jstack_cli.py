@@ -1996,8 +1996,8 @@ class RunVerification(TempDir):
                 "poll_seconds": 10, "sources": {}, "warnings": {},
                 "validation_errors": [], "errors": []}
         page = cockpit.render_html(snap, static=True)
-        self.assertIn("Verifiering (intygad): ", page)
-        self.assertIn("Verifiering (CLI-körd): ", page)
+        self.assertIn("Verification (attested): ", page)
+        self.assertIn("Verification (CLI-run): ", page)
         # Everything is escaped: the raw payload never reaches the page
         # as markup (the JSON embedding escapes `<` and the client
         # esc() handles the rest) and no payload inline style appears.
@@ -2095,8 +2095,8 @@ class RunVerification(TempDir):
                 "poll_seconds": 10, "sources": {}, "warnings": {},
                 "validation_errors": [], "errors": []}
         page = cockpit.render_html(snap, static=True)
-        self.assertIn("Verifiering (ogiltig): ", page)
-        self.assertIn("ogiltig (invalid)", page)
+        self.assertIn("Verification (invalid): ", page)
+        self.assertIn("invalid verification", page)
 
     def test_refuses_worktree_from_other_repo(self):
         # Round 2 minor 4: the recorded worktree must belong to the
@@ -3163,8 +3163,8 @@ class Mandate(unittest.TestCase):
         snap["project"] = {"name": "t"}
         snap["heartbeat"] = {"installed": True, "effective_until": self.FAR}
         page = cockpit.render_html(snap, static=True)
-        self.assertIn("Mandat — dagar kvar", page)
-        self.assertIn("Autopilot — dagar kvar", page)
+        self.assertIn("Mandate — days left", page)
+        self.assertIn("Autopilot — days left", page)
         self.assertIn("mandateGauge", page)
         self.assertIn(self.FAR, page)
 
