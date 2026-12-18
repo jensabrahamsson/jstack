@@ -27,7 +27,7 @@ files by signature (mtime and size), git per collection at most every
 ``QUOTA_TTL_SECONDS``. Every subprocess runs with a timeout at low
 priority, git collection is sequential under one lock, and the age of
 each source is reported in the snapshot. Unknown is a state of its
-own, shown as "okänt" (grey), never as 0 and never as green.
+own, shown as "unknown" (grey), never as 0 and never as green.
 
 Security shape: bind the literal ``127.0.0.1`` only, ``GET``/``HEAD``
 only (anything else is 405), a strict ``Host`` check, no CORS, a
@@ -100,7 +100,7 @@ QUOTA_TIMEOUT_SECONDS = 3
 SCHEDULER_TIMEOUT_SECONDS = 5
 QUIET_MINUTES = 15
 
-UNKNOWN_WORD = "okänt"
+UNKNOWN_WORD = "unknown"
 
 # Keys that must never appear anywhere in a snapshot. Kept as data so
 # tests can assert the invariant over the whole document.
@@ -1371,27 +1371,27 @@ def warning_lights(snapshot):
     if snapshot.get("broken_entry"):
         # A malformed registry entry identifies no plan at all: its
         # graph lamp is unknown, matching its UNKNOWN overview card.
-        lamps.append(_lamp("graph", "unknown", "Graf",
+        lamps.append(_lamp("graph", "unknown", "Graph",
                            "broken project entry: %s"
                            % (snapshot.get("plan_error") or "malformed")))
     elif plan_failed:
         detail = snapshot.get("plan_error") or "plan could not be loaded"
-        lamps.append(_lamp("graph", "red", "Graf",
+        lamps.append(_lamp("graph", "red", "Graph",
                            "plan load failed: %s" % detail))
     else:
         lamps.append(_lamp(
-            "graph", "red" if errors else "green", "Graf",
+            "graph", "red" if errors else "green", "Graph",
             "; ".join(str(e) for e in errors[:3]) if errors else "validate without errors"))
 
     restarts = (snapshot.get("warnings") or {}).get("restart") or []
     if restarts:
-        lamps.append(_lamp("restart", "red", "Återstart",
+        lamps.append(_lamp("restart", "red", "Restart",
                            "; ".join(restarts[:2])))
     elif not git_ok:
-        lamps.append(_lamp("restart", "unknown", "Återstart",
+        lamps.append(_lamp("restart", "unknown", "Restart",
                            "git state unknown - restart warnings cannot be checked"))
     else:
-        lamps.append(_lamp("restart", "green", "Återstart",
+        lamps.append(_lamp("restart", "green", "Restart",
                            "no restart warnings"))
 
     stale, missing_review = [], []
@@ -1405,19 +1405,19 @@ def warning_lights(snapshot):
     unverifiable = [t.get("id") for t in tasks
                     if (t.get("review") or {}).get("sha") and not t.get("real_tip")]
     if stale:
-        lamps.append(_lamp("review", "red", "Reviewaktualitet",
+        lamps.append(_lamp("review", "red", "Review freshness",
                            "stale review on %s" % ", ".join(str(s) for s in stale)))
     elif missing_review:
-        lamps.append(_lamp("review", "amber", "Reviewaktualitet",
+        lamps.append(_lamp("review", "amber", "Review freshness",
                            "no review recorded for %s" % ", ".join(str(s) for s in missing_review)))
     elif not git_ok or unverifiable:
-        lamps.append(_lamp("review", "unknown", "Reviewaktualitet",
+        lamps.append(_lamp("review", "unknown", "Review freshness",
                            "branch tips unknown - review freshness cannot be checked"
                            if not git_ok else
                            "review SHA cannot be compared with a tip on %s"
                            % ", ".join(str(s) for s in unverifiable)))
     else:
-        lamps.append(_lamp("review", "green", "Reviewaktualitet",
+        lamps.append(_lamp("review", "green", "Review freshness",
                            "review SHA matches branch tip where recorded"))
 
     runs = snapshot.get("runs") or []
@@ -1441,22 +1441,22 @@ def warning_lights(snapshot):
             elif len(live) > 1:
                 agent_red.append(task.get("id"))
     if plan_failed:
-        lamps.append(_lamp("agents", "unknown", "Agenter",
+        lamps.append(_lamp("agents", "unknown", "Agents",
                            "agent state unknown - plan could not be loaded"))
     elif agent_red:
-        lamps.append(_lamp("agents", "red", "Agenter",
+        lamps.append(_lamp("agents", "red", "Agents",
                            "in_progress without exactly one live run: %s"
                            % ", ".join(str(s) for s in agent_red)))
     elif agent_unknown or unknown_pid:
-        lamps.append(_lamp("agents", "amber", "Agenter",
+        lamps.append(_lamp("agents", "amber", "Agents",
                            "pid state unknown for %s (not assumed dead)"
                            % ", ".join(str(s) for s in (agent_unknown
                                                          or unknown_pid)[:3])))
     elif not runs:
-        lamps.append(_lamp("agents", "unknown", "Agenter",
+        lamps.append(_lamp("agents", "unknown", "Agents",
                            "no registered runs - liveness unknown, not ok"))
     else:
-        lamps.append(_lamp("agents", "green", "Agenter",
+        lamps.append(_lamp("agents", "green", "Agents",
                            "%d live run(s) for %d in-progress task(s)"
                            % (sum(len(v) for v in live_by_task.values()),
                               sum(1 for t in tasks if t.get("status") == "in_progress"))))
@@ -1466,14 +1466,14 @@ def warning_lights(snapshot):
              and isinstance(r.get("quiet_minutes"), (int, float))
              and r["quiet_minutes"] > QUIET_MINUTES]
     if quiet:
-        lamps.append(_lamp("quiet", "amber", "Tyst agent",
+        lamps.append(_lamp("quiet", "amber", "Quiet agent",
                            "no new tip or change for over %d minutes (heuristic): %s"
                            % (QUIET_MINUTES, ", ".join(str(q) for q in quiet[:3]))))
     elif any(r.get("liveness") == "live" for r in runs):
-        lamps.append(_lamp("quiet", "green", "Tyst agent",
+        lamps.append(_lamp("quiet", "green", "Quiet agent",
                            "activity within %d minutes (heuristic)" % QUIET_MINUTES))
     else:
-        lamps.append(_lamp("quiet", "unknown", "Tyst agent",
+        lamps.append(_lamp("quiet", "unknown", "Quiet agent",
                            "no live runs - quiet state unknown"))
 
     dirty_other = []
@@ -1488,14 +1488,14 @@ def warning_lights(snapshot):
             dirty_other.append(wt.get("path"))
     if dirty_other:
         lamps.append(_lamp(
-            "worktrees", "amber", "Arbetskopior",
+            "worktrees", "amber", "Worktrees",
             "uncommitted changes outside active work: %s" % ", ".join(str(d) for d in dirty_other[:2])))
     elif not git_ok:
         lamps.append(_lamp(
-            "worktrees", "unknown", "Arbetskopior",
+            "worktrees", "unknown", "Worktrees",
             "worktree state unknown - git unavailable"))
     else:
-        lamps.append(_lamp("worktrees", "green", "Arbetskopior",
+        lamps.append(_lamp("worktrees", "green", "Worktrees",
                            "clean outside active work"))
 
     hb = snapshot.get("heartbeat") or {}
@@ -1521,20 +1521,20 @@ def warning_lights(snapshot):
               if not q.get("answered")]
     if open_q:
         lamps.append(_lamp(
-            "questions", "amber", "Frågor",
+            "questions", "amber", "Questions",
             "%d unanswered question(s) block work: %s"
             % (len(open_q), ", ".join(str(q) for q in open_q[:3]))))
     elif plan_failed:
-        lamps.append(_lamp("questions", "unknown", "Frågor",
+        lamps.append(_lamp("questions", "unknown", "Questions",
                            "questions unknown - plan could not be loaded"))
     else:
-        lamps.append(_lamp("questions", "green", "Frågor",
+        lamps.append(_lamp("questions", "green", "Questions",
                            "no unanswered questions"))
 
     quota = snapshot.get("quota") or {}
     muse = quota.get("muse") or {}
     if muse.get("status") != "ok":
-        lamps.append(_lamp("muse_quota", "unknown", "Muse-kvot",
+        lamps.append(_lamp("muse_quota", "unknown", "Muse quota",
                            "collection failed - unknown, not zero"))
     else:
         # Round-2 choice for Minor 5: the 80/95 percent thresholds
@@ -1544,32 +1544,32 @@ def warning_lights(snapshot):
         # unknown, not a fallback to the window.
         weekly = muse.get("weekly_used_percent")
         if not isinstance(weekly, (int, float)) or isinstance(weekly, bool):
-            lamps.append(_lamp("muse_quota", "unknown", "Muse-kvot",
+            lamps.append(_lamp("muse_quota", "unknown", "Muse quota",
                                "weekly percentage not reported - unknown"))
         elif weekly >= 95:
-            lamps.append(_lamp("muse_quota", "red", "Muse-kvot",
+            lamps.append(_lamp("muse_quota", "red", "Muse quota",
                                "%.0f%% of the weekly window used (red at 95%%)" % weekly))
         elif weekly >= 80:
-            lamps.append(_lamp("muse_quota", "amber", "Muse-kvot",
+            lamps.append(_lamp("muse_quota", "amber", "Muse quota",
                                "%.0f%% of the weekly window used (amber at 80%%)" % weekly))
         else:
-            lamps.append(_lamp("muse_quota", "green", "Muse-kvot",
+            lamps.append(_lamp("muse_quota", "green", "Muse quota",
                                "%.0f%% of the weekly window used" % weekly))
 
     agy = quota.get("agy") or {}
     if agy.get("status") != "ok" or agy.get("min_remaining_fraction") is None:
-        lamps.append(_lamp("agy_quota", "unknown", "Agy-kvot",
+        lamps.append(_lamp("agy_quota", "unknown", "Agy quota",
                            "collection failed - unknown, not zero"))
     else:
         frac = agy["min_remaining_fraction"]
         if frac <= 0:
-            lamps.append(_lamp("agy_quota", "red", "Agy-kvot",
+            lamps.append(_lamp("agy_quota", "red", "Agy quota",
                                "a group has zero remaining fraction"))
         elif frac < 0.10:
-            lamps.append(_lamp("agy_quota", "amber", "Agy-kvot",
+            lamps.append(_lamp("agy_quota", "amber", "Agy quota",
                                "under 10 percent remaining in a group"))
         else:
-            lamps.append(_lamp("agy_quota", "green", "Agy-kvot",
+            lamps.append(_lamp("agy_quota", "green", "Agy quota",
                                "%.0f percent remaining in the tightest group" % (frac * 100)))
 
     mandate = snapshot.get("mandate") or {}
@@ -1588,27 +1588,27 @@ def warning_lights(snapshot):
         else:
             detail = ("no machine-readable mandate in graph - unknown (grey); "
                       "%s, not as the mandate" % hb_text)
-        lamps.append(_lamp("mandate", "unknown", "Mandat", detail))
+        lamps.append(_lamp("mandate", "unknown", "Mandate", detail))
     else:
         until_dt = _parse_iso(mandate.get("until") or mandate.get("mandate_until"))
         if until_dt is None:
-            lamps.append(_lamp("mandate", "unknown", "Mandat",
+            lamps.append(_lamp("mandate", "unknown", "Mandate",
                                "mandate until unparseable - unknown; %s" % hb_text))
         else:
             until_text = mandate.get("until") or mandate.get("mandate_until")
             remaining = (until_dt - _resolve_now(snapshot.get("generated_at"))).total_seconds()
             if remaining <= 0 or mandate.get("expired"):
                 lamps.append(_lamp(
-                    "mandate", "red", "Mandat",
+                    "mandate", "red", "Mandate",
                     "MANDATE EXPIRED at %s (mandate end); %s" % (until_text, hb_text)))
             elif remaining <= 24 * 3600 or mandate.get("near_expiry"):
                 lamps.append(_lamp(
-                    "mandate", "amber", "Mandat",
+                    "mandate", "amber", "Mandate",
                     "warning: mandate near expiry, ends at %s (mandate end); %s"
                     % (until_text, hb_text)))
             else:
                 lamps.append(_lamp(
-                    "mandate", "green", "Mandat",
+                    "mandate", "green", "Mandate",
                     "mandate valid until %s; delivery_boundary %s; "
                     "advance_allowed %s (mandate end); %s"
                     % (until_text, mandate.get("delivery_boundary") or "not stated",
@@ -2601,11 +2601,11 @@ const app = document.getElementById("app"), drawer = document.getElementById("dr
       overlay = document.getElementById("overlay"), toastEl = document.getElementById("toast");
 let lastOkAt = SNAPSHOT && SNAPSHOT.generated_at ? SNAPSHOT.generated_at : null;
 const esc = s => String(s ?? "—").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-function fmtRuntime(sec){ if(sec==null) return "okänt"; const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;
+function fmtRuntime(sec){ if(sec==null) return "unknown"; const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;
   return h? h+" h "+String(m).padStart(2,"0")+" min" : m+" min "+String(s).padStart(2,"0")+" s"; }
-function fmtTime(iso){ if(!iso) return "okänt"; const d=new Date(iso); return isNaN(d)? esc(iso) :
-  d.toLocaleString("sv-SE",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}); }
-function fmtAge(sec){ if(sec==null) return "okänt"; if(sec<60) return sec+" s"; if(sec<3600) return Math.round(sec/60)+" min"; return (sec/3600).toFixed(1)+" h"; }
+function fmtTime(iso){ if(!iso) return "unknown"; const d=new Date(iso); return isNaN(d)? esc(iso) :
+  d.toLocaleString("en-GB",{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}); }
+function fmtAge(sec){ if(sec==null) return "unknown"; if(sec<60) return sec+" s"; if(sec<3600) return Math.round(sec/60)+" min"; return (sec/3600).toFixed(1)+" h"; }
 /* Shape + colour + word: never colour alone. ● ok, ▲ amber, ◆ red, □ unknown, ◐ info */
 const SHAPE = {ok:"●", green:"●", amber:"▲", red:"◆", unknown:"□", info:"◐"};
 const LWORD = {ok:"OK", green:"GREEN", amber:"AMBER", red:"RED", unknown:"UNKNOWN", info:"INFO"};
@@ -2613,7 +2613,7 @@ function chip(level, text){ return '<span class="chip '+level+'"><span aria-hidd
 function lampHtml(l){ return '<span class="lamp '+l.level+'" title="'+esc(l.detail)+'"><span class="shape" aria-hidden="true">'+SHAPE[l.level]+
   '</span><span class="nm">'+esc(l.label)+'</span><span class="lvl">'+LWORD[l.level]+"</span></span>"; }
 function toast(msg){ toastEl.textContent=msg; toastEl.classList.add("show"); clearTimeout(toast._t); toast._t=setTimeout(()=>toastEl.classList.remove("show"),4200); }
-/* Instrument gauge: semicircular SVG arc. pct=null renders an honest "okänt" dial. */
+/* Instrument gauge: semicircular SVG arc. pct=null renders an honest "unknown" dial. */
 function gauge(pct, label, sub, valueText, level){
   const r=52, c=Math.PI*r, shown = pct==null ? 0 : Math.max(0,Math.min(100,pct));
   const lvlCol = {red:"#f87171", amber:"#fbbf24", green:"#4ade80", unknown:"#3a4654"};
@@ -2623,16 +2623,16 @@ function gauge(pct, label, sub, valueText, level){
   const na = Math.PI*(1-shown/100), nx=70+44*Math.cos(na), ny=66-44*Math.sin(na);
   const needle = pct==null ? "" : '<line x1="70" y1="66" x2="'+nx.toFixed(1)+'" y2="'+ny.toFixed(1)+'" stroke="#e8eef4" stroke-width="2"/><circle cx="70" cy="66" r="3.5" fill="#e8eef4"/>';
   return '<div class="gauge'+(pct==null?" unknown":"")+'"><div class="g-label">'+esc(label)+'</div>' +
-    '<svg viewBox="0 0 140 74" width="100%" height="74" role="img" aria-label="'+esc(label+": "+(pct==null?"okänt":valueText))+'">' + ticks +
+    '<svg viewBox="0 0 140 74" width="100%" height="74" role="img" aria-label="'+esc(label+": "+(pct==null?"unknown":valueText))+'">' + ticks +
     '<path d="M 18 66 A 52 52 0 0 1 122 66" fill="none" stroke="#22303f" stroke-width="9"/>' +
     '<path d="M 18 66 A 52 52 0 0 1 122 66" fill="none" stroke="'+col+'" stroke-width="9" stroke-dasharray="'+(c*shown/100).toFixed(1)+" "+c.toFixed(1)+'"/>' + needle + "</svg>" +
-    '<div class="g-val">'+esc(pct==null ? "okänt" : valueText)+'</div><div class="g-sub">'+esc(sub)+"</div></div>";
+    '<div class="g-val">'+esc(pct==null ? "unknown" : valueText)+'</div><div class="g-sub">'+esc(sub)+"</div></div>";
 }
-const STATUS = {done:{lvl:"ok",shape:"✓",sv:"klar"}, in_progress:{lvl:"info",shape:"▶",sv:"pågår"},
-  review:{lvl:"amber",shape:"▲",sv:"i review"}, repairing:{lvl:"red",shape:"◆",sv:"reparerar"},
-  blocked:{lvl:"red",shape:"◆",sv:"blockerad"}, ready:{lvl:"info",shape:"▶",sv:"redo"},
-  integrated:{lvl:"ok",shape:"✓",sv:"integrerad"}, verified:{lvl:"ok",shape:"✓",sv:"verifierad"},
-  stopped:{lvl:"unknown",shape:"○",sv:"stoppad"}, pending:{lvl:"unknown",shape:"○",sv:"väntar"}};
+const STATUS = {done:{lvl:"ok",shape:"✓",sv:"done"}, in_progress:{lvl:"info",shape:"▶",sv:"in progress"},
+  review:{lvl:"amber",shape:"▲",sv:"in review"}, repairing:{lvl:"red",shape:"◆",sv:"repairing"},
+  blocked:{lvl:"red",shape:"◆",sv:"blocked"}, ready:{lvl:"info",shape:"▶",sv:"ready"},
+  integrated:{lvl:"ok",shape:"✓",sv:"integrated"}, verified:{lvl:"ok",shape:"✓",sv:"verified"},
+  stopped:{lvl:"unknown",shape:"○",sv:"stopped"}, pending:{lvl:"unknown",shape:"○",sv:"pending"}};
 function statusChip(t, p){ const s=STATUS[t.status]||STATUS.pending; const fr = p.frontier.includes(t.id) && t.status!=="in_progress";
   return '<span class="chip '+s.lvl+'"><span aria-hidden="true">'+s.shape+'</span><span class="t">'+s.sv+(fr?" · frontier":"")+"</span></span>"; }
 function gateLevel(g){ if(!g) return "unknown"; if(g.indexOf("RED")===0) return "red"; if(g.indexOf("AMBER")===0) return "amber"; if(g.indexOf("ok")===0) return "ok"; return "unknown"; }
@@ -2651,85 +2651,85 @@ function graphSvg(p){
     edges+='<path d="M '+(A.x+W)+" "+(A.y+H/2)+" C "+(A.x+W+GX/2)+" "+(A.y+H/2)+", "+(B.x-GX/2)+" "+(B.y+H/2)+", "+B.x+" "+(B.y+H/2)+'" fill="none" stroke="#3d5069" stroke-width="1.6" marker-end="url(#arr)"/>'; }));
   let nodes=""; p.tasks.forEach(t=>{ const q=pos[t.id], s=STATUS[t.status]||STATUS.pending, fr=p.frontier.includes(t.id);
     const title = t.title && t.title.length>24 ? t.title.slice(0,23)+"…" : (t.title||"");
-    nodes+='<g class="gnode" data-task="'+esc(t.id)+'" tabindex="0" role="button" aria-label="Uppgift '+esc(t.id)+" "+esc(t.title||"")+'">' +
+    nodes+='<g class="gnode" data-task="'+esc(t.id)+'" tabindex="0" role="button" aria-label="Task '+esc(t.id)+" "+esc(t.title||"")+'">' +
       (fr?'<rect x="'+(q.x-4)+'" y="'+(q.y-4)+'" width="'+(W+8)+'" height="'+(H+8)+'" rx="11" fill="none" stroke="#5fd4e6" stroke-dasharray="5 4"/>':"") +
       '<rect x="'+q.x+'" y="'+q.y+'" width="'+W+'" height="'+H+'" rx="9" fill="#131d29" stroke="'+(col[t.status]||"#8a97a5")+'" stroke-width="1.6"/>' +
       '<text x="'+(q.x+10)+'" y="'+(q.y+21)+'" fill="#e8eef4" font-size="13" font-weight="700">'+s.shape+" "+esc(t.id)+"</text>" +
       '<text x="'+(q.x+10)+'" y="'+(q.y+38)+'" fill="#9db0c0" font-size="10.5">'+esc(title)+"</text>" +
       '<text x="'+(q.x+10)+'" y="'+(q.y+51)+'" fill="'+(col[t.status]||"#8a97a5")+'" font-size="10">'+s.sv+(fr?" · FRONTIER":"")+"</text></g>"; });
-  return '<svg viewBox="0 0 '+svgW+" "+svgH+'" height="'+svgH+'" role="group" aria-label="Uppgiftsgraf"><defs>' +
+  return '<svg viewBox="0 0 '+svgW+" "+svgH+'" height="'+svgH+'" role="group" aria-label="Task graph"><defs>' +
     '<marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#3d5069"/></marker></defs>' + edges + nodes + "</svg>";
 }
 function quotaGauges(p){
   const q=p.quota||{}; const muse=q.muse||{}, agy=q.agy||{};
   const wP = muse.window_used_percent, wkP = muse.weekly_used_percent;
   const fr = agy.min_remaining_fraction;
-  return gauge(wP,"Muse-konto · fönster","återställs "+fmtTime(muse.window_resets_at)+" · källa: muse usage", wP==null?"okänt":wP.toFixed(0)+" % använt") +
-    gauge(wkP,"Muse-konto · vecka","återställs "+fmtTime(muse.weekly_resets_at)+" · rött vid 95 %, gult vid 80 %", wkP==null?"okänt":wkP.toFixed(0)+" % använt") +
-    gauge(fr==null?null:Math.round((1-fr)*100),"Agy-kvot · tightaste gruppen","återstående andel per grupp · källa: agy usage", fr==null?"okänt":Math.round(fr*100)+" % kvar") +
-    gauge(null,"Claude-kvot","inget lokalt usage-kommando — okänt, inte noll","okänt") +
-    gauge(null,"Codex-kvot","inget lokalt usage-kommando; kostnad mäts separat (openai-usage)","okänt");
+  return gauge(wP,"Muse account · window","resets "+fmtTime(muse.window_resets_at)+" · source: muse usage", wP==null?"unknown":wP.toFixed(0)+" % used") +
+    gauge(wkP,"Muse account · week","resets "+fmtTime(muse.weekly_resets_at)+" · red at 95 %, amber at 80 %", wkP==null?"unknown":wkP.toFixed(0)+" % used") +
+    gauge(fr==null?null:Math.round((1-fr)*100),"Agy quota · tightest group","remaining share per group · source: agy usage", fr==null?"unknown":Math.round(fr*100)+" % left") +
+    gauge(null,"Claude quota","no local usage command — unknown, not zero","unknown") +
+    gauge(null,"Codex quota","no local usage command; cost is measured separately (openai-usage)","unknown");
 }
 function mandateGauge(p){
   const m=p.mandate||{};
-  if(!m.valid || !m.until) return gauge(null,"Mandat — dagar kvar","inget giltigt maskinläsbart mandat i grafen — okänt (grått); heartbeatens slut visas separat och är inte mandatets slut","okänt","unknown");
+  if(!m.valid || !m.until) return gauge(null,"Mandate — days left","no valid machine-readable mandate in the graph — unknown (grey); the heartbeat end is shown separately and is not the mandate end","unknown","unknown");
   const leftMs = new Date(m.until)-new Date(p.generated_at);
   const days = Math.ceil(leftMs/86400000);
   const pct = Math.max(0,Math.min(100,days));
   const lvl = m.expired ? "red" : (m.near_expiry ? "amber" : "green");
-  const val = m.expired ? "MANDATE EXPIRED" : (days+" dagar");
-  const sub = "fram till mandatets slut "+fmtTime(m.until)+" · leveransgräns: "+(m.delivery_boundary||"ej angiven")+" · advance_allowed: "+(m.advance_allowed==null?"okänt":(m.advance_allowed?"ja":"nej"))+" · heartbeatens slut är separat";
-  return gauge(pct,"Mandat — dagar kvar",sub,val,lvl);
+  const val = m.expired ? "MANDATE EXPIRED" : (days+" days");
+  const sub = "until mandate end "+fmtTime(m.until)+" · delivery boundary: "+(m.delivery_boundary||"not stated")+" · advance_allowed: "+(m.advance_allowed==null?"unknown":(m.advance_allowed?"yes":"no"))+" · heartbeat end is separate";
+  return gauge(pct,"Mandate — days left",sub,val,lvl);
 }
 function panelAutopilot(p){
   const hb=p.heartbeat||{};
-  if(!hb.installed) return '<section class="panel span7"><header><h2>Schema och autopilot</h2><span class="src">heartbeat.json</span></header>' +
-    '<div class="notice">□ Ingen heartbeat är installerad för detta projekt. Autopilotläget är därför <strong>okänt</strong>, inte avstängt med säkerhet.</div>' +
+  if(!hb.installed) return '<section class="panel span7"><header><h2>Schedule and autopilot</h2><span class="src">heartbeat.json</span></header>' +
+    '<div class="notice">□ No heartbeat is installed for this project. The autopilot state is therefore <strong>unknown</strong>, not safely off.</div>' +
     '<div class="gauges mt8">'+mandateGauge(p)+'</div>' +
     '<p class="faint">'+esc(p.mandate.note)+"</p></section>";
   const ticks = (hb.recent_ticks||[]).map(t=>{ const bad = typeof t.exit==="number" && t.exit!==0;
     return '<div class="tick'+(bad?" bad":"")+'" title="'+esc((t.at||"")+" — "+(t.outcome||""))+'"><span>'+esc(String(t.at||"").slice(11,16))+"</span></div>"; }).join("");
-  const next = hb.next_tick_approx ? '<div class="tick next" title="nästa tick (ungefär) '+esc(hb.next_tick_approx)+'"><span>nästa</span></div>' : "";
+  const next = hb.next_tick_approx ? '<div class="tick next" title="next tick (approx.) '+esc(hb.next_tick_approx)+'"><span>next</span></div>' : "";
   const leftPct = hb.effective_until ? Math.max(0,Math.min(100, Math.round((new Date(hb.effective_until)-new Date(p.generated_at))/86400000))) : null;
-  return '<section class="panel span7"><header><h2>Schema och autopilot</h2><span class="src">heartbeat.json · heartbeat.log · session.lock</span></header>' +
+  return '<section class="panel span7"><header><h2>Schedule and autopilot</h2><span class="src">heartbeat.json · heartbeat.log · session.lock</span></header>' +
     '<div class="rowflex"><div class="grow260"><dl class="kv">' +
-    "<dt>Heartbeat</dt><dd>"+esc(hb.id||"okänt")+"</dd><dt>Schemaläggare</dt><dd>"+esc(hb.scheduler||"okänt")+"</dd>" +
-    "<dt>Intervall</dt><dd>"+(hb.interval_seconds? (hb.interval_seconds/60)+" min" : "okänt")+"</dd>" +
-    "<dt>Senaste tick</dt><dd>"+(hb.last_tick? fmtTime(hb.last_tick.at)+" · "+esc(hb.last_tick.outcome||"")+" · exit "+esc(String(hb.last_tick.exit??"okänt")) : "okänt")+"</dd>" +
-    "<dt>Nästa tick (ungefär)</dt><dd>"+fmtTime(hb.next_tick_approx)+"</dd>" +
-    "<dt>Effektivt slut (heartbeat)</dt><dd>"+fmtTime(hb.effective_until)+"</dd>" +
-    "<dt>Mandatets slut</dt><dd>"+((p.mandate&&p.mandate.valid)? fmtTime(p.mandate.until) : "okänt")+"</dd>" +
-    "<dt>Leveransgräns (mandat)</dt><dd>"+esc((p.mandate&&p.mandate.delivery_boundary)||"okänt")+"</dd>" +
-    "<dt>advance_allowed (mandat)</dt><dd>"+((p.mandate&&p.mandate.advance_allowed!=null)? (p.mandate.advance_allowed?"ja":"nej") : "okänt")+"</dd>" +
-    "<dt>Schemaläggare laddad</dt><dd>"+(hb.scheduler_loaded==null?"okänt":hb.scheduler_loaded?"ja":"nej")+"</dd>" +
-    "<dt>Sessionslås</dt><dd>"+(hb.session_live==null?"okänt":hb.session_live?"levande koordinatorssession":"inget levande")+"</dd>" +
-    "<dt>Pågående tick</dt><dd>"+(hb.run_lock_pid? "pid "+hb.run_lock_pid : "nej")+"</dd></dl>" +
-    '<h3 class="mt14">Körschema — senaste tick</h3><div class="sched">'+ticks+next+'</div><p class="faint mt16">Streckad stapel är nästa ungefärliga tick. Enbart tickens fält visas (tid, utfall, exit, SHA, läge) — aldrig logginnehåll i övrigt. Heartbeaten startar aldrig cockpiten och skriver aldrig i registret.</p></div>' +
-    '<div class="side210">'+mandateGauge(p)+gauge(leftPct==null?null:Math.min(100,leftPct),"Autopilot — dagar kvar*","fram till heartbeatens slut "+fmtTime(hb.effective_until), leftPct==null?"okänt":leftPct+" dagar") +
-    '<p class="faint">* Detta är <strong>heartbeatens</strong> giltighet, inte mandatets. Mandatmätaren ovan visar mandatets slut; de två sluten är skiljda i text och värde. '+esc(p.mandate.note)+"</p>" +
-    (hb.last_run_out? '<p class="faint">last-run.out visas inte som innehåll i v1, bara storlek ('+hb.last_run_out.bytes+' byte) och ändringstid.</p>' : "") + "</div></div></section>";
+    "<dt>Heartbeat</dt><dd>"+esc(hb.id||"unknown")+"</dd><dt>Scheduler</dt><dd>"+esc(hb.scheduler||"unknown")+"</dd>" +
+    "<dt>Interval</dt><dd>"+(hb.interval_seconds? (hb.interval_seconds/60)+" min" : "unknown")+"</dd>" +
+    "<dt>Last tick</dt><dd>"+(hb.last_tick? fmtTime(hb.last_tick.at)+" · "+esc(hb.last_tick.outcome||"")+" · exit "+esc(String(hb.last_tick.exit??"unknown")) : "unknown")+"</dd>" +
+    "<dt>Next tick (approx.)</dt><dd>"+fmtTime(hb.next_tick_approx)+"</dd>" +
+    "<dt>Effective end (heartbeat)</dt><dd>"+fmtTime(hb.effective_until)+"</dd>" +
+    "<dt>Mandate end</dt><dd>"+((p.mandate&&p.mandate.valid)? fmtTime(p.mandate.until) : "unknown")+"</dd>" +
+    "<dt>Delivery boundary (mandate)</dt><dd>"+esc((p.mandate&&p.mandate.delivery_boundary)||"unknown")+"</dd>" +
+    "<dt>advance_allowed (mandate)</dt><dd>"+((p.mandate&&p.mandate.advance_allowed!=null)? (p.mandate.advance_allowed?"yes":"no") : "unknown")+"</dd>" +
+    "<dt>Scheduler loaded</dt><dd>"+(hb.scheduler_loaded==null?"unknown":hb.scheduler_loaded?"yes":"no")+"</dd>" +
+    "<dt>Session lock</dt><dd>"+(hb.session_live==null?"unknown":hb.session_live?"live coordinator session":"none live")+"</dd>" +
+    "<dt>Tick in progress</dt><dd>"+(hb.run_lock_pid? "pid "+hb.run_lock_pid : "no")+"</dd></dl>" +
+    '<h3 class="mt14">Run schedule — last tick</h3><div class="sched">'+ticks+next+'</div><p class="faint mt16">The dashed bar is the next approximate tick. Only the tick fields are shown (time, outcome, exit, SHA, mode) — never log content otherwise. The heartbeat never starts the cockpit and never writes to the registry.</p></div>' +
+    '<div class="side210">'+mandateGauge(p)+gauge(leftPct==null?null:Math.min(100,leftPct),"Autopilot — days left*","until heartbeat end "+fmtTime(hb.effective_until), leftPct==null?"unknown":leftPct+" days") +
+    '<p class="faint">* This is the <strong>heartbeat</strong> validity, not the mandate validity. The mandate gauge above shows the mandate end; the two ends are kept apart in text and value. '+esc(p.mandate.note)+"</p>" +
+    (hb.last_run_out? '<p class="faint">last-run.out is not shown as content in v1, only its size ('+hb.last_run_out.bytes+' bytes) and modification time.</p>' : "") + "</div></div></section>";
 }
 function leverHtml(r){
-  return '<div class="lever mt10"><div class="lever-box"><div class="faint">KAPTENSSPAK</div><div class="lever-track"><div class="lever-knob" data-lever title="Låst">LÅS</div></div><div class="faint">LÅST</div></div>' +
-    '<div class="grow280">'+chip("amber", (r.id||"beslut")+" · reserverat beslut · uppgift "+(r.task||"—"))+'<strong class="sep-title">'+esc(r.title||"Reserverat beslut")+"</strong>" +
-    '<span class="muted fs13">Exakt SHA: <span class="mono">'+esc(r.sha||"okänt")+"</span>. Föreslaget kommando:</span>" +
+  return '<div class="lever mt10"><div class="lever-box"><div class="faint">CAPTAIN LEVER</div><div class="lever-track"><div class="lever-knob" data-lever title="Locked">LOCK</div></div><div class="faint">LOCKED</div></div>' +
+    '<div class="grow280">'+chip("amber", (r.id||"decision")+" · reserved decision · task "+(r.task||"—"))+'<strong class="sep-title">'+esc(r.title||"Reserved decision")+"</strong>" +
+    '<span class="muted fs13">Exact SHA: <span class="mono">'+esc(r.sha||"unknown")+"</span>. Proposed command:</span>" +
     (r.proposed_command? '<code class="cmd">'+esc(r.proposed_command)+"</code>" : "") +
-    '<button class="btn-locked" data-lever aria-disabled="true">Godkänn i terminalen — klick här verkställer ingenting</button>' +
-    '<p class="faint">'+esc(r.note||"Bara operatörens godkännande i terminalen eller chatten räknas.")+" När beslutet är taget visar cockpiten bara beslutet och dess bevis.</p></div></div>";
+    '<button class="btn-locked" data-lever aria-disabled="true">Approve in the terminal — clicking here does nothing</button>' +
+    '<p class="faint">'+esc(r.note||"Only approval in the terminal or chat counts.")+" Once the decision is taken, the cockpit shows only the decision and its evidence.</p></div></div>";
 }
 function panelBlockers(p){
-  const blocks = (p.blockers||[]).length ? p.blockers.map(b=>'<div class="blocker'+(b.level==="amber"?" amber":"")+'">'+chip(b.level, b.id+" · uppgift "+b.task)+
+  const blocks = (p.blockers||[]).length ? p.blockers.map(b=>'<div class="blocker'+(b.level==="amber"?" amber":"")+'">'+chip(b.level, b.id+" · task "+b.task)+
     '<strong class="blk-title">'+esc(b.title)+"</strong><p>"+esc(b.detail)+"</p></div>").join("")
-    : '<div class="notice">● Inga blockerare i ögonblicksbilden.</div>';
-  const qs = (p.questions||[]).filter(q=>!q.answered).map(q=>'<div class="blocker amber">'+chip("amber", q.id+" · obesvarad")+
-    '<p><strong class="c-ink">'+esc(q.text||("Fråga "+q.id))+"</strong><br>Svaras i terminalen eller koordinatorchatten, aldrig med en knapp här.</p></div>").join("");
-  const warn = ((p.warnings||{}).size||[]).concat((p.warnings||{}).review_rounds||[]).map(w=>'<div class="blocker amber">'+chip("amber","varning")+"<p>"+esc(w)+"</p></div>").join("");
+    : '<div class="notice">● No blockers in the snapshot.</div>';
+  const qs = (p.questions||[]).filter(q=>!q.answered).map(q=>'<div class="blocker amber">'+chip("amber", q.id+" · unanswered")+
+    '<p><strong class="c-ink">'+esc(q.text||("Question "+q.id))+"</strong><br>Answered in the terminal or the coordinator chat, never with a button here.</p></div>").join("");
+  const warn = ((p.warnings||{}).size||[]).concat((p.warnings||{}).review_rounds||[]).map(w=>'<div class="blocker amber">'+chip("amber","warning")+"<p>"+esc(w)+"</p></div>").join("");
   const res = (p.reserved||[]).map(leverHtml).join("") ||
-    '<div class="lever mt10"><div class="lever-box"><div class="faint">KAPTENSSPAK</div><div class="lever-track"><div class="lever-knob" data-lever title="Låst">LÅS</div></div><div class="faint">LÅST</div></div>' +
-    '<div class="grow280">'+chip("unknown","inget reserverat beslut i ögonblicksbilden") +
-    '<p class="faint mt8">Spaken är låst med avsikt. Cockpiten verkställer aldrig ett beslut — godkänn med egna ord i terminalen eller koordinatorchatten.</p>' +
-    '<button class="btn-locked" data-lever aria-disabled="true">Godkänn i terminalen</button></div></div>';
-  return '<section class="panel span5"><header><h2>Blockerare och kaptensärenden</h2><span class="src">blocked_by · questions · grindar</span></header>' + blocks + qs + warn + res + "</section>";
+    '<div class="lever mt10"><div class="lever-box"><div class="faint">CAPTAIN LEVER</div><div class="lever-track"><div class="lever-knob" data-lever title="Locked">LOCK</div></div><div class="faint">LOCKED</div></div>' +
+    '<div class="grow280">'+chip("unknown","no reserved decision in the snapshot") +
+    '<p class="faint mt8">The lever is locked on purpose. The cockpit never carries out a decision — approve it in your own words in the terminal or the coordinator chat.</p>' +
+    '<button class="btn-locked" data-lever aria-disabled="true">Approve in the terminal</button></div></div>';
+  return '<section class="panel span5"><header><h2>Blockers and captain items</h2><span class="src">blocked_by · questions · gates</span></header>' + blocks + qs + warn + res + "</section>";
 }
 function panelGraph(p){
   const rows = p.tasks.map(t=>{
@@ -2737,139 +2737,139 @@ function panelGraph(p){
     return '<tr class="clickable" data-task="'+esc(t.id)+'"><td><strong>'+esc(t.id)+"</strong></td><td>"+esc(t.title||"")+'<br><span class="faint">scope <span class="mono">'+esc((t.scope||[]).join(", "))+"</span></span></td>" +
     "<td>"+statusChip(t,p)+"</td><td>"+esc((t.blocked_by||[]).join(", ")||"—")+"</td>" +
     '<td class="mono">'+esc(t.branch||"—")+"</td><td class='mono'>"+esc(t.base_sha||"—")+"</td>" +
-    '<td class="mono">'+esc(t.tip_sha||"—")+"</td><td class='mono'>"+esc(t.real_tip||"okänt")+"</td>" +
-    "<td>"+(t.review ? (stale ? chip("red","inaktuell "+t.review.sha)
-            : (t.real_tip ? chip("ok","gäller spetsen") : chip("unknown","okänt — verklig spets okänd, gäller spetsen ej verifierat")))
-            : chip("unknown","ingen review"))+"</td>" +
+    '<td class="mono">'+esc(t.tip_sha||"—")+"</td><td class='mono'>"+esc(t.real_tip||"unknown")+"</td>" +
+    "<td>"+(t.review ? (stale ? chip("red","stale "+t.review.sha)
+            : (t.real_tip ? chip("ok","covers the tip") : chip("unknown","unknown — real tip unknown, tip coverage not verified")))
+            : chip("unknown","no review"))+"</td>" +
     "<td>"+chip(gateLevel(t.gate), t.gate)+"</td></tr>";
   }).join("");
-  return '<section class="panel span12"><header><h2>Graf och frontier</h2><span class="src">planens jstack-graph · ready_tasks()</span></header>' +
-    '<div class="graphwrap">'+graphSvg(p)+'</div><div class="legend"><span>✓ klar</span><span>▶ pågår</span><span>▲ i review</span><span>◆ blockerad eller reparerar</span><span>○ väntar</span><span>Streckad ram = frontier (redo). Klicka på en nod eller rad för detaljer.</span></div>' +
-    '<p class="faint">Frontier: '+esc((p.frontier||[]).join(", ")||"ingen")+' — redo betyder redo, inte startad.</p>' +
-    '<div class="tablewrap"><table><thead><tr><th>Id</th><th>Uppgift</th><th>Status</th><th>Blockerad av</th><th>Branch</th><th>Bas</th><th>Sparad spets</th><th>Verklig spets</th><th>Review</th><th>Grind</th></tr></thead><tbody>'+rows+"</tbody></table></div></section>";
+  return '<section class="panel span12"><header><h2>Graph and frontier</h2><span class="src">plan jstack-graph · ready_tasks()</span></header>' +
+    '<div class="graphwrap">'+graphSvg(p)+'</div><div class="legend"><span>✓ done</span><span>▶ in progress</span><span>▲ in review</span><span>◆ blocked or repairing</span><span>○ pending</span><span>Dashed frame = frontier (ready). Click a node or row for details.</span></div>' +
+    '<p class="faint">Frontier: '+esc((p.frontier||[]).join(", ")||"none")+' — ready means ready, not started.</p>' +
+    '<div class="tablewrap"><table><thead><tr><th>Id</th><th>Task</th><th>Status</th><th>Blocked by</th><th>Branch</th><th>Base</th><th>Saved tip</th><th>Real tip</th><th>Review</th><th>Gate</th></tr></thead><tbody>'+rows+"</tbody></table></div></section>";
 }
 function panelGit(p){
-  const rows = (p.worktrees||[]).map(w=>"<tr><td class='mono'>"+esc(w.path)+'<br><span class="faint">uppgift '+esc(w.task||"—")+"</span></td><td class='mono'>"+esc(w.branch||"—")+"</td><td class='mono'>"+esc(w.head||"okänt")+"</td>" +
-    '<td class="num">'+(w.uncommitted==null?"okänt":w.uncommitted)+"</td><td class='num'>"+((w.ahead_integration==null&&w.behind_integration==null)?"okänt":("+"+(w.ahead_integration??"?")+" / −"+(w.behind_integration??"?")))+"</td><td>"+esc(w.upstream||"okänt")+"</td><td>"+esc(w.merged_reason||"okänt")+"</td></tr>").join("");
-  return '<section class="panel span7"><header><h2>Git och worktrees</h2><span class="src">git worktree list · rev-list · status --porcelain</span></header>' +
-    '<p class="faint mt0">Pushläge gäller mot senast kända upstream. Cockpiten kör aldrig <span class="mono">fetch</span>. En worktree är ingen sandlåda.</p>' +
-    '<div class="tablewrap"><table><thead><tr><th>Worktree</th><th>Branch</th><th>HEAD</th><th>Okommitterat</th><th>Före / efter integration</th><th>Upstream (pushad?)</th><th>Mergead?</th></tr></thead><tbody>'+(rows||'<tr><td colspan="7">□ Inga worktrees rapporterade — gitläget är okänt.</td></tr>')+"</tbody></table></div></section>";
+  const rows = (p.worktrees||[]).map(w=>"<tr><td class='mono'>"+esc(w.path)+'<br><span class="faint">task '+esc(w.task||"—")+"</span></td><td class='mono'>"+esc(w.branch||"—")+"</td><td class='mono'>"+esc(w.head||"unknown")+"</td>" +
+    '<td class="num">'+(w.uncommitted==null?"unknown":w.uncommitted)+"</td><td class='num'>"+((w.ahead_integration==null&&w.behind_integration==null)?"unknown":("+"+(w.ahead_integration??"?")+" / −"+(w.behind_integration??"?")))+"</td><td>"+esc(w.upstream||"unknown")+"</td><td>"+esc(w.merged_reason||"unknown")+"</td></tr>").join("");
+  return '<section class="panel span7"><header><h2>Git and worktrees</h2><span class="src">git worktree list · rev-list · status --porcelain</span></header>' +
+    '<p class="faint mt0">Push state is relative to the last known upstream. The cockpit never runs <span class="mono">fetch</span>. A worktree is not a sandbox.</p>' +
+    '<div class="tablewrap"><table><thead><tr><th>Worktree</th><th>Branch</th><th>HEAD</th><th>Uncommitted</th><th>Ahead / behind integration</th><th>Upstream (pushed?)</th><th>Merged?</th></tr></thead><tbody>'+(rows||'<tr><td colspan="7">□ No worktrees reported — git state unknown.</td></tr>')+"</tbody></table></div></section>";
 }
-function livenessChip(r){ return r.liveness==="live"?chip("ok","lever"): r.liveness==="dead"?chip("unknown","avslutad"):chip("unknown","pidläge okänt"); }
+function livenessChip(r){ return r.liveness==="live"?chip("ok","live"): r.liveness==="dead"?chip("unknown","ended"):chip("unknown","pid state unknown"); }
 function panelAgents(p){
-  if(!(p.runs||[]).length) return '<section class="panel span12"><header><h2>Agenter</h2><span class="src">körningsregistret</span></header><div class="notice">□ Inga registrerade körningar. Utan register kan cockpiten inte säga vilka agenter som finns — leverantörslistor kommer först i v2.</div></section>';
-  const cards = p.runs.map((r,i)=>'<button class="agent" data-run="'+i+'" aria-label="Agentdetaljer för '+esc(r.run_id||"")+'">' +
-    '<span class="a-head"><span class="role">'+esc(r.role||"okänt")+'</span>'+livenessChip(r)+"</span>" +
+  if(!(p.runs||[]).length) return '<section class="panel span12"><header><h2>Agents</h2><span class="src">run registry</span></header><div class="notice">□ No registered runs. Without a registry the cockpit cannot say which agents exist — vendor lists come first in v2.</div></section>';
+  const cards = p.runs.map((r,i)=>'<button class="agent" data-run="'+i+'" aria-label="Agent details for '+esc(r.run_id||"")+'">' +
+    '<span class="a-head"><span class="role">'+esc(r.role||"unknown")+'</span>'+livenessChip(r)+"</span>" +
     '<span class="faint mono runid">'+esc(r.run_id||"")+"</span>" +
-    "<dl><dt>Uppgift</dt><dd>"+esc(r.task||"—")+"</dd><dt>Leverantör</dt><dd>"+esc(r.vendor||"okänt")+"</dd>" +
-    "<dt>Modell (begärd)</dt><dd>"+esc(r.model_requested||"okänt")+"</dd><dt>Modell (observerad)</dt><dd>"+esc(r.model_observed||"okänt")+"</dd>" +
-    "<dt>Worktree</dt><dd class='mono'>"+esc(r.worktree||"—")+"</dd><dt>Status</dt><dd>"+esc(r.status||"okänt")+"</dd>" +
-    '<dt>Körtid</dt><dd><span class="runtime" data-base="'+(r.runtime_seconds||0)+'" data-live="'+(r.liveness==="live")+'">'+fmtRuntime(r.runtime_seconds)+"</span></dd>" +
-    "<dt>Senast sedd</dt><dd>"+fmtTime(r.last_seen_at)+"</dd>" +
-    (r.quiet_minutes!=null && r.liveness==="live" ? "<dt>Tystnad</dt><dd>"+r.quiet_minutes+" min (heuristik)</dd>" : "") + "</dl>" +
-    '<span class="skills">'+(r.skills_declared||[]).map(s=>'<span class="tag decl">deklarerad skill: '+esc(s)+"</span>").join("") +
-    '<span class="tag">'+((r.context_declared||[]).length)+' deklarerade kontextfiler</span><span class="tag obs">observerad kontext: '+(r.context_observed==null?"okänt":r.context_observed.length+" filer")+"</span>"+(r.agy?'<span class="tag obs">agy laddade skills: '+(r.agy.skills_loaded==null?"okänt":r.agy.skills_loaded.length)+"</span>":"")+"</span></button>").join("");
-  return '<section class="panel span12"><header><h2>Agenter</h2><span class="src">&lt;git-common-dir&gt;/jstack/runs/*.json'+(p.runs_corrupt? " · "+p.runs_corrupt+" skadad(a) fil(er) hoppades över":"")+'</span></header>' +
-    '<p class="faint mt0">Klicka på en agent för deklarerad och observerad kontext. Ingen agent påstås vara sandlådd eller isolerad utan bevis — sandlådeläget är okänt i v1.</p>' +
+    "<dl><dt>Task</dt><dd>"+esc(r.task||"—")+"</dd><dt>Vendor</dt><dd>"+esc(r.vendor||"unknown")+"</dd>" +
+    "<dt>Model (requested)</dt><dd>"+esc(r.model_requested||"unknown")+"</dd><dt>Model (observed)</dt><dd>"+esc(r.model_observed||"unknown")+"</dd>" +
+    "<dt>Worktree</dt><dd class='mono'>"+esc(r.worktree||"—")+"</dd><dt>Status</dt><dd>"+esc(r.status||"unknown")+"</dd>" +
+    '<dt>Runtime</dt><dd><span class="runtime" data-base="'+(r.runtime_seconds||0)+'" data-live="'+(r.liveness==="live")+'">'+fmtRuntime(r.runtime_seconds)+"</span></dd>" +
+    "<dt>Last seen</dt><dd>"+fmtTime(r.last_seen_at)+"</dd>" +
+    (r.quiet_minutes!=null && r.liveness==="live" ? "<dt>Quiet</dt><dd>"+r.quiet_minutes+" min (heuristic)</dd>" : "") + "</dl>" +
+    '<span class="skills">'+(r.skills_declared||[]).map(s=>'<span class="tag decl">declared skill: '+esc(s)+"</span>").join("") +
+    '<span class="tag">'+((r.context_declared||[]).length)+' declared context files</span><span class="tag obs">observed context: '+(r.context_observed==null?"unknown":r.context_observed.length+" files")+"</span>"+(r.agy?'<span class="tag obs">agy loaded skills: '+(r.agy.skills_loaded==null?"unknown":r.agy.skills_loaded.length)+"</span>":"")+"</span></button>").join("");
+  return '<section class="panel span12"><header><h2>Agents</h2><span class="src">&lt;git-common-dir&gt;/jstack/runs/*.json'+(p.runs_corrupt? " · "+p.runs_corrupt+" corrupt file(s) skipped":"")+'</span></header>' +
+    '<p class="faint mt0">Click an agent for declared and observed context. No agent is claimed to be sandboxed or isolated without evidence — sandbox mode is unknown in v1.</p>' +
     '<div class="agents">'+cards+"</div></section>";
 }
 function panelQuota(p){
   const agy=(p.quota||{}).agy||{};
-  const bucketRows = (agy.buckets||[]).map(b=>"<tr><td>"+esc(b.name||"okänt")+"</td><td class='num'>"+(b.remaining_fraction==null?"okänt":Math.round(b.remaining_fraction*100)+" %")+"</td><td>"+esc(b.reset_time||"okänt")+"</td></tr>").join("");
-  return '<section class="panel span5"><header><h2>Kvot och kostnad</h2><span class="src">muse usage · agy usage</span></header>' +
+  const bucketRows = (agy.buckets||[]).map(b=>"<tr><td>"+esc(b.name||"unknown")+"</td><td class='num'>"+(b.remaining_fraction==null?"unknown":Math.round(b.remaining_fraction*100)+" %")+"</td><td>"+esc(b.reset_time||"unknown")+"</td></tr>").join("");
+  return '<section class="panel span5"><header><h2>Quota and cost</h2><span class="src">muse usage · agy usage</span></header>' +
     '<div class="gauges">'+quotaGauges(p)+"</div>" +
-    (bucketRows? '<h3 class="mt12">Agy-grupper</h3><div class="tablewrap"><table class="minw280"><thead><tr><th>Grupp</th><th>Kvar</th><th>Återställs</th></tr></thead><tbody>'+bucketRows+"</tbody></table></div>" : "") +
-    '<dl class="kv mt10"><dt>Muse kostnad per agent</dt><dd>okänt</dd><dt>Claude kostnad per agent</dt><dd>okänt</dd><dt>Agy kostnad per agent</dt><dd>okänt</dd><dt>Codex kostnad</dt><dd>mäts av openai-usage, visas ej här i v1</dd></dl>' +
-    '<p class="faint">'+esc(p.quota_shared_note||"")+" Kvotmätarna visar kontots läge och kan aldrig prissätta en enskild agent.</p></section>";
+    (bucketRows? '<h3 class="mt12">Agy groups</h3><div class="tablewrap"><table class="minw280"><thead><tr><th>Group</th><th>Left</th><th>Resets</th></tr></thead><tbody>'+bucketRows+"</tbody></table></div>" : "") +
+    '<dl class="kv mt10"><dt>Muse cost per agent</dt><dd>unknown</dd><dt>Claude cost per agent</dt><dd>unknown</dd><dt>Agy cost per agent</dt><dd>unknown</dd><dt>Codex cost</dt><dd>measured by openai-usage, not shown here in v1</dd></dl>' +
+    '<p class="faint">'+esc(p.quota_shared_note||"")+" The quota gauges show the account state and can never price an individual agent.</p></section>";
 }
 function panelEvidence(p){
   const ev = p.tasks.filter(t=>t.review||(t.verifications||[]).length||t.landed||t.repair).map(t=>{
     const bits=[];
-    if(t.review) bits.push("Review: "+t.review.verdict+" på "+t.review.sha+" av "+t.review.reviewer+(t.real_tip&&t.review.sha!==t.real_tip?" — INAKTUELL, spetsen är "+t.real_tip:""));
-    (t.verifications||[]).forEach(v=>bits.push((v.kind==="invalid"?"Verifiering (ogiltig): ":v.attested===false?"Verifiering (CLI-körd): ":"Verifiering (intygad): ")+v.command+" → "+v.result+" på "+v.revision+" · kriterier "+(v.criteria||[]).join(", ")+" · "+(v.environment||"")+(v.exit_code!=null?" · exitkod "+v.exit_code:"")+(v.output_sha256?" · sha256 "+String(v.output_sha256).slice(0,12)+"…":"")));
-    if(t.landed) bits.push("Landad: "+t.landed.tip_sha+" → "+t.landed.landing_sha);
-    if(t.repair) bits.push("Reparation: försök "+(t.repair.attempts||[]).map(a=>a.n+"="+a.result).join(", ")+" av max "+t.repair.max_attempts);
+    if(t.review) bits.push("Review: "+t.review.verdict+" on "+t.review.sha+" by "+t.review.reviewer+(t.real_tip&&t.review.sha!==t.real_tip?" — STALE, the tip is "+t.real_tip:""));
+    (t.verifications||[]).forEach(v=>bits.push((v.kind==="invalid"?"Verification (invalid): ":v.attested===false?"Verification (CLI-run): ":"Verification (attested): ")+v.command+" → "+v.result+" on "+v.revision+" · criteria "+(v.criteria||[]).join(", ")+" · "+(v.environment||"")+(v.exit_code!=null?" · exit code "+v.exit_code:"")+(v.output_sha256?" · sha256 "+String(v.output_sha256).slice(0,12)+"…":"")));
+    if(t.landed) bits.push("Landed: "+t.landed.tip_sha+" → "+t.landed.landing_sha);
+    if(t.repair) bits.push("Repair: attempts "+(t.repair.attempts||[]).map(a=>a.n+"="+a.result).join(", ")+" of max "+t.repair.max_attempts);
     return '<tr class="clickable" data-task="'+esc(t.id)+'"><td><strong>'+esc(t.id)+"</strong></td><td>"+bits.map(esc).join("<br>")+"</td></tr>";
   }).join("");
   const tl = (p.timeline||[]).map(e=>'<li><time>'+esc(String(e.at||"").slice(0,16))+'</time><span class="dot dot-'+(e.kind==="ok"?"ok":e.kind==="red"?"red":e.kind==="amber"?"amber":"cyan")+'">'+(SHAPE[e.kind]||"◐")+'</span><span class="ev-muted">'+esc(e.text)+"</span></li>").join("");
-  return '<section class="panel span7"><header><h2>Evidence och färdskrivare</h2><span class="src">grafens evidence · heartbeat-ticks · registret</span></header>' +
-    '<p class="faint mt0">Intygade verifieringar visas som påståenden; CLI-körda verifieringar visas med exitkod och utdatas-hash från jstacks egen körning. Briefar, rapporter och LOG.md visas inte som innehåll i v1.</p>' +
-    (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Uppgift</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ Ingen evidence registrerad ännu.</div>') +
-    '<h3 class="mt14">Färdskrivare — tidslinje</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ Inga händelser i ögonblicksbilden.</span></li>')+"</ol></section>";
+  return '<section class="panel span7"><header><h2>Evidence and flight recorder</h2><span class="src">graph evidence · heartbeat ticks · registry</span></header>' +
+    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the jstack run itself. Briefs, reports and LOG.md are not shown as content in v1.</p>' +
+    (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Task</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ No evidence recorded yet.</div>') +
+    '<h3 class="mt14">Flight recorder — timeline</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ No events in the snapshot.</span></li>')+"</ol></section>";
 }
 function sourceAges(p){
-  const s=p.sources||{}; const names={plan:"plan",registry:"register",heartbeat:"heartbeat",git:"git",quota:"kvot",agy:"agy"};
+  const s=p.sources||{}; const names={plan:"plan",registry:"registry",heartbeat:"heartbeat",git:"git",quota:"quota",agy:"agy"};
   return '<div class="srcages">'+Object.keys(names).map(k=>{ const e=s[k]||{};
-    return '<span class="tag" title="'+esc(e.error||"")+'">'+names[k]+': '+(e.age_seconds==null?"okänt":fmtAge(e.age_seconds))+'</span>'; }).join("")+"</div>";
+    return '<span class="tag" title="'+esc(e.error||"")+'">'+names[k]+': '+(e.age_seconds==null?"unknown":fmtAge(e.age_seconds))+'</span>'; }).join("")+"</div>";
 }
 function projectCards(p){
   const list = p.projects||[];
-  if(!list.length) return '<section class="panel"><div class="notice">□ Inga projekt är registrerade ännu. Registrera ett projekt med <span class="mono">jstack project register PLAN.md</span> — maskinregistret ligger i <span class="mono">~/.local/share/jstack/projects.json</span>.</div></section>';
-  return list.map(card=>'<a class="card" href="/p/'+esc(card.id)+'/" aria-label="Öppna cockpit för '+esc(card.name)+'">' +
-    '<span class="card-head"><h2>'+esc(card.name)+"</h2>"+chip(card.worst_level, "värsta lampa: "+(card.worst_word||"UNKNOWN"))+"</span>" +
-    '<span class="faint mono card-plan">'+esc(card.plan_path||"okänt")+" · HEAD "+esc(card.repo_head_short||"okänt")+"</span>" +
-    (card.broken? '<span class="card-row">'+chip("unknown","UNKNOWN — trasig projektpost")+"</span>" +
-      '<span class="card-meta">'+esc(card.error||"projektposten kan inte läsas")+". Övriga projekt svarar ändå.</span>"
-      : '<span class="card-row">'+chip("info", (card.counts.live_runs||0)+" levande agenter av "+(card.counts.total_runs||0))+
-      chip(card.counts.blockers?"red":"ok", (card.counts.blockers||0)+" blockerare")+
-      chip(card.counts.open_questions?"amber":"ok", (card.counts.open_questions||0)+" obesvarade frågor")+
-      chip(card.counts.reserved?"amber":"unknown", (card.counts.reserved||0)+" reserverade beslut")+"</span>" +
-      '<span class="card-meta">Uppgifter klara: '+esc(String(card.counts.done_tasks||0))+" av "+esc(String(card.counts.total_tasks||0))+" · frontier: "+esc((card.frontier||[]).join(", ")||"—")+"</span>" +
+  if(!list.length) return '<section class="panel"><div class="notice">□ No projects are registered yet. Register a project with <span class="mono">jstack project register PLAN.md</span> — the machine registry lives in <span class="mono">~/.local/share/jstack/projects.json</span>.</div></section>';
+  return list.map(card=>'<a class="card" href="/p/'+esc(card.id)+'/" aria-label="Open cockpit for '+esc(card.name)+'">' +
+    '<span class="card-head"><h2>'+esc(card.name)+"</h2>"+chip(card.worst_level, "worst lamp: "+(card.worst_word||"UNKNOWN"))+"</span>" +
+    '<span class="faint mono card-plan">'+esc(card.plan_path||"unknown")+" · HEAD "+esc(card.repo_head_short||"unknown")+"</span>" +
+    (card.broken? '<span class="card-row">'+chip("unknown","UNKNOWN — broken project entry")+"</span>" +
+      '<span class="card-meta">'+esc(card.error||"project entry cannot be read")+". Other projects still respond.</span>"
+      : '<span class="card-row">'+chip("info", (card.counts.live_runs||0)+" live agents of "+(card.counts.total_runs||0))+
+      chip(card.counts.blockers?"red":"ok", (card.counts.blockers||0)+" blockers")+
+      chip(card.counts.open_questions?"amber":"ok", (card.counts.open_questions||0)+" unanswered questions")+
+      chip(card.counts.reserved?"amber":"unknown", (card.counts.reserved||0)+" reserved decisions")+"</span>" +
+      '<span class="card-meta">Tasks done: '+esc(String(card.counts.done_tasks||0))+" of "+esc(String(card.counts.total_tasks||0))+" · frontier: "+esc((card.frontier||[]).join(", ")||"—")+"</span>" +
       '<span class="segs" aria-hidden="true">'+Array.from({length:10},(_,i)=>'<span class="seg'+(card.counts.total_tasks && i < Math.round(10*card.counts.done_tasks/card.counts.total_tasks)?" on":"")+'"></span>').join("")+"</span>" +
-      '<span class="card-row"><span class="tag">autopilot: '+(card.next_tick_approx? "nästa tick ≈ "+fmtTime(card.next_tick_approx) : "okänt")+'</span><span class="tag">integration: '+esc(card.integration_branch||"okänt")+"</span></span>" +
+      '<span class="card-row"><span class="tag">autopilot: '+(card.next_tick_approx? "next tick ≈ "+fmtTime(card.next_tick_approx) : "unknown")+'</span><span class="tag">integration: '+esc(card.integration_branch||"unknown")+"</span></span>" +
       '<span class="card-lamps">'+(card.lamps||[]).filter(l=>l.level==="red"||l.level==="amber").map(lampHtml).join("")+
-      ((card.lamps||[]).every(l=>l.level==="green"||l.level==="ok"||l.level==="unknown")?'<span class="faint">Inga röda eller gula lampor.</span>':"")+"</span>") +
-    '<span class="card-open">Öppna cockpit →</span></a>').join("");
+      ((card.lamps||[]).every(l=>l.level==="green"||l.level==="ok"||l.level==="unknown")?'<span class="faint">No red or amber lamps.</span>':"")+"</span>") +
+    '<span class="card-open">Open cockpit →</span></a>').join("");
 }
 function renderOverview(p){
   app.innerHTML =
     '<div class="topbar"><div class="topbar-in">' +
     '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' +
-    '<span class="crumbs">Flygledning — alla projekt</span>' +
-    '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
-    '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
-    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+p.poll_seconds+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
+    '<span class="crumbs">Control tower — all projects</span>' +
+    '<span class="top-meta"><span class="pill readonly">READ-ONLY — the plan is the source of truth</span>' +
+    '<span class="pill">Snapshot '+fmtTime(p.generated_at)+"</span>" +
+    (STATIC_EXPORT? '<span class="pill">static export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Refresh now</button><span class="pill">polling '+p.poll_seconds+' s · last success '+fmtTime(lastOkAt)+'</span>') +
     "</span></div></div>" +
     '<main class="wrap">' +
-    '<div class="pagehead"><h1>Flygledning — alla jstack-projekt på maskinen</h1></div>' +
-    '<p class="muted">En server och en port för hela maskinen. Varje kort är ett projekt med egen plan, egna worktrees och eget körningsregister. Klicka på ett projekt för att gå in i dess cockpit. Lässkyddad översikt — varje projekts plan och CLI-grindar avgör fortfarande dess status.</p>' +
-    '<div class="stale" id="stale">◆ FÖRÅLDRAD ÖGONBLICKSBILD — senaste lyckade hämtning '+fmtTime(lastOkAt)+'.</div>' +
-    ((p.registry&&p.registry.error)? '<p class="muted">Registerfel: '+esc(p.registry.error)+' Skriv aldrig över ett trasigt register — laga eller avregistrera posten i terminalen.</p>' : "") +
+    '<div class="pagehead"><h1>Control tower — all jstack projects on this machine</h1></div>' +
+    '<p class="muted">One server and one port for the whole machine. Each card is a project with its own plan, its own worktrees and its own run registry. Click a project to open its cockpit. Read-only overview — the plan and CLI gates of each project still decide its status.</p>' +
+    '<div class="stale" id="stale">◆ STALE SNAPSHOT — last successful fetch '+fmtTime(lastOkAt)+'.</div>' +
+    ((p.registry&&p.registry.error)? '<p class="muted">Registry error: '+esc(p.registry.error)+' Never overwrite a broken registry — fix or unregister the entry in the terminal.</p>' : "") +
     '<div class="cards">'+projectCards(p)+"</div>" +
-    '<div class="grid"><section class="panel span12"><header><h2>Delad kvot per konto</h2><span class="src">kvot hämtas en gång per konto för alla projekt</span></header>' +
+    '<div class="grid"><section class="panel span12"><header><h2>Shared quota per account</h2><span class="src">quota is fetched once per account for all projects</span></header>' +
     '<div class="gauges">'+quotaGauges(p)+"</div>" +
-    '<p class="faint">'+esc(p.quota_shared_note||"")+" Muse-mätarna visar kontots läge och kan aldrig prissätta en enskild agent.</p></section></div>" +
-    (p.errors&&p.errors.length? '<p class="faint">Källfel: '+esc(p.errors.join("; "))+"</p>" : "") +
-    '<footer>En cockpitserver för hela maskinen på en port. Cockpiten är aldrig en andra sanningskälla: planen och CLI-grindarna avgör status, och ingenting på sidan kan ändra plan, register eller repo.</footer></main>';
+    '<p class="faint">'+esc(p.quota_shared_note||"")+" The Muse gauges show the account state and can never price an individual agent.</p></section></div>" +
+    (p.errors&&p.errors.length? '<p class="faint">Source errors: '+esc(p.errors.join("; "))+"</p>" : "") +
+    '<footer>One cockpit server for the whole machine on one port. The cockpit is never a second source of truth: the plan and the CLI gates decide status, and nothing on the page can change the plan, the registry or the repo.</footer></main>';
   const rb=document.getElementById("refreshBtn");
   if(rb) rb.addEventListener("click", ()=>{ fetchSnapshot(true); });
   window.scrollTo(0,0);
 }
 function render(){
-  const p=SNAPSHOT; if(!p){ app.innerHTML='<main class="wrap"><p class="muted">□ Ingen ögonblicksbild ännu.</p></main>'; return; }
+  const p=SNAPSHOT; if(!p){ app.innerHTML='<main class="wrap"><p class="muted">□ No snapshot yet.</p></main>'; return; }
   if(p.mode==="overview"){ renderOverview(p); return; }
   const proj=p.project||{};
-  const crumbs = p.mode==="multi" ? '<span class="crumbs"><a href="/">Flygledning — alla projekt</a><span aria-hidden="true">›</span><label class="faint">Projekt <select class="pswitch" id="pswitch" aria-label="Byt projekt">'+
+  const crumbs = p.mode==="multi" ? '<span class="crumbs"><a href="/">Control tower — all projects</a><span aria-hidden="true">›</span><label class="faint">Project <select class="pswitch" id="pswitch" aria-label="Switch project">'+
     (p.project_switcher||[]).map(s=>'<option value="'+esc(s.id)+'"'+(s.id===p.project_id?" selected":"")+">"+esc(s.name)+"</option>").join("")+"</select></label></span>" : "";
   app.innerHTML =
     '<div class="topbar"><div class="topbar-in">' +
     '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' + crumbs +
-    '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
-    '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
-    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+p.poll_seconds+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
+    '<span class="top-meta"><span class="pill readonly">READ-ONLY — the plan is the source of truth</span>' +
+    '<span class="pill">Snapshot '+fmtTime(p.generated_at)+"</span>" +
+    (STATIC_EXPORT? '<span class="pill">static export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Refresh now</button><span class="pill">polling '+p.poll_seconds+' s · last success '+fmtTime(lastOkAt)+'</span>') +
     "</span></div></div>" +
     '<main class="wrap">' +
-    '<div class="pagehead"><h1>'+esc(proj.name||"projekt")+"</h1>" +
-    '<span class="tag">HEAD '+esc(proj.repo_head_short||"okänt")+"</span><span class='tag'>integration: "+esc(proj.integration_branch||"main")+"</span>" +
-    '<span class="tag">kandidat: '+esc(proj.candidate_sha_short||"okänt")+"</span></div>" +
+    '<div class="pagehead"><h1>'+esc(proj.name||"project")+"</h1>" +
+    '<span class="tag">HEAD '+esc(proj.repo_head_short||"unknown")+"</span><span class='tag'>integration: "+esc(proj.integration_branch||"main")+"</span>" +
+    '<span class="tag">candidate: '+esc(proj.candidate_sha_short||"unknown")+"</span></div>" +
     '<p class="faint mono m4t">'+esc(proj.plan_path||"")+'</p>' +
-    '<p class="faint">Lässkyddad ögonblicksbild, planen är sanningskällan. '+(p.errors&&p.errors.length? "Källfel: "+esc(p.errors.join("; ")) : "")+'</p>' +
-    '<div class="stale" id="stale">◆ FÖRÅLDRAD ÖGONBLICKSBILD — senaste lyckade hämtning '+fmtTime(lastOkAt)+'.</div>' +
-    '<div class="lamps" role="group" aria-label="Varningslampor">'+(p.lamps||[]).map(lampHtml).join("")+"</div>" +
-    '<p class="faint">Håll musen över en lampa för motivering. Form och nivåord bär alltid betydelsen: ● GREEN, ▲ AMBER, ◆ RED, □ UNKNOWN. Okänt är grått — aldrig noll och aldrig grönt.</p>' +
+    '<p class="faint">Read-only snapshot, the plan is the source of truth. '+(p.errors&&p.errors.length? "Source errors: "+esc(p.errors.join("; ")) : "")+'</p>' +
+    '<div class="stale" id="stale">◆ STALE SNAPSHOT — last successful fetch '+fmtTime(lastOkAt)+'.</div>' +
+    '<div class="lamps" role="group" aria-label="Warning lamps">'+(p.lamps||[]).map(lampHtml).join("")+"</div>" +
+    '<p class="faint">Hover over a lamp for its reason. Shape and level words always carry the meaning: ● GREEN, ▲ AMBER, ◆ RED, □ UNKNOWN. Unknown is grey — never zero and never green.</p>' +
     sourceAges(p) +
     '<div class="grid">'+panelAutopilot(p)+panelBlockers(p)+panelGraph(p)+panelAgents(p)+panelGit(p)+panelQuota(p)+panelEvidence(p)+"</div>" +
-    '<footer>Lässkyddad cockpit för ett projekt. Planen och CLI-grindarna avgör status; cockpiten är aldrig en andra sanningskälla och kan aldrig flytta en uppgift. Klicka på uppgifter och agenter för detaljpaneler.</footer></main>';
+    '<footer>Read-only cockpit for one project. The plan and the CLI gates decide status; the cockpit is never a second source of truth and can never move a task. Click tasks and agents for detail panels.</footer></main>';
   const rb=document.getElementById("refreshBtn");
   if(rb) rb.addEventListener("click", ()=>{ fetchSnapshot(true); });
   const sw=document.getElementById("pswitch");
@@ -2881,68 +2881,68 @@ function drawerTask(id){
   const p=SNAPSHOT; const t=(p.tasks||[]).find(x=>x.id===id); if(!t) return;
   const stale=t.review&&t.real_tip&&t.review.sha!==t.real_tip;
   const runs=(p.runs||[]).filter(r=>r.task===t.id);
-  openDrawer('<header><div><span class="faint">UPPGIFT</span><h2>'+esc(t.id)+" — "+esc(t.title||"")+"</h2>"+statusChip(t,p)+" "+chip(gateLevel(t.gate),"grind: "+t.gate)+'</div><button class="xbtn" data-close aria-label="Stäng">✕</button></header>' +
-   '<section><h3>Graf och git</h3><dl class="kv"><dt>Blockerad av</dt><dd>'+esc((t.blocked_by||[]).join(", ")||"ingen")+"</dd><dt>Scope</dt><dd class='mono'>"+esc((t.scope||[]).join(", "))+"</dd>" +
-   "<dt>Traces to</dt><dd>"+esc((t.traces_to||[]).join(", "))+"</dd><dt>Branch</dt><dd class='mono'>"+esc(t.branch||"—")+"</dd><dt>Bas</dt><dd class='mono'>"+esc(t.base_sha||"—")+"</dd>" +
-   "<dt>Sparad spets</dt><dd class='mono'>"+esc(t.tip_sha||"—")+"</dd><dt>Verklig spets</dt><dd class='mono'>"+esc(t.real_tip||"okänt")+"</dd>" +
+  openDrawer('<header><div><span class="faint">TASK</span><h2>'+esc(t.id)+" — "+esc(t.title||"")+"</h2>"+statusChip(t,p)+" "+chip(gateLevel(t.gate),"gate: "+t.gate)+'</div><button class="xbtn" data-close aria-label="Close">✕</button></header>' +
+   '<section><h3>Graph and git</h3><dl class="kv"><dt>Blocked by</dt><dd>'+esc((t.blocked_by||[]).join(", ")||"none")+"</dd><dt>Scope</dt><dd class='mono'>"+esc((t.scope||[]).join(", "))+"</dd>" +
+   "<dt>Traces to</dt><dd>"+esc((t.traces_to||[]).join(", "))+"</dd><dt>Branch</dt><dd class='mono'>"+esc(t.branch||"—")+"</dd><dt>Base</dt><dd class='mono'>"+esc(t.base_sha||"—")+"</dd>" +
+   "<dt>Saved tip</dt><dd class='mono'>"+esc(t.tip_sha||"—")+"</dd><dt>Real tip</dt><dd class='mono'>"+esc(t.real_tip||"unknown")+"</dd>" +
    "<dt>Worktree</dt><dd class='mono'>"+esc(t.worktree||"—")+"</dd></dl></section>" +
-   '<section><h3>Review</h3>'+(t.review? '<dl class="kv"><dt>Granskad SHA</dt><dd class="mono">'+esc(t.review.sha)+"</dd><dt>Verdict</dt><dd>"+esc(t.review.verdict||"okänt")+"</dd><dt>Granskare</dt><dd>"+esc(t.review.reviewer||"okänt")+"</dd></dl>"+
-     (stale?'<div class="notice warn mt8">◆ Reviewn är inaktuell: den gäller '+esc(t.review.sha)+" men branchens verkliga spets är "+esc(t.real_tip)+". Beviset täcker inte den kod som skulle landa.</div>":"")
-     : '<div class="notice">□ Ingen review registrerad.</div>')+"</section>" +
-   '<section><h3>Verifieringar <span class="faint">(intygade eller CLI-körda; cockpiten kör aldrig själv)</span></h3>'+((t.verifications||[]).length?
-     t.verifications.map(v=>'<code class="cmd">'+esc(v.command||"")+"</code><dl class='kv'><dt>Källa</dt><dd>"+esc(v.kind==="invalid"?"ogiltig (invalid) verification":v.attested===false?"CLI-körd verification":"intygad (attested)")+"</dd><dt>Resultat</dt><dd>"+esc(v.result||"okänt")+"</dd><dt>Revision</dt><dd class='mono'>"+esc(v.revision||"—")+"</dd><dt>Miljö</dt><dd>"+esc(v.environment||"okänt")+"</dd><dt>Täckta kriterier</dt><dd>"+esc((v.criteria||[]).join(", "))+"</dd>"+(v.exit_code!=null?"<dt>Exitkod</dt><dd>"+esc(String(v.exit_code))+"</dd>":"")+(v.output_sha256?"<dt>Utdata-SHA256</dt><dd class='mono'>"+esc(v.output_sha256)+"</dd>":"")+"</dl>").join("")
-     :'<div class="notice">□ Inga verifieringar registrerade.</div>')+"</section>" +
-   (t.repair?'<section><h3>Reparation</h3><p class="muted">Max '+esc(String(t.repair.max_attempts??"okänt"))+" försök: "+(t.repair.attempts||[]).map(a=>"försök "+esc(String(a.n??"?"))+" = "+esc(a.result||"okänt")).join(", ")+".</p></section>":"") +
-   (t.landed?'<section><h3>Landning</h3><dl class="kv"><dt>Uppgiftsspets</dt><dd class="mono">'+esc(t.landed.tip_sha||"—")+"</dd><dt>Landnings-SHA</dt><dd class='mono'>"+esc(t.landed.landing_sha||"—")+"</dd></dl></section>":"") +
-   '<section><h3>Körningar för uppgiften</h3>'+(runs.length? runs.map(r=>'<p class="m4"><span class="mono">'+esc(r.run_id||"")+"</span> — "+esc(r.role||"")+", "+esc(r.vendor||"")+", "+esc(r.status||"")+"</p>").join("") : '<p class="muted">Inga registrerade körningar.</p>')+"</section>" +
-   '<section><div class="notice">Diff-filer från git visar vad som ändrades. De bevisar inte vad som låg i en modells kontext.</div></section>');
+   '<section><h3>Review</h3>'+(t.review? '<dl class="kv"><dt>Reviewed SHA</dt><dd class="mono">'+esc(t.review.sha)+"</dd><dt>Verdict</dt><dd>"+esc(t.review.verdict||"unknown")+"</dd><dt>Reviewer</dt><dd>"+esc(t.review.reviewer||"unknown")+"</dd></dl>"+
+     (stale?'<div class="notice warn mt8">◆ The review is stale: it covers '+esc(t.review.sha)+" but the real branch tip is "+esc(t.real_tip)+". The evidence does not cover the code that would land.</div>":"")
+     : '<div class="notice">□ No review recorded.</div>')+"</section>" +
+   '<section><h3>Verifications <span class="faint">(attested or CLI-run; the cockpit never runs them itself)</span></h3>'+((t.verifications||[]).length?
+     t.verifications.map(v=>'<code class="cmd">'+esc(v.command||"")+"</code><dl class='kv'><dt>Source</dt><dd>"+esc(v.kind==="invalid"?"invalid verification":v.attested===false?"CLI-run verification":"attested")+"</dd><dt>Result</dt><dd>"+esc(v.result||"unknown")+"</dd><dt>Revision</dt><dd class='mono'>"+esc(v.revision||"—")+"</dd><dt>Environment</dt><dd>"+esc(v.environment||"unknown")+"</dd><dt>Covered criteria</dt><dd>"+esc((v.criteria||[]).join(", "))+"</dd>"+(v.exit_code!=null?"<dt>Exit code</dt><dd>"+esc(String(v.exit_code))+"</dd>":"")+(v.output_sha256?"<dt>Output SHA256</dt><dd class='mono'>"+esc(v.output_sha256)+"</dd>":"")+"</dl>").join("")
+     :'<div class="notice">□ No verifications recorded.</div>')+"</section>" +
+   (t.repair?'<section><h3>Repair</h3><p class="muted">Max '+esc(String(t.repair.max_attempts??"unknown"))+" attempts: "+(t.repair.attempts||[]).map(a=>"attempt "+esc(String(a.n??"?"))+" = "+esc(a.result||"unknown")).join(", ")+".</p></section>":"") +
+   (t.landed?'<section><h3>Landing</h3><dl class="kv"><dt>Task tip</dt><dd class="mono">'+esc(t.landed.tip_sha||"—")+"</dd><dt>Landing SHA</dt><dd class='mono'>"+esc(t.landed.landing_sha||"—")+"</dd></dl></section>":"") +
+   '<section><h3>Runs for this task</h3>'+(runs.length? runs.map(r=>'<p class="m4"><span class="mono">'+esc(r.run_id||"")+"</span> — "+esc(r.role||"")+", "+esc(r.vendor||"")+", "+esc(r.status||"")+"</p>").join("") : '<p class="muted">No registered runs.</p>')+"</section>" +
+   '<section><div class="notice">Diff files from git show what changed. They do not prove what was in the context of a model.</div></section>');
 }
 function fileList(files, kind){
-  if(files==null) return '<div class="notice">□ Okänt — ingen tillförlig källa ännu. Cockpiten gissar inte.</div>';
-  if(!files.length) return '<div class="notice">□ Inga filer observerade med nuvarande insamling.</div>';
-  return '<ul class="filelist">'+files.map(f=>'<li><span class="mono">'+esc(f.path||"")+'</span><span class="faint">'+(f.bytes==null?"okänt":f.bytes+' byte')+" · sha256 "+esc(f.sha256_12||"okänt")+"… · "+kind+"</span></li>").join("")+"</ul>";
+  if(files==null) return '<div class="notice">□ Unknown — no reliable source yet. The cockpit does not guess.</div>';
+  if(!files.length) return '<div class="notice">□ No files observed with the current collection.</div>';
+  return '<ul class="filelist">'+files.map(f=>'<li><span class="mono">'+esc(f.path||"")+'</span><span class="faint">'+(f.bytes==null?"unknown":f.bytes+' bytes')+" · sha256 "+esc(f.sha256_12||"unknown")+"… · "+kind+"</span></li>").join("")+"</ul>";
 }
 function agySection(r){
   const a=r.agy; if(!a) return "";
-  if(a.status!=="ok") return '<section><h3>Agy observerad kontext</h3><div class="notice">□ Agy-adapter: okänt'+(a.reason? " — "+esc(a.reason):"")+'</div></section>';
-  const n=v=>v==null?"okänt":v;
+  if(a.status!=="ok") return '<section><h3>Agy observed context</h3><div class="notice">□ Agy adapter: unknown'+(a.reason? " — "+esc(a.reason):"")+'</div></section>';
+  const n=v=>v==null?"unknown":v;
   const tools=Object.keys(a.tool_calls||{}).map(k=>k+" × "+a.tool_calls[k]).join(", ");
   const tu=a.token_usage;
-  const tok=tu? ("in "+n(tu.input_tokens)+" · ut "+n(tu.output_tokens)+" · cacheläsning "+n(tu.cache_read_tokens)+" · cacheskrivning "+n(tu.cache_write_tokens)+" · tänkande "+n(tu.thinking_output_tokens)+" · svar "+n(tu.response_output_tokens)+" · steg "+n(tu.steps_with_usage)):"okänt";
-  const paths=list=>list==null?"okänt":(list.length?list.map(x=>esc(x)).join("<br>"):"inga");
-  return '<section><h3>Agy observerad kontext</h3><dl class="kv">' +
-   '<dt>Modell (observerad)</dt><dd>'+esc(a.model||"okänt")+'</dd>' +
-   '<dt>Workspace</dt><dd class="mono">'+esc(a.workspace||"okänt")+'</dd>' +
-   '<dt>Cwd</dt><dd class="mono">'+esc(a.cwd||"okänt")+'</dd>' +
-   '<dt>Start</dt><dd>'+fmtTime(a.started_at)+'</dd><dt>Slut</dt><dd>'+fmtTime(a.ended_at)+'</dd>' +
-   '<dt>Status för konversationen</dt><dd>'+esc(a.conversation_status||"okänt")+(a.termination_reason? " (avslut: "+esc(a.termination_reason)+")" : "")+'</dd>' +
-   '<dt>Sista stegets status</dt><dd>'+esc(a.last_step_status||"okänt")+'</dd>' +
-   '<dt>Verktygsanrop</dt><dd>'+esc(tools||"okänt")+'</dd>' +
-   '<dt>Tokenanvändning</dt><dd>'+esc(tok)+'</dd></dl>' +
-   '<p class="faint">Filer lästa av filverktyg (undre gräns — run_command-bieffekter syns inte):</p><p class="mono">'+paths(a.files_read)+'</p>' +
-   '<p class="faint">Filer ändrade av filverktyg (undre gräns):</p><p class="mono">'+paths(a.files_edited)+'</p>' +
-   '<p><span class="tag obs">LADDADE SKILLS (visas separat, aldrig som anropade)</span></p><p class="muted">'+esc(a.skills_loaded==null?"okänt":(a.skills_loaded.join(", ")||"inga laddade i källan"))+'</p>' +
-   '<p><span class="tag obs">ANROPADE SKILLS</span></p><p class="muted">'+esc(a.skills_invoked_note||"okänt")+'</p></section>';
+  const tok=tu? ("in "+n(tu.input_tokens)+" · out "+n(tu.output_tokens)+" · cache read "+n(tu.cache_read_tokens)+" · cache write "+n(tu.cache_write_tokens)+" · thinking "+n(tu.thinking_output_tokens)+" · response "+n(tu.response_output_tokens)+" · steps "+n(tu.steps_with_usage)):"unknown";
+  const paths=list=>list==null?"unknown":(list.length?list.map(x=>esc(x)).join("<br>"):"none");
+  return '<section><h3>Agy observed context</h3><dl class="kv">' +
+   '<dt>Model (observed)</dt><dd>'+esc(a.model||"unknown")+'</dd>' +
+   '<dt>Workspace</dt><dd class="mono">'+esc(a.workspace||"unknown")+'</dd>' +
+   '<dt>Cwd</dt><dd class="mono">'+esc(a.cwd||"unknown")+'</dd>' +
+   '<dt>Start</dt><dd>'+fmtTime(a.started_at)+'</dd><dt>End</dt><dd>'+fmtTime(a.ended_at)+'</dd>' +
+   '<dt>Conversation status</dt><dd>'+esc(a.conversation_status||"unknown")+(a.termination_reason? " (end: "+esc(a.termination_reason)+")" : "")+'</dd>' +
+   '<dt>Last step status</dt><dd>'+esc(a.last_step_status||"unknown")+'</dd>' +
+   '<dt>Tool calls</dt><dd>'+esc(tools||"unknown")+'</dd>' +
+   '<dt>Token usage</dt><dd>'+esc(tok)+'</dd></dl>' +
+   '<p class="faint">Files read by file tools (lower bound — run_command side effects are not visible):</p><p class="mono">'+paths(a.files_read)+'</p>' +
+   '<p class="faint">Files edited by file tools (lower bound):</p><p class="mono">'+paths(a.files_edited)+'</p>' +
+   '<p><span class="tag obs">LOADED SKILLS (shown separately, never as invoked)</span></p><p class="muted">'+esc(a.skills_loaded==null?"unknown":(a.skills_loaded.join(", ")||"none loaded in the source"))+'</p>' +
+   '<p><span class="tag obs">INVOKED SKILLS</span></p><p class="muted">'+esc(a.skills_invoked_note||"unknown")+'</p></section>';
 }
 function drawerRun(idx){
   const r=(SNAPSHOT.runs||[])[idx]; if(!r) return;
-  openDrawer('<header><div><span class="faint">AGENT / KÖRNING</span><h2>'+esc(r.role||"okänt")+" — "+esc(r.vendor||"okänt")+'</h2><span class="mono faint">'+esc(r.run_id||"")+'</span><div class="mt6">'+livenessChip(r)+" "+chip("info","status: "+(r.status||"okänt"))+'</div></div><button class="xbtn" data-close aria-label="Stäng">✕</button></header>' +
-   '<section><h3>Körning</h3><dl class="kv"><dt>Uppgift</dt><dd>'+esc(r.task||"—")+"</dd><dt>Modell begärd</dt><dd>"+esc(r.model_requested||"okänt")+"</dd><dt>Modell observerad</dt><dd>"+esc(r.model_observed||"okänt")+"</dd><dt>Insats</dt><dd>"+esc(r.effort||"okänt")+"</dd>" +
+  openDrawer('<header><div><span class="faint">AGENT / RUN</span><h2>'+esc(r.role||"unknown")+" — "+esc(r.vendor||"unknown")+'</h2><span class="mono faint">'+esc(r.run_id||"")+'</span><div class="mt6">'+livenessChip(r)+" "+chip("info","status: "+(r.status||"unknown"))+'</div></div><button class="xbtn" data-close aria-label="Close">✕</button></header>' +
+   '<section><h3>Run</h3><dl class="kv"><dt>Task</dt><dd>'+esc(r.task||"—")+"</dd><dt>Model requested</dt><dd>"+esc(r.model_requested||"unknown")+"</dd><dt>Model observed</dt><dd>"+esc(r.model_observed||"unknown")+"</dd><dt>Effort</dt><dd>"+esc(r.effort||"unknown")+"</dd>" +
    "<dt>Worktree</dt><dd class='mono'>"+esc(r.worktree||"—")+"</dd><dt>Branch</dt><dd class='mono'>"+esc(r.branch||"—")+"</dd>" +
-   '<dt>Startad</dt><dd>'+fmtTime(r.started_at)+'</dd><dt>Körtid</dt><dd>'+fmtRuntime(r.runtime_seconds)+"</dd>" +
-   "<dt>Livstecken</dt><dd>"+esc(r.liveness_detail||"okänt")+"</dd>"+(r.parent_run?"<dt>Föräldrakörning</dt><dd class='mono'>"+esc(r.parent_run)+"</dd>":"")+"</dl></section>" +
-   '<section><h3>Sandlåda och profil</h3><div class="notice warn">□ Sandlådeläge: <strong>okänt — ej bevisat</strong>. ' +
-     "En egen worktree är ingen sandlåda, så cockpiten skriver aldrig att en agent är isolerad eller sandlådd. " + (r.profile? "Profil (påstående i registret): "+esc(r.profile) : "Ingen agentprofil är registrerad i v1.") + "</div></section>" +
-   '<section><h3>Skills</h3><p><span class="tag decl">DEKLARERADE VID START</span></p><p class="muted">'+esc((r.skills_declared||[]).join(", ")||"inga deklarerade")+"</p>" +
-   '<p><span class="tag obs">OBSERVERADE I EFTERHAND</span></p><p class="muted">'+(r.skills_observed? esc(r.skills_observed.join(", ")) : "okänt — ingen enhetlig leverantörskälla bevisar anropade skills per session")+"</p></section>" +
-   '<section><h3>Kontextfiler — deklarerade vid start</h3><p class="faint">Detta är den enda leverantörsöverskridande sanningen i v1: briefens deklaration, lagrad med hash i registret. Sökväg, storlek och hashens första 12 tecken visas — aldrig filinnehåll.</p>'+fileList(r.context_declared,"deklarerad")+"</section>" +
-   '<section><h3>Kontextfiler — observerade i efterhand</h3><p class="faint">'+esc(r.context_observed_note||"okänt")+"</p>"+fileList(r.context_observed,"observerad")+"</section>" + agySection(r));
+   '<dt>Started</dt><dd>'+fmtTime(r.started_at)+'</dd><dt>Runtime</dt><dd>'+fmtRuntime(r.runtime_seconds)+"</dd>" +
+   "<dt>Liveness detail</dt><dd>"+esc(r.liveness_detail||"unknown")+"</dd>"+(r.parent_run?"<dt>Parent run</dt><dd class='mono'>"+esc(r.parent_run)+"</dd>":"")+"</dl></section>" +
+   '<section><h3>Sandbox and profile</h3><div class="notice warn">□ Sandbox mode: <strong>unknown — not proven</strong>. ' +
+     "A worktree of its own is not a sandbox, so the cockpit never says that an agent is isolated or sandboxed. " + (r.profile? "Profile (claim in the registry): "+esc(r.profile) : "No agent profile is registered in v1.") + "</div></section>" +
+   '<section><h3>Skills</h3><p><span class="tag decl">DECLARED AT START</span></p><p class="muted">'+esc((r.skills_declared||[]).join(", ")||"none declared")+"</p>" +
+   '<p><span class="tag obs">OBSERVED AFTERWARDS</span></p><p class="muted">'+(r.skills_observed? esc(r.skills_observed.join(", ")) : "unknown — no uniform vendor source proves invoked skills per session")+"</p></section>" +
+   '<section><h3>Context files — declared at start</h3><p class="faint">This is the only vendor-independent truth in v1: the brief declaration, stored with a hash in the registry. Path, size and the first 12 hash characters are shown — never file contents.</p>'+fileList(r.context_declared,"declared")+"</section>" +
+   '<section><h3>Context files — observed afterwards</h3><p class="faint">'+esc(r.context_observed_note||"unknown")+"</p>"+fileList(r.context_observed,"observed")+"</section>" + agySection(r));
 }
 /* Interaction: detail drawers + the locked lever. The lever never acts. */
 document.addEventListener("click", e=>{
   const lever=e.target.closest("[data-lever]");
   if(lever){ lever.classList.remove("shake"); void lever.offsetWidth; lever.classList.add("shake");
-    toast("Spaken är låst. Cockpiten verkställer aldrig ett reserverat beslut — godkänn med egna ord i terminalen eller koordinatorchatten."); return; }
+    toast("The lever is locked. The cockpit never carries out a reserved decision — approve it in your own words in the terminal or the coordinator chat."); return; }
   if(e.target.closest("[data-close]") || e.target===overlay){ closeDrawer(); return; }
   const run=e.target.closest("[data-run]"); if(run){ drawerRun(Number(run.dataset.run)); return; }
   const task=e.target.closest("[data-task]"); if(task){ drawerTask(task.dataset.task); return; }
@@ -3049,12 +3049,12 @@ def render_html(snapshot, static=False, nonce=None,
           .replace("__SNAPSHOT_JSON__", _snapshot_json_text(snapshot or {})))
     return (
         "<!doctype html>\n"
-        '<html lang="sv">\n<head>\n<meta charset="utf-8">\n'
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         "<title>%s</title>\n<style%s>%s</style>\n</head>\n<body>\n"
         '<div id="app"></div>\n'
         '<div class="overlay" id="overlay"></div>\n'
-        '<aside class="drawer" id="drawer" aria-label="Detaljpanel"></aside>\n'
+        '<aside class="drawer" id="drawer" aria-label="Detail panel"></aside>\n'
         '<div class="toast" id="toast" role="status"></div>\n'
         "<script%s>%s</script>\n</body>\n</html>\n"
         % (html.escape(name), nonce_attr, _PAGE_CSS, nonce_attr, js))

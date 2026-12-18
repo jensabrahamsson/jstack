@@ -526,7 +526,7 @@ class TestUnknownStates(CockpitCase):
              "gate": "unknown - not run by the cockpit"}],
             "frontier": [], "lamps": []}
         page = cockpit.render_html(snap)
-        self.assertIn("verklig spets okänd", page)
+        self.assertIn("real tip unknown", page)
 
 
 class TestHeartbeatExpiry(CockpitCase):
@@ -759,7 +759,7 @@ class TestCadence(CockpitCase):
         self.assertIn("pollMs() - elapsed", page)
         self.assertIn("/api/snapshot.json", page)
         self.assertIn("refresh=1", page)
-        self.assertIn("FÖRÅLDRAD", page)  # stale banner for failed polls
+        self.assertIn("STALE SNAPSHOT", page)  # stale banner for failed polls
         # Nit 2: the 1 s runtime ticker must pause on a stale snapshot.
         self.assertIn("snapshotStale", page)
         self.assertIn("if(snapshotStale) return", page)
@@ -1192,7 +1192,7 @@ class TestCliAndPinnedCopy(CockpitCase):
         self.assertTrue(os.path.isfile(out_path))
         self.assertIn(out_path, out.getvalue())
         text = pathlib.Path(out_path).read_text(encoding="utf-8")
-        self.assertIn("LÄSSKYDDAD", text)
+        self.assertIn("READ-ONLY", text)
         self.assertIn("generated_at", text)
         self.assertEqual(pathlib.Path(plan).read_bytes(), before)
 
@@ -1349,10 +1349,10 @@ class TestMultiProject(CockpitCase):
         overview = self.multi().overview()
         page = cockpit.render_html(overview,
                                    snapshot_url="/api/overview.json")
-        self.assertIn("Flygledning", page)
+        self.assertIn("Control tower", page)
         self.assertIn("alpha", page)
         self.assertIn("UNKNOWN", page)
-        self.assertIn("värsta lampa", page)
+        self.assertIn("worst lamp", page)
         for blob in (page, cockpit._PAGE_JS, cockpit._PAGE_CSS):
             self.assertNotIn('style="', blob)
             self.assertNotIn("style='", blob)
@@ -1403,7 +1403,7 @@ class TestMultiProject(CockpitCase):
 
         status, headers, body = run_once("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn("Flygledning", body)
+        self.assertIn("Control tower", body)
         TestHandlerLogic("test_routes_headers_and_no_cors").assert_csp_nonce(
             headers, body)
         self.assertNotIn("access-control-allow-origin", headers)
@@ -1502,7 +1502,7 @@ class TestMultiProject(CockpitCase):
                                 self.registry, "--html", out_path])
         self.assertEqual(code, 0, out.getvalue())
         text = pathlib.Path(out_path).read_text(encoding="utf-8")
-        self.assertIn("Flygledning", text)
+        self.assertIn("Control tower", text)
         self.assertIn("alpha", text)
 
 
@@ -1548,7 +1548,7 @@ class TestAgyObservedContext(CockpitCase):
         self.assertNotIn(fixture.CANARY, blob)
         self.assertNotIn(fixture.CANARY, page)
         self.assertIn("gemini-test-1", blob)
-        self.assertIn("Agy observerad kontext", page)
+        self.assertIn("Agy observed context", page)
         self.assertNotIn('style="', page)
 
     def test_schema_mismatch_is_unknown_and_page_still_renders(self):
@@ -1559,7 +1559,7 @@ class TestAgyObservedContext(CockpitCase):
         self.assertIsNone(obs["model"])
         self.assertIsNone(obs["token_usage"])
         page = cockpit.render_html(snap)
-        self.assertIn("Agy observerad kontext", page)
+        self.assertIn("Agy observed context", page)
         self.assertNotIn(fixture.CANARY, json.dumps(snap))
 
     def test_missing_conversation_file_is_unknown(self):
@@ -1643,7 +1643,7 @@ class TestAgyObservedContext(CockpitCase):
                          "snapshot blocked on a FIFO conversation")
         snap = holder["snap"]
         self.assertEqual(snap["runs"][0]["agy"]["status"], "unknown")
-        self.assertIn("okänt", cockpit.render_html(snap))
+        self.assertIn("unknown", cockpit.render_html(snap))
 
     def test_unknown_file_lists_render_unknown_not_none(self):
         fixture, agy_dir, plan = self._agy_setup()
@@ -1660,8 +1660,8 @@ class TestAgyObservedContext(CockpitCase):
         self.assertIsNone(obs["files_read"])
         self.assertIsNone(obs["skills_loaded"])
         page = cockpit.render_html(snap)
-        self.assertIn('list==null?"okänt"', page)
-        self.assertIn('a.skills_loaded==null?"okänt"', page)
+        self.assertIn('list==null?"unknown"', page)
+        self.assertIn('a.skills_loaded==null?"unknown"', page)
         self.assertNotIn('(a.skills_loaded||[]).join', page)
 
     def test_inner_id_path_lookup_cached_per_run(self):
@@ -2029,7 +2029,107 @@ class TestPollIntervalAndOpen(CockpitCase):
         self.assertEqual([e["pid"] for e in result["refused"]], [999])
 
 
+SWEDISH_LETTERS = "\u00e5\u00e4\u00f6\u00c5\u00c4\u00d6"  # the six Swedish letters
+
+
+def swedish_letter_hits(text):
+    """Up to ten excerpts around each Swedish letter in `text`."""
+    return [text[max(0, i - 40):i + 20]
+            for i, ch in enumerate(text) if ch in SWEDISH_LETTERS][:10]
+
+
+class TestEnglishInterface(CockpitCase):
+    """The cockpit UI is English only. No Swedish letter may reach any
+    page the cockpit serves or exports: the single-project page, the
+    --all overview and both static --html exports."""
+
+    def setUp(self):
+        super().setUp()
+        import projects as projects_mod
+        self._projects = projects_mod
+        self.registry = projects_mod.registry_path(home=self.home)
+
+    def rich_graph(self):
+        return make_graph(
+            task("T1", status="in_progress", branch="feat/t1",
+                 worktree=os.path.join(self.tmp, "wt-t1"),
+                 review={"sha": REVIEW_SHA, "verdict": "pass",
+                         "reviewer": "reviewer"},
+                 verifications=[{"command": "make test", "result": "pass",
+                                 "revision": TIP_SHA,
+                                 "criteria": ["T1-AC1"],
+                                 "environment": "local",
+                                 "attested": True, "exit_code": 0}]),
+            task("T2", status="review", blocked_by=["T1"]),
+            task("T3", status="blocked", blocked_by=["T2"]),
+            questions=[{"id": "Q1", "text": "Which port?",
+                        "answered": False}],
+            reserved=[{"id": "R1", "task": "T2", "title": "Land T2",
+                       "sha": TIP_SHA,
+                       "proposed_command": "jstack land T2"}],
+            mandate={"until": "2026-12-20T10:00:00+00:00",
+                     "delivery_boundary": "local main",
+                     "advance_allowed": False})
+
+    def register(self, name, graph):
+        repo = os.path.join(self.tmp, name)
+        os.makedirs(repo, exist_ok=True)
+        plan = write_plan(repo, graph)
+        return self._projects.register_project(plan, home=self.home), plan
+
+    def single_snapshot(self):
+        plan = write_plan(self.repo, self.rich_graph())
+        self.write_heartbeat()
+        runs.write_run(self.runs_dir, run_record(task="T1", status="running"))
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            return plan, self.collector(plan).snapshot()
+
+    def overview(self):
+        self.register("alpha", self.rich_graph())
+        self.register("bravo", make_graph(task("T9", status="ready")))
+        data = json.loads(pathlib.Path(self.registry).read_text(encoding="utf-8"))
+        data["projects"].append({"id": "broken-one"})  # malformed entry
+        pathlib.Path(self.registry).write_text(json.dumps(data), encoding="utf-8")
+        return cockpit.MultiCollector(home=self.home, runner=self.runner,
+                                      now=self.clock).overview()
+
+    def test_single_project_page_has_no_swedish_letters(self):
+        _plan, snap = self.single_snapshot()
+        page = cockpit.render_html(snap)
+        self.assertIn('<html lang="en">', page)
+        self.assertEqual(swedish_letter_hits(page), [],
+                         "single-project page")
+
+    def test_overview_page_has_no_swedish_letters(self):
+        page = cockpit.render_html(self.overview(),
+                                   snapshot_url="/api/overview.json")
+        self.assertEqual(swedish_letter_hits(page), [], "--all overview page")
+
+    def test_static_single_html_export_has_no_swedish_letters(self):
+        plan, _snap = self.single_snapshot()
+        out_path = os.path.join(self.tmp, "COCKPIT.html")
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = jc.main(["--plan", plan, "--repo", self.repo,
+                                "cockpit", "--html", out_path,
+                                "--runs-dir", self.runs_dir])
+        self.assertEqual(code, 0)
+        text = pathlib.Path(out_path).read_text(encoding="utf-8")
+        self.assertEqual(swedish_letter_hits(text), [],
+                         "static --html single-project export")
+
+    def test_static_all_html_export_has_no_swedish_letters(self):
+        self.overview()
+        out_path = os.path.join(self.tmp, "OVERVIEW.html")
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = jc.main(["cockpit", "--all", "--registry",
+                                self.registry, "--html", out_path])
+        self.assertEqual(code, 0)
+        text = pathlib.Path(out_path).read_text(encoding="utf-8")
+        self.assertEqual(swedish_letter_hits(text), [],
+                         "static --html --all export")
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
