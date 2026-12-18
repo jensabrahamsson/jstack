@@ -1,0 +1,835 @@
+"""Project-configurable quality checks for the delivery graph.
+
+Provider-independent core: deterministic commands and independent agent
+reviews are described by a version-controlled project policy
+(``.jstack/quality.json``), resolved checks are evaluated against the
+existing verification/review evidence in the plan graph, and a CI gate
+reports machine-readable blockers. Projects without a policy are a
+no-op here, preserving pre-existing behavior exactly.
+
+Trust boundary: this module can verify that evidence claims a revision,
+a policy version/hash, a check or skill version, covered criteria and a
+runner identity, and (with rerun) that a deterministic command passes
+now. It cannot prove an AI reviewer actually read the diff or was
+independent; CI must rerun deterministic commands and repository
+settings must require this gate. See
+``reference/quality-checks-design.md``.
+"""
+
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+
+POLICY_VERSION = 1
+POLICY_REL_PATH = ".jstack/quality.json"
+POLICY_ENV = "JSTACK_QUALITY_POLICY"
+SCOPES = ("planning", "tests", "implementation")
+CHECK_KINDS = ("command", "review")
+CHECK_STAGES = ("task", "candidate")
+BLOCKING_SEVERITIES = ("blocking", "error", "critical", "high")
+DEFAULT_PLANNING_PATHS = ("*.md", "**/*.md", "docs/**")
+
+_POLICY_FIELDS = ("version", "required", "sources", "authorization", "checks")
+_SOURCES_FIELDS = ("requirements", "plan", "decisions")
+_AUTH_FIELDS = ("default_scope", "tasks", "planning_paths")
+_CHECK_FIELDS = ("id", "kind", "mandatory", "stage", "criteria", "applies_to",
+                 "command", "skill", "runner", "runners", "timeout_seconds")
+_APPLIES_FIELDS = ("tasks", "globs")
+_SKILL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def policy_hash(policy):
+    """SHA-256 of the canonical policy JSON, or None without a policy."""
+    if not isinstance(policy, dict):
+        return None
+    canonical = json.dumps(policy, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _git_text(repo, args, timeout=30):
+    try:
+        proc = subprocess.run(["git", "-C", repo] + list(args),
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def diff_files(repo, base, head):
+    """Files changed base..head, or None when the diff cannot be read."""
+    if not repo or not base or not head:
+        return None
+    out = _git_text(repo, ["diff", "--name-only", "%s..%s" % (base, head)])
+    if out is None:
+        return None
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _read_policy_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle), []
+    except FileNotFoundError:
+        return None, None  # absent sentinel: (None, None)
+    except (OSError, ValueError) as exc:
+        return None, ["policy %s: unreadable or malformed JSON (%s)" % (path, exc)]
+
+
+def resolve_policy(repo, policy_arg=None, base_sha=None, environ=None):
+    """Resolve the project policy. Returns a result dict.
+
+    Precedence: explicit path (argument, then JSTACK_QUALITY_POLICY),
+    then `--policy-base` in git, then the working-tree file. ``state``
+    is ``absent``, ``ok`` or ``invalid``; absent is distinct from a
+    required-but-missing policy (callers combine ``required`` with
+    ``state``). Never raises.
+    """
+    environ = os.environ if environ is None else environ
+    explicit = policy_arg or environ.get(POLICY_ENV) or None
+    result = {"state": "absent", "policy": None, "errors": [], "hash": None,
+              "source": None, "version": None, "path": POLICY_REL_PATH}
+    text = None
+    if explicit:
+        result["source"] = "explicit"
+        result["path"] = explicit
+        data, errors = _read_policy_file(explicit)
+        if errors is None:
+            return result  # explicitly named but absent: state stays absent
+        if errors:
+            result.update(state="invalid", errors=errors)
+            return result
+        return _finish(result, data)
+    if base_sha and repo:
+        result["source"] = "base:%s" % base_sha
+        text = _git_text(repo, ["show", "%s:%s" % (base_sha, POLICY_REL_PATH)])
+        if text is None:
+            # No policy at base: absent (not an error; CI compares with head).
+            return result
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            result.update(state="invalid",
+                          errors=["policy at %s: malformed JSON (%s)" % (base_sha, exc)])
+            return result
+        return _finish(result, data)
+    if repo:
+        path = os.path.join(repo, POLICY_REL_PATH)
+        if os.path.isfile(path):
+            result["source"] = "worktree"
+            data, errors = _read_policy_file(path)
+            if errors:
+                result.update(state="invalid", errors=errors)
+                return result
+            return _finish(result, data)
+    return result
+
+
+def _finish(result, data):
+    errors = validate_policy(data)
+    if errors:
+        result.update(state="invalid", errors=errors, policy=None)
+        return result
+    result.update(state="ok", policy=data, hash=policy_hash(data),
+                  version=data.get("version"))
+    return result
+
+
+def _str_list(value):
+    return isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
+
+
+def validate_check(check, prefix="check"):
+    """Errors for one check object (policy or run-specific); [] when valid."""
+    errors = []
+    if not isinstance(check, dict):
+        return ["%s must be an object" % prefix]
+    unknown = sorted(set(check) - set(_CHECK_FIELDS))
+    if unknown:
+        errors.append("%s: unknown field(s) %s (want %s)"
+                      % (prefix, ", ".join(unknown), ", ".join(_CHECK_FIELDS)))
+    cid = check.get("id")
+    if not isinstance(cid, str) or not cid.strip():
+        errors.append("%s.id must be a non-empty string" % prefix)
+    kind = check.get("kind")
+    if kind not in CHECK_KINDS:
+        errors.append("%s.kind must be one of %s" % (prefix, ", ".join(CHECK_KINDS)))
+    if not isinstance(check.get("mandatory"), bool):
+        errors.append("%s.mandatory must be a boolean" % prefix)
+    if check.get("stage") not in CHECK_STAGES:
+        errors.append("%s.stage must be one of %s" % (prefix, ", ".join(CHECK_STAGES)))
+    if not _str_list(check.get("criteria")) or not check.get("criteria"):
+        errors.append("%s.criteria must be a non-empty list of criterion ids" % prefix)
+    applies = check.get("applies_to")
+    if applies is not None:
+        if not isinstance(applies, dict):
+            errors.append("%s.applies_to must be an object" % prefix)
+        else:
+            unknown_a = sorted(set(applies) - set(_APPLIES_FIELDS))
+            if unknown_a:
+                errors.append("%s.applies_to: unknown field(s) %s (want %s)"
+                              % (prefix, ", ".join(unknown_a), ", ".join(_APPLIES_FIELDS)))
+            for field in _APPLIES_FIELDS:
+                if field in applies and not _str_list(applies[field]):
+                    errors.append("%s.applies_to.%s must be a list of strings" % (prefix, field))
+    if kind == "command":
+        command = check.get("command")
+        if not _str_list(command) or not command:
+            errors.append("%s.command must be a non-empty argv list for a command check" % prefix)
+        if "skill" in check:
+            errors.append("%s.skill is only valid for a review check" % prefix)
+    if kind == "review":
+        skill = check.get("skill")
+        if not isinstance(skill, str) or not _SKILL_RE.match(skill or ""):
+            errors.append("%s.skill must be 'name@version' for a review check" % prefix)
+        if "command" in check:
+            errors.append("%s.command is only valid for a command check" % prefix)
+        for field in ("runner", "runners"):
+            if field in check and not _str_list(check[field] if field == "runners" else [check[field]]):
+                errors.append("%s.%s must name runner(s)" % (prefix, field))
+    timeout = check.get("timeout_seconds")
+    if timeout is not None and (not isinstance(timeout, (int, float))
+                                or isinstance(timeout, bool) or timeout <= 0):
+        errors.append("%s.timeout_seconds must be a positive number" % prefix)
+    return errors
+
+
+def validate_policy(policy):
+    """Errors for a whole policy object; [] when valid. Fails closed."""
+    errors = []
+    if not isinstance(policy, dict):
+        return ["policy must be a JSON object"]
+    unknown = sorted(set(policy) - set(_POLICY_FIELDS))
+    if unknown:
+        errors.append("policy: unknown field(s) %s (want %s)"
+                      % (", ".join(unknown), ", ".join(_POLICY_FIELDS)))
+    if policy.get("version") != POLICY_VERSION:
+        errors.append("policy.version must be %d" % POLICY_VERSION)
+    if "required" in policy and not isinstance(policy.get("required"), bool):
+        errors.append("policy.required must be a boolean")
+    sources = policy.get("sources")
+    if sources is not None:
+        if not isinstance(sources, dict):
+            errors.append("policy.sources must be an object")
+        else:
+            unknown_s = sorted(set(sources) - set(_SOURCES_FIELDS))
+            if unknown_s:
+                errors.append("policy.sources: unknown field(s) %s (want %s)"
+                              % (", ".join(unknown_s), ", ".join(_SOURCES_FIELDS)))
+            for field in _SOURCES_FIELDS:
+                value = sources.get(field)
+                if value is not None and not (isinstance(value, str) and value.strip()
+                                               or _str_list(value)):
+                    errors.append("policy.sources.%s must be a path or list of paths" % field)
+    auth = policy.get("authorization")
+    if auth is not None:
+        if not isinstance(auth, dict):
+            errors.append("policy.authorization must be an object")
+        else:
+            unknown_a = sorted(set(auth) - set(_AUTH_FIELDS))
+            if unknown_a:
+                errors.append("policy.authorization: unknown field(s) %s (want %s)"
+                              % (", ".join(unknown_a), ", ".join(_AUTH_FIELDS)))
+            if "default_scope" in auth and auth.get("default_scope") not in SCOPES:
+                errors.append("policy.authorization.default_scope must be one of %s"
+                              % ", ".join(SCOPES))
+            tasks = auth.get("tasks")
+            if tasks is not None:
+                if not isinstance(tasks, dict):
+                    errors.append("policy.authorization.tasks must be an object (task id -> scope)")
+                else:
+                    for tid, scope in tasks.items():
+                        if scope not in SCOPES:
+                            errors.append("policy.authorization.tasks[%r] must be one of %s"
+                                          % (tid, ", ".join(SCOPES)))
+            if "planning_paths" in auth and not _str_list(auth.get("planning_paths")):
+                errors.append("policy.authorization.planning_paths must be a list of globs")
+    checks = policy.get("checks")
+    if checks is None:
+        errors.append("policy.checks is required (use [] for a policy with no checks)")
+    elif not isinstance(checks, list):
+        errors.append("policy.checks must be a list")
+    else:
+        seen = set()
+        for i, check in enumerate(checks):
+            errors.extend(validate_check(check, "policy.checks[%d]" % i))
+            cid = check.get("id") if isinstance(check, dict) else None
+            if isinstance(cid, str):
+                if cid in seen:
+                    errors.append("policy.checks: duplicate check id %s" % cid)
+                seen.add(cid)
+    return errors
+
+
+def validate_graph_quality(graph):
+    """Errors for optional graph/task quality fields; [] when absent/valid."""
+    errors = []
+    quality = graph.get("quality") if isinstance(graph, dict) else None
+    if quality is not None:
+        if not isinstance(quality, dict):
+            errors.append("quality must be an object")
+        else:
+            unknown = sorted(set(quality) - {"require_policy", "run_checks"})
+            if unknown:
+                errors.append("quality: unknown field(s) %s (want require_policy, run_checks)"
+                              % ", ".join(unknown))
+            if "require_policy" in quality and not isinstance(quality.get("require_policy"), bool):
+                errors.append("quality.require_policy must be a boolean")
+            for i, check in enumerate(quality.get("run_checks") or []):
+                errors.extend(validate_check(check, "quality.run_checks[%d]" % i))
+    for task in (graph.get("tasks") or []) if isinstance(graph, dict) else []:
+        if not isinstance(task, dict):
+            continue
+        tid = task.get("id") or "?"
+        scope = task.get("authorized_scope")
+        if scope is not None and scope not in SCOPES:
+            errors.append("%s: authorized_scope must be one of %s" % (tid, ", ".join(SCOPES)))
+        for i, check in enumerate(task.get("run_checks") or []):
+            errors.extend(validate_check(check, "%s: run_checks[%d]" % (tid, i)))
+        for i, review in enumerate(task.get("quality_reviews") or []):
+            prefix = "%s: quality_reviews[%d]" % (tid, i)
+            if not isinstance(review, dict):
+                errors.append("%s must be an object" % prefix)
+                continue
+            for field in ("check_id", "sha", "verdict", "skill"):
+                if not review.get(field):
+                    errors.append("%s missing %s" % (prefix, field))
+            if review.get("sha") and not _SHA_RE.match(str(review["sha"])):
+                errors.append("%s sha must be a full 40-hex SHA" % prefix)
+            if review.get("verdict") not in ("pass", "fail", None):
+                errors.append("%s verdict must be pass or fail" % prefix)
+            if review.get("status") not in (None, "completed", "timeout", "error"):
+                errors.append("%s status must be completed, timeout or error" % prefix)
+    return errors
+
+
+def policy_required(graph, resolved, require_flag=False):
+    """True when a missing policy is a blocker rather than 'never opted in'."""
+    if require_flag:
+        return True
+    quality = graph.get("quality") if isinstance(graph, dict) else None
+    if isinstance(quality, dict) and quality.get("require_policy"):
+        return True
+    policy = resolved.get("policy") if resolved else None
+    return bool(isinstance(policy, dict) and policy.get("required"))
+
+
+def opted_in(graph, resolved):
+    """True when quality rules apply at all; False preserves old behavior."""
+    if resolved and resolved.get("state") in ("ok", "invalid"):
+        return True
+    if isinstance(graph, dict) and graph.get("quality"):
+        return True
+    for task in (graph.get("tasks") or []) if isinstance(graph, dict) else []:
+        if isinstance(task, dict) and (task.get("quality_reviews") or task.get("run_checks")):
+            return True
+        if isinstance(task, dict):
+            for ver in task.get("verifications") or []:
+                if isinstance(ver, dict) and ver.get("check_id"):
+                    return True
+    return False
+
+
+def effective_checks(graph, policy, task=None):
+    """Policy checks plus run-scoped additions (graph/task), origin-tagged."""
+    out = []
+    for check in (policy or {}).get("checks") or []:
+        out.append(dict(check, origin="policy"))
+    quality = graph.get("quality") if isinstance(graph, dict) else None
+    if isinstance(quality, dict):
+        for check in quality.get("run_checks") or []:
+            if isinstance(check, dict):
+                out.append(dict(check, origin="run"))
+    if task is not None:
+        for check in task.get("run_checks") or []:
+            if isinstance(check, dict):
+                out.append(dict(check, origin="run"))
+    return out
+
+
+def check_applies(check, task):
+    """Selection rule: applies_to tasks/globs; absent applies to the task."""
+    applies = check.get("applies_to")
+    if not isinstance(applies, dict) or not applies:
+        return True
+    if task.get("id") in (applies.get("tasks") or []):
+        return True
+    globs = applies.get("globs") or []
+    if not globs:
+        return False
+    for entry in task.get("scope") or []:
+        for pattern in globs:
+            if fnmatch.fnmatch(entry, pattern) or fnmatch.fnmatch(entry.rstrip("/"), pattern.rstrip("/")):
+                return True
+            if entry == pattern or entry.startswith(pattern.rstrip("/") + "/") \
+                    or pattern.rstrip("/").startswith(entry.rstrip("/") + "/"):
+                return True
+    return False
+
+
+def applicable_checks(graph, policy, task, stage=None):
+    checks = [c for c in effective_checks(graph, policy, task)
+              if check_applies(c, task)]
+    if stage:
+        checks = [c for c in checks if c.get("stage") == stage]
+    return checks
+
+
+def task_authorized_scope(policy, task):
+    if task.get("authorized_scope") in SCOPES:
+        return task["authorized_scope"]
+    auth = (policy or {}).get("authorization") or {}
+    tasks = auth.get("tasks") or {}
+    if tasks.get(task.get("id")) in SCOPES:
+        return tasks[task.get("id")]
+    if auth.get("default_scope") in SCOPES:
+        return auth["default_scope"]
+    return "implementation"
+
+
+def planning_paths(policy):
+    auth = (policy or {}).get("authorization") or {}
+    paths = auth.get("planning_paths")
+    return paths if _str_list(paths) and paths else list(DEFAULT_PLANNING_PATHS)
+
+
+def _path_matches(path, patterns):
+    for pattern in patterns:
+        if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(path, pattern.lstrip("/")):
+            return True
+        if pattern.endswith("/**") and path.startswith(pattern[:-3] + "/"):
+            return True
+    return False
+
+
+# ----------------------------------------------------------------------
+# Evidence evaluation
+# ----------------------------------------------------------------------
+
+def _criteria_covered(required, covered):
+    required = set(required or [])
+    covered = set(covered or [])
+    return required.issubset(covered), sorted(required - covered)
+
+
+def _command_evidence(task, check, revision, current_hash):
+    """(state, reason) for a command check; state pass/fail/missing/stale/untrusted."""
+    records = [v for v in task.get("verifications") or []
+               if isinstance(v, dict) and v.get("check_id") == check.get("id")]
+    if not records:
+        return "missing", "no cli-run evidence recorded for check %s" % check.get("id")
+    usable = [v for v in records if not revision or v.get("revision") == revision]
+    if revision and not usable:
+        return "stale", ("evidence for %s is at old revision(s) %s, not %s"
+                         % (check.get("id"),
+                            ", ".join(sorted({str(v.get("revision")) for v in records})), revision))
+    for record in usable:
+        if record.get("result") == "pass" and record.get("kind") == "cli-run" \
+                and not record.get("timed_out"):
+            if current_hash and record.get("policy_sha256") != current_hash:
+                continue
+            ok, missing_crit = _criteria_covered(check.get("criteria"), record.get("criteria"))
+            if ok:
+                return "pass", ""
+            usable_pass_missing = missing_crit
+            break
+    else:
+        usable_pass_missing = None
+    passes = [v for v in usable if v.get("result") == "pass" and not v.get("timed_out")]
+    if passes and all(v.get("kind") != "cli-run" for v in passes):
+        return "untrusted", ("evidence for %s is attested only (self-authored); "
+                             "run it via run-verification or let CI rerun it" % check.get("id"))
+    if passes and current_hash:
+        return "stale", ("pass evidence for %s is not bound to the current policy "
+                         "hash %s" % (check.get("id"), current_hash))
+    if usable_pass_missing:
+        return "stale", ("pass evidence for %s does not cover criteria %s"
+                         % (check.get("id"), ", ".join(usable_pass_missing)))
+    if any(v.get("timed_out") for v in usable):
+        return "fail", "evidence for %s timed out" % check.get("id")
+    return "fail", "evidence for %s at this revision failed" % check.get("id")
+
+
+def _review_evidence(task, check, revision, current_hash):
+    """(state, reason) for a review check. Declared/attempted != completed pass."""
+    records = [r for r in task.get("quality_reviews") or []
+               if isinstance(r, dict) and r.get("check_id") == check.get("id")]
+    if not records:
+        return "missing", ("no completed review recorded for %s (skill %s); "
+                           "a declared or attempted review is not a pass"
+                           % (check.get("id"), check.get("skill")))
+    usable = [r for r in records if not revision or r.get("sha") == revision]
+    if revision and not usable:
+        return "stale", ("review for %s is at old revision(s) %s, not %s"
+                         % (check.get("id"),
+                            ", ".join(sorted({str(r.get("sha")) for r in records})), revision))
+    record = usable[-1]
+    if record.get("status") == "timeout":
+        return "fail", "review for %s timed out; treated as not passed" % check.get("id")
+    if record.get("status") not in (None, "completed"):
+        return "fail", "review for %s ended with status %s" % (check.get("id"), record.get("status"))
+    if record.get("verdict") != "pass":
+        return "fail", "review for %s failed" % check.get("id")
+    if check.get("skill") and record.get("skill") != check.get("skill"):
+        return "stale", ("review for %s used skill %r, not required %r (stale skill version)"
+                         % (check.get("id"), record.get("skill"), check.get("skill")))
+    if current_hash and record.get("policy_sha256") != current_hash:
+        return "stale", ("review for %s is not bound to the current policy hash %s"
+                         % (check.get("id"), current_hash))
+    blocking = [f for f in record.get("findings") or []
+                if isinstance(f, dict) and str(f.get("severity", "")).lower() in BLOCKING_SEVERITIES]
+    if blocking:
+        return "fail", ("review for %s passed but carries %d blocking finding(s); "
+                        "a pass verdict with blocking findings is not a pass"
+                        % (check.get("id"), len(blocking)))
+    ok, missing_crit = _criteria_covered(check.get("criteria"), record.get("criteria"))
+    if not ok:
+        return "stale", ("review for %s does not cover criteria %s"
+                         % (check.get("id"), ", ".join(missing_crit)))
+    return "pass", ""
+
+
+def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, repo=None):
+    """Evaluate applicable checks for one task.
+
+    Returns {"blockers": [...], "advisory": [...], "satisfied": [ids]}.
+    Mandatory non-pass evidence blocks; advisory non-pass stays visible.
+    ``revision`` None means: task stage at reviewed/tip SHA, candidate
+    stage at the graph candidate (or tip).
+    """
+    blockers, advisory, satisfied = [], [], []
+    current_hash = resolved.get("hash") if resolved else None
+    if resolved and resolved.get("state") == "invalid":
+        blockers.append({"task": task.get("id"), "check": None, "kind": "policy",
+                         "reason": "invalid policy: %s" % "; ".join(resolved.get("errors") or [])})
+    review_sha = ((task.get("review") or {}).get("sha") or task.get("tip_sha"))
+    for check in applicable_checks(graph, policy, task, stage=stage):
+        if check.get("stage") == "candidate":
+            check_revision = revision or graph.get("candidate_sha") or review_sha
+        else:
+            check_revision = revision or review_sha
+        if check.get("kind") == "command":
+            state, reason = _command_evidence(task, check, check_revision, current_hash)
+        else:
+            state, reason = _review_evidence(task, check, check_revision, current_hash)
+        entry = {"task": task.get("id"), "check": check.get("id"), "kind": check.get("kind"),
+                 "stage": check.get("stage"), "origin": check.get("origin"),
+                 "state": state, "reason": reason,
+                 "criteria": check.get("criteria") or [],
+                 "skill": check.get("skill"), "revision": check_revision}
+        if state == "pass":
+            satisfied.append(check.get("id"))
+        elif check.get("mandatory"):
+            blockers.append(entry)
+        else:
+            advisory.append(entry)
+    # Planning-only authorization: implementation files in the diff block.
+    if repo and task_authorized_scope(policy, task) == "planning":
+        base = task.get("base_sha")
+        head = check_revision_head(task, revision)
+        changed = diff_files(repo, base, head)
+        if changed is None:
+            blockers.append({"task": task.get("id"), "check": None, "kind": "diff",
+                             "reason": "planning-only task: diff cannot be read (fail closed)"})
+        else:
+            outside = [p for p in changed if not _path_matches(p, planning_paths(policy))]
+            if outside:
+                blockers.append({"task": task.get("id"), "check": None, "kind": "diff",
+                                 "reason": ("planning-only task changed implementation files: %s"
+                                            % ", ".join(outside))})
+    return {"blockers": blockers, "advisory": advisory, "satisfied": satisfied}
+
+
+def check_revision_head(task, revision):
+    if revision:
+        return revision
+    return (task.get("review") or {}).get("sha") or task.get("tip_sha")
+
+
+def evaluate_gate(graph, policy, resolved, repo=None, candidate=None, task_id=None,
+                  require_flag=False):
+    """Whole-graph gate result for CI. Works with no jstack evidence at all."""
+    blockers, advisory, satisfied = [], [], []
+    if resolved and resolved.get("state") == "invalid":
+        blockers.append({"task": None, "check": None, "kind": "policy",
+                         "reason": "invalid policy: %s" % "; ".join(resolved.get("errors") or [])})
+    if resolved and resolved.get("state") == "absent" and policy_required(graph, resolved, require_flag):
+        blockers.append({"task": None, "check": None, "kind": "policy",
+                         "reason": "required project policy is missing (%s); "
+                                   "a missing required policy is not 'never opted in'"
+                                   % POLICY_REL_PATH})
+    candidate = candidate or graph.get("candidate_sha")
+    for task in graph.get("tasks") or []:
+        if not isinstance(task, dict) or not task.get("id"):
+            continue
+        if task_id and task.get("id") != task_id:
+            continue
+        result = evaluate_checks(graph, policy, resolved, task, repo=repo)
+        # Candidate-stage evidence binds to the candidate revision.
+        cand = evaluate_checks(graph, policy, resolved, task, revision=candidate,
+                               stage="candidate")
+        seen = set()
+        for entry in result["blockers"] + cand["blockers"]:
+            key = (entry.get("check"), entry.get("kind"), entry.get("reason"))
+            if key not in seen:
+                seen.add(key)
+                blockers.append(entry)
+        advisory.extend(result["advisory"] + cand["advisory"])
+        satisfied.extend(result["satisfied"] + cand["satisfied"])
+    return {"ok": not blockers, "blockers": blockers, "advisory": advisory,
+            "satisfied": sorted(set(satisfied)),
+            "candidate_sha": candidate,
+            "policy": {"state": resolved.get("state") if resolved else "absent",
+                       "hash": resolved.get("hash") if resolved else None,
+                       "version": resolved.get("version") if resolved else None,
+                       "source": resolved.get("source") if resolved else None}}
+
+
+def weakening_blockers(base_policy, head_policy):
+    """Blockers when a head policy drops/downgrades/changes a mandatory check."""
+    blockers = []
+    if not isinstance(base_policy, dict):
+        return blockers
+    head_by_id = {c.get("id"): c for c in (head_policy or {}).get("checks") or []
+                  if isinstance(c, dict)}
+    for check in base_policy.get("checks") or []:
+        if not isinstance(check, dict) or not check.get("mandatory"):
+            continue
+        cid = check.get("id")
+        head = head_by_id.get(cid)
+        if head is None:
+            blockers.append({"task": None, "check": cid, "kind": "policy",
+                             "reason": "policy weakening: mandatory check %s removed "
+                                       "relative to the trusted base policy" % cid})
+        elif not head.get("mandatory"):
+            blockers.append({"task": None, "check": cid, "kind": "policy",
+                             "reason": "policy weakening: mandatory check %s downgraded "
+                                       "to advisory relative to the trusted base policy" % cid})
+        elif head.get("command") != check.get("command") or head.get("skill") != check.get("skill"):
+            blockers.append({"task": None, "check": cid, "kind": "policy",
+                             "reason": "policy weakening: mandatory check %s changed its "
+                                       "%s relative to the trusted base policy"
+                                       % (cid, "command" if check.get("kind") == "command" else "skill")})
+    return blockers
+
+
+def rerun_commands(repo, checks, timeout_default=600):
+    """Run mandatory command checks now in ``repo`` (cleaned environment).
+
+    Returns [{check, result, exit_code, timed_out}]. Never a shell string.
+    """
+    results = []
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ")
+           if k in os.environ}
+    for check in checks:
+        if check.get("kind") != "command" or not check.get("mandatory"):
+            continue
+        argv = list(check.get("command") or [])
+        timeout = check.get("timeout_seconds") or timeout_default
+        try:
+            proc = subprocess.run(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=float(timeout))
+            results.append({"check": check.get("id"), "result": "pass" if proc.returncode == 0 else "fail",
+                            "exit_code": proc.returncode, "timed_out": False})
+        except subprocess.TimeoutExpired:
+            results.append({"check": check.get("id"), "result": "fail",
+                            "exit_code": None, "timed_out": True})
+        except (OSError, ValueError) as exc:
+            results.append({"check": check.get("id"), "result": "fail",
+                            "exit_code": None, "timed_out": False, "reason": str(exc)})
+    return results
+
+
+# ----------------------------------------------------------------------
+# Preflight + questions
+# ----------------------------------------------------------------------
+
+def question_context(graph, task, current_hash):
+    """Hash of the inputs an answer binds to; a change reopens the question."""
+    payload = {"policy": current_hash,
+               "task": None if task is None else {
+                   "id": task.get("id"), "title": task.get("title"),
+                   "criteria": task.get("acceptance_criteria") or [],
+                   "scope": task.get("scope") or [],
+                   "traces_to": task.get("traces_to") or []}}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _question_for(task):
+    return None if task is None else question_context(None, task, None)
+
+
+def build_preflight(graph, policy, resolved, task_id=None, available_skills=None,
+                    require_flag=False):
+    """Read-only resolved plan: goal, checks, open questions, blockers."""
+    current_hash = resolved.get("hash") if resolved else None
+    questions_by_id = {}
+    for q in graph.get("questions") or []:
+        if isinstance(q, dict) and q.get("id"):
+            questions_by_id[q["id"]] = q
+    tasks_out, blockers = [], []
+    if resolved and resolved.get("state") == "absent" and policy_required(graph, resolved, require_flag):
+        blockers.append({"task": None, "kind": "policy",
+                         "reason": "required project policy is missing"})
+    if resolved and resolved.get("state") == "invalid":
+        blockers.append({"task": None, "kind": "policy",
+                         "reason": "invalid policy: %s" % "; ".join(resolved.get("errors") or [])})
+    for task in graph.get("tasks") or []:
+        if not isinstance(task, dict) or not task.get("id"):
+            continue
+        if task_id and task.get("id") != task_id:
+            continue
+        ctx = question_context(graph, task, current_hash)
+        task_questions = []
+        required_qs = []
+        for dep in task.get("blocked_by") or []:
+            q = questions_by_id.get(dep)
+            if q is None:
+                continue
+            stale = bool(q.get("answered") and q.get("context_sha256")
+                         and q.get("context_sha256") != ctx)
+            answered = bool(q.get("answered")) and not stale
+            entry = {"id": dep, "text": q.get("text") or "", "required": True,
+                     "task": task.get("id"), "answered": answered,
+                     "stale_answer": stale, "recommendation": q.get("recommendation")}
+            task_questions.append(entry)
+            if not answered:
+                required_qs.append(entry)
+        # Unblocked-by questions attached to this task via a `task` field.
+        for qid, q in questions_by_id.items():
+            if q.get("task") == task.get("id") and qid not in (task.get("blocked_by") or []):
+                stale = bool(q.get("answered") and q.get("context_sha256")
+                             and q.get("context_sha256") != ctx)
+                answered = bool(q.get("answered")) and not stale
+                entry = {"id": qid, "text": q.get("text") or "",
+                         "required": bool(q.get("required")), "task": task.get("id"),
+                         "answered": answered, "stale_answer": stale,
+                         "recommendation": q.get("recommendation")}
+                task_questions.append(entry)
+                if entry["required"] and not answered:
+                    required_qs.append(entry)
+        mandatory, advisory, missing = [], [], []
+        for check in applicable_checks(graph, policy, task):
+            summary = {"id": check.get("id"), "kind": check.get("kind"),
+                       "stage": check.get("stage"), "criteria": check.get("criteria") or [],
+                       "origin": check.get("origin"), "skill": check.get("skill"),
+                       "command": check.get("command")}
+            (mandatory if check.get("mandatory") else advisory).append(summary)
+            if check.get("kind") == "review" and check.get("mandatory"):
+                if available_skills is not None and check.get("skill") not in available_skills:
+                    missing.append({"check": check.get("id"), "kind": "reviewer",
+                                    "reason": "required reviewer %s is unavailable" % check.get("skill")})
+                    blockers.append({"task": task.get("id"), "kind": "reviewer",
+                                     "check": check.get("id"),
+                                     "reason": "required reviewer %s unavailable; independent "
+                                               "tasks continue, this review is blocked" % check.get("skill")})
+                elif available_skills is None:
+                    missing.append({"check": check.get("id"), "kind": "reviewer",
+                                    "reason": "reviewer availability unknown for %s" % check.get("skill")})
+        for entry in required_qs:
+            blockers.append({"task": task.get("id"), "kind": "question", "question": entry["id"],
+                             "reason": "required question %s unanswered%s"
+                                       % (entry["id"], " (earlier answer stale)" if entry["stale_answer"] else "")})
+        scope = task_authorized_scope(policy, task)
+        tasks_out.append({
+            "id": task.get("id"), "title": task.get("title"), "status": task.get("status"),
+            "traces_to": task.get("traces_to") or [],
+            "acceptance_criteria": task.get("acceptance_criteria") or [],
+            "blocked_by": task.get("blocked_by") or [], "authorized_scope": scope,
+            "implementation_blocked": scope == "planning",
+            "mandatory_checks": mandatory, "advisory_checks": advisory,
+            "missing": missing, "questions": task_questions,
+            "ready": all(_is_satisfied(graph, questions_by_id, d) for d in task.get("blocked_by") or [])})
+    suggestions = []
+    if resolved and resolved.get("state") == "absent":
+        suggestions.append({
+            "id": "Q-policy-suggest", "required": False, "task": None, "answered": False,
+            "text": "No project policy found. Keep the current checks, add a review "
+                    "for this run, or define a reusable project policy?",
+            "recommendation": "Keep the current checks for this run; define a policy "
+                              "only if these checks should apply to every run.",
+            "consequence": "Optional: does not block work and is never persisted silently."})
+    sources = (policy or {}).get("sources") or {}
+    return {"policy": {"state": resolved.get("state") if resolved else "absent",
+                       "hash": current_hash,
+                       "version": resolved.get("version") if resolved else None,
+                       "source": resolved.get("source") if resolved else None,
+                       "required_missing": bool(resolved and resolved.get("state") == "absent"
+                                                 and policy_required(graph, resolved, require_flag))},
+            "sources": sources,
+            "goal": " ".join("%s: %s" % (t["id"], t.get("title") or "") for t in tasks_out) or "no tasks",
+            "tasks": tasks_out, "suggestions": suggestions, "blockers": blockers,
+            "ok": not blockers}
+
+
+def _is_satisfied(graph, questions_by_id, dep):
+    if dep in questions_by_id:
+        return bool(questions_by_id[dep].get("answered"))
+    for task in graph.get("tasks") or []:
+        if isinstance(task, dict) and task.get("id") == dep:
+            return task.get("status") in ("integrated", "verified", "done")
+    return False
+
+
+def brief_lines(graph, policy, task):
+    """Builder/reviewer brief lines naming criteria and applicable checks."""
+    lines = ["quality checks for %s (criteria %s):"
+             % (task.get("id"), ", ".join(task.get("acceptance_criteria") or []) or "-")]
+    applicable = applicable_checks(graph, policy, task)
+    if not applicable:
+        lines.append("  - none configured (project policy absent or no check applies)")
+    for check in applicable:
+        level = "mandatory" if check.get("mandatory") else "advisory"
+        detail = (" ".join(check.get("command") or []) if check.get("kind") == "command"
+                  else "independent review skill %s" % check.get("skill"))
+        lines.append("  - [%s/%s] %s: %s (criteria %s)"
+                     % (level, check.get("stage"), check.get("id"), detail,
+                        ", ".join(check.get("criteria") or [])))
+    scope = task_authorized_scope(policy, task)
+    if scope != "implementation":
+        lines.append("  - authorized scope: %s (implementation %s)"
+                     % (scope, "blocked" if scope == "planning" else "limited"))
+    return lines
+
+
+# ----------------------------------------------------------------------
+# Structured review results
+# ----------------------------------------------------------------------
+
+def validate_review_result(result):
+    """Errors for a structured review result file; [] when recordable."""
+    errors = []
+    if not isinstance(result, dict):
+        return ["review result must be a JSON object"]
+    for field in ("check_id", "verdict", "sha", "skill", "reviewer"):
+        if not result.get(field):
+            errors.append("review result missing %s" % field)
+    if result.get("verdict") not in ("pass", "fail"):
+        errors.append("review result verdict must be pass or fail")
+    if result.get("status", "completed") not in ("completed", "timeout", "error"):
+        errors.append("review result status must be completed, timeout or error")
+    if result.get("sha") and not _SHA_RE.match(str(result["sha"])):
+        errors.append("review result sha must be a full 40-hex SHA")
+    skill = result.get("skill")
+    if isinstance(skill, str) and not _SKILL_RE.match(skill):
+        errors.append("review result skill must be 'name@version'")
+    criteria = result.get("criteria")
+    if criteria is not None and not _str_list(criteria):
+        errors.append("review result criteria must be a list of criterion ids")
+    for i, finding in enumerate(result.get("findings") or []):
+        if not isinstance(finding, dict):
+            errors.append("review result findings[%d] must be an object" % i)
+            continue
+        for field in ("id", "criterion", "severity", "message"):
+            if not finding.get(field):
+                errors.append("review result findings[%d] missing %s" % (i, field))
+    if result.get("verdict") == "pass" and result.get("status", "completed") != "completed":
+        errors.append("a timed-out or errored review cannot be recorded as pass")
+    return errors
+
