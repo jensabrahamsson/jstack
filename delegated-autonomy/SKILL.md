@@ -489,6 +489,7 @@ You coordinate. Builders and reviewers do focused work.
   attestation; the CI gate is what protects the branch. Feed blocking findings into the bounded repair loop and
   re-run affected checks after corrections. Before landing, `jstack
   quality gate` must pass at the combined candidate.
+- **Scheduling checks and repairs.** Loop on `jstack quality next --json` instead of remembering what is due: it only plans (never runs or writes). For each task in `parallel`, execute the listed action: the exact `run-verification --check-id` line, or register the reviewer run, run it through an agent profile and `quality record-review`; send `repair` to the builder within its budget. Tasks under `operator` (`answer_question`, `escalate`) go to the operator without stalling the rest: a decision is not a defect, and an exhausted repair budget needs a new diagnosis, never another blind retry. Stop looping at exit 0; exit 2 is an error to fix first.
 - **Assume other sessions share the machine and the repository.** Do
   multi-step work in your own worktree, not the main checkout. Run
   `git branch --show-current` right before every commit, stage explicit
