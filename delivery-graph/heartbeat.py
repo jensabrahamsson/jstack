@@ -1181,8 +1181,8 @@ def add_parsers(sub):
     st = _plan_opt(ssub.add_parser("start", help="take or refresh the lock (call again to refresh)"))
     st.add_argument("--pid", type=int, default=None, help="coordinator pid (default: TTL only)")
     st.add_argument("--ttl", type=int, default=None, help="seconds (default 2x heartbeat interval)")
-    _plan_opt(ssub.add_parser("stop"))
-    _plan_opt(ssub.add_parser("status"))
+    _plan_opt(ssub.add_parser("stop", help="release the coordinator session lock"))
+    _plan_opt(ssub.add_parser("status", help="show whether a coordinator session holds the lock"))
 
 
 def dispatch(args, repo):

@@ -3713,9 +3713,14 @@ def _abandon_child(proc, home=None):
 
 def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
                         runs_dir=None, repo=None, port=DEFAULT_PORT,
-                        poll_seconds=POLL_SECONDS, home=None,
+                        poll_seconds=None, home=None,
                         fetch_fn=None, spawn_fn=None, wait_fn=None):
     """Reuse a verified running cockpit or start one detached.
+
+    ``poll_seconds`` is the raw requested interval: None when the
+    operator did not pass --poll-seconds. Only an explicit request is
+    compared with a reused server's interval (the note); a new server
+    then gets the cockpit default.
 
     Returns {"url", "port", "suffix", "reused", "pid",
     "poll_seconds"} where poll_seconds is the effective interval
@@ -3723,7 +3728,9 @@ def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
     Raises TimeoutError when a newly spawned server never responds.
     The find-or-start sequence runs under the state flock so two
     simultaneous opens cannot both spawn."""
-    poll_seconds = validate_poll_seconds(poll_seconds)
+    requested = (None if poll_seconds is None
+                 else validate_poll_seconds(poll_seconds))
+    effective = requested if requested is not None else POLL_SECONDS
     fetch = fetch_fn or fetch_identity
     with _state_lock(home=home):
         existing = find_existing_cockpit(
@@ -3733,19 +3740,19 @@ def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
         if existing is not None:
             found_port, suffix, identity = existing
             have = identity.get("poll_seconds")
-            if have and have != poll_seconds:
+            if requested is not None and have and have != requested:
                 print("note: existing cockpit polls every %s s; stop it "
                       "with --stop and reopen to change" % have)
             return {
                 "url": "http://127.0.0.1:%d%s" % (found_port, suffix),
                 "port": found_port, "suffix": suffix, "reused": True,
                 "pid": identity.get("pid"),
-                "poll_seconds": identity.get("poll_seconds") or poll_seconds,
+                "poll_seconds": identity.get("poll_seconds") or effective,
             }
         spawn = spawn_fn or _spawn_cockpit_child
         proc = spawn(all_mode=all_mode, plan_path=plan_path,
                      registry_path=registry_path, runs_dir=runs_dir,
-                     repo=repo, port=port, poll_seconds=poll_seconds,
+                     repo=repo, port=port, poll_seconds=effective,
                      home=home)
         wait = wait_fn or _wait_for_child
         try:
@@ -3764,7 +3771,7 @@ def ensure_cockpit_open(all_mode=False, plan_path=None, registry_path=None,
             "url": "http://127.0.0.1:%d%s" % (actual_port, suffix),
             "port": actual_port, "suffix": suffix, "reused": False,
             "pid": proc.pid,
-            "poll_seconds": identity.get("poll_seconds") or poll_seconds,
+            "poll_seconds": identity.get("poll_seconds") or effective,
         }
 
 
@@ -3911,7 +3918,8 @@ def dispatch_cockpit(args, plan_path, repo):
                 all_mode=all_mode, plan_path=plan_abs,
                 registry_path=registry_path,
                 runs_dir=getattr(args, "runs_dir", None), repo=repo,
-                port=port, poll_seconds=poll_seconds)
+                port=port,
+                poll_seconds=getattr(args, "poll_seconds", None))
         except (TimeoutError, OSError, ValueError) as exc:
             print("error: %s" % exc)
             return 1
