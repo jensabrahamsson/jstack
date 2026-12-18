@@ -3418,7 +3418,7 @@ def main(argv=None):
     q_add.add_argument("--mandatory", action="store_true", help="treat as mandatory for this run (default: advisory)")
     q_add.add_argument("--stage", default="task", choices=("task", "candidate"))
     q_add.add_argument("--criteria", required=True, help="comma-separated criterion ids, e.g. AC1,AC2")
-    q_add.add_argument("--command", default=None, help="command check argv as a quoted string, e.g. 'python3 -m unittest discover'")
+    q_add.add_argument("--command", dest="command_text", default=None, help="command check argv as a quoted string, e.g. 'python3 -m unittest discover'")
     q_add.add_argument("--skill", default=None, help="review check skill as name@version")
     q_add.add_argument("--timeout-seconds", type=float, default=None)
     q_rec = quality_sub.add_parser("record-review", help="record a structured review result JSON file (verdict, findings, sha, skill, runner) as a quality review")
@@ -3591,10 +3591,10 @@ def _run_quality(args, text, graph, repo):
                      "stage": args.stage,
                      "criteria": [p.strip() for p in args.criteria.split(",") if p.strip()]}
             if args.kind == "command":
-                if not args.command:
+                if not args.command_text:
                     print("error: add-run-check --kind command needs --command")
                     return 1
-                check["command"] = shlex.split(args.command)
+                check["command"] = shlex.split(args.command_text)
             else:
                 if not args.skill:
                     print("error: add-run-check --kind review needs --skill name@version")
