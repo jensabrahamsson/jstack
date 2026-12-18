@@ -2,7 +2,7 @@
 """Deterministic fake independent reviewer for tests and the demo.
 
 No AI provider is involved. It inspects the diff base..head and fails
-with a blocking AC3 finding when a second table parser was introduced
+with a blocker AC3 finding when a second table parser was introduced
 (a new/changed file other than src/table_parser.py that defines its own
 ``parse_table``/``split_cells``, or a *parser2* file). Otherwise it
 passes. Output is the structured result JSON that
@@ -16,17 +16,20 @@ import sys
 
 
 def diff_files(repo, base, head):
-    proc = subprocess.run(["git", "-C", repo, "diff", "--name-only", "%s..%s" % (base, head)],
-                          capture_output=True, text=True)
+    """Changed paths base..head: both sides of a rename, never quoted."""
+    proc = subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", "diff",
+                           "--name-only", "-z", "--no-renames", base, head, "--"],
+                          capture_output=True)
     if proc.returncode != 0:
         return []
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return [raw.decode("utf-8", "surrogateescape") for raw in proc.stdout.split(b"\0") if raw]
 
 
 def file_at(repo, ref, path):
+    """File content at ``ref`` as text; binary bytes never crash the review."""
     proc = subprocess.run(["git", "-C", repo, "show", "%s:%s" % (ref, path)],
-                          capture_output=True, text=True)
-    return proc.stdout if proc.returncode == 0 else ""
+                          capture_output=True)
+    return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else ""
 
 
 def review(repo, base, head):
@@ -39,7 +42,7 @@ def review(repo, base, head):
         second_parser_name = "parser2" in path.rsplit("/", 1)[-1]
         if defines_parser or second_parser_name:
             findings.append({
-                "id": "F1", "criterion": "AC3", "severity": "blocking",
+                "id": "F1", "criterion": "AC3", "severity": "blocker",
                 "message": "%s introduces a second parser; reuse src/table_parser.py "
                            "per the architecture rule" % path})
     verdict = "fail" if findings else "pass"

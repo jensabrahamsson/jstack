@@ -1035,32 +1035,39 @@ def validate(graph):
 # Frontier
 # --------------------------------------------------------------------------
 
-def blocker_satisfied(graph, dep, task=None, policy_hash=None):
+_UNSET = _quality.UNSET if _quality is not None else object()
+
+
+def blocker_satisfied(graph, dep, task=None, policy_hash=_UNSET):
     """A question blocks until answered; an answer whose bound context no
-    longer matches (task inputs, and the policy hash when given) is stale
-    and counts as unanswered."""
+    longer matches (task inputs, and the policy hash when given; None
+    means no policy) is stale and counts as unanswered."""
     questions = questions_by_id(graph)
     if dep in questions:
         entry = questions[dep]
         if not entry.get("answered"):
             return False
-        if task is not None and _quality is not None:
-            bound = entry.get("task_context_sha256")
-            if bound and bound != _quality.question_context(graph, task, None):
-                return False
-            if policy_hash is not None and entry.get("context_sha256") \
-                    and entry["context_sha256"] != _quality.question_context(graph, task, policy_hash):
-                return False
+        if _quality is not None and _quality.answer_stale(graph, entry, task, policy_hash):
+            return False
         return True
     found = tasks_by_id(graph).get(dep)
     return bool(found) and found.get("status") in SATISFYING
 
 
-def ready_tasks(graph):
+def answer_policy_hash(repo):
+    """Current policy hash that recorded answers bind to (None: no policy),
+    or _UNSET when quality.py is unavailable."""
+    if _quality is None:
+        return _UNSET
+    return _quality.resolve_policy(repo).get("hash")
+
+
+def ready_tasks(graph, policy_hash=_UNSET):
     ready = []
     for task in graph["tasks"]:
         if task.get("status") in ("blocked", "ready"):
-            if all(blocker_satisfied(graph, d, task) for d in task.get("blocked_by") or []):
+            if all(blocker_satisfied(graph, d, task, policy_hash)
+                   for d in task.get("blocked_by") or []):
                 ready.append(task["id"])
     return ready
 
@@ -1995,6 +2002,14 @@ def quality_start_errors(graph, task, repo):
     # A planning-only task may start planning work; implementation is
     # refused at its review gate (see transition quality errors).
     _ = scope
+    questions = questions_by_id(graph)
+    for dep in task.get("blocked_by") or []:
+        entry = questions.get(dep)
+        if entry and entry.get("answered") \
+                and _quality.answer_stale(graph, entry, task, resolved.get("hash")):
+            errors.append("%s: the answer to %s is stale (its task or the quality policy "
+                          "changed since it was given); answer again with `jstack quality "
+                          "answer %s`" % (task["id"], dep, dep))
     return errors
 
 
@@ -2012,13 +2027,12 @@ def quality_transition_errors(graph, task, repo, revision, stage):
     return [prefix + entry["reason"] for entry in result["blockers"]]
 
 
-def start_guard_errors(graph, task):
+def start_guard_errors(graph, task, policy_hash=_UNSET):
     """Guards shared by every transition into `in_progress`."""
     errors = []
-    # Quality start refusals need the repo for policy resolution; the
-    # transition path re-checks with repo context via start_errors.
     tid = task["id"]
-    unmet = [d for d in task.get("blocked_by") or [] if not blocker_satisfied(graph, d, task)]
+    unmet = [d for d in task.get("blocked_by") or []
+             if not blocker_satisfied(graph, d, task, policy_hash)]
     if unmet:
         errors.append("%s: cannot start; blockers not satisfied: %s" % (tid, ", ".join(unmet)))
     errors.extend(_artifact_errors(task))
@@ -2150,12 +2164,14 @@ def transition_errors(graph, task, new_status, repo):
                          ", ".join(sorted(ALLOWED.get(old, set()))) or "none"))
         return errors
     if new_status == "ready":
-        unmet = [d for d in task.get("blocked_by") or [] if not blocker_satisfied(graph, d, task)]
+        policy_hash = answer_policy_hash(repo)
+        unmet = [d for d in task.get("blocked_by") or []
+                 if not blocker_satisfied(graph, d, task, policy_hash)]
         if unmet:
             errors.append("%s: cannot become ready; blockers not satisfied: %s"
                           % (tid, ", ".join(unmet)))
     if new_status == "in_progress":
-        errors.extend(start_guard_errors(graph, task))
+        errors.extend(start_guard_errors(graph, task, answer_policy_hash(repo)))
         errors.extend(quality_start_errors(graph, task, repo))
     if new_status == "review" and not task.get("tip_sha"):
         errors.append("%s: cannot enter review without a recorded tip_sha" % tid)
@@ -2348,7 +2364,7 @@ def _apply_record(args, task):
     return ""
 
 
-def _run_verification_errors(args, task, repo):
+def _run_verification_errors(args, task, repo, graph=None):
     """Shape and worktree refusals for run-verification.
 
     Runs inside both locks (machine lock held by main, plan lock held
@@ -2361,10 +2377,11 @@ def _run_verification_errors(args, task, repo):
     if not criteria:
         errors.append("%s: --criteria must name at least one criterion" % tid)
     cmd = list(getattr(args, "cmd", None) or [])
-    if not cmd:
+    check_id = getattr(args, "check_id", None)
+    if not cmd and not check_id:
         errors.append("%s: run-verification needs a command after -- " % tid
                       + "(for example: run-verification %s --criteria AC1 -- pytest -q)" % tid)
-    elif not cmd[0] or "\x00" in cmd[0] or any("\x00" in a for a in cmd):
+    elif cmd and (not cmd[0] or any("\x00" in a for a in cmd)):
         errors.append("%s: command arguments must not be empty or contain NUL" % tid)
     for label, value, allow_zero in (("timeout", getattr(args, "timeout", None), False),
                                      ("lock-timeout", getattr(args, "lock_timeout", None), True)):
@@ -2420,6 +2437,16 @@ def _run_verification_errors(args, task, repo):
                       "recorded at HEAD %s would not describe the code actually run"
                       % (tid, raw_worktree, head))
         return errors, None, None, env, secrets
+    if check_id:
+        policy_argv, check_error = _check_command_argv(args.check_id, graph, task, worktree)
+        if check_error:
+            return ["%s: %s" % (tid, check_error)], None, None, env, secrets
+        if cmd and cmd != policy_argv:
+            return ["%s: --check-id %s runs exactly the policy command %s, not %s; omit the "
+                    "argv after -- to run the policy command"
+                    % (tid, check_id, shlex.join(policy_argv), shlex.join(cmd))], \
+                None, None, env, secrets
+        cmd = args.cmd = list(policy_argv)
     shown = cmd[0]
     if "/" in shown:
         candidate = shown if os.path.isabs(shown) else os.path.join(worktree, shown)
@@ -2434,6 +2461,23 @@ def _run_verification_errors(args, task, repo):
     return [], worktree, head, env, secrets
 
 
+def _check_command_argv(check_id, graph, task, worktree):
+    """(argv, error): the command of quality check ``check_id`` as the
+    policy in the task worktree (plus the plan's run-scoped checks)
+    defines it. A check id that is not a command check is refused."""
+    if _quality is None:
+        return None, "--check-id needs quality.py (unavailable in this copy)"
+    resolved = _quality.resolve_policy(worktree)
+    if resolved.get("state") == "invalid":
+        return None, "--check-id: invalid quality policy: %s" % "; ".join(resolved["errors"])
+    check = next((c for c in _quality.effective_checks(graph or {}, resolved.get("policy"), task)
+                  if c.get("id") == check_id), None)
+    if check is None or check.get("kind") != "command":
+        return None, ("--check-id %s is not a command check of the quality policy or this "
+                      "task's run-scoped checks" % check_id)
+    return list(check.get("command") or []), None
+
+
 def _run_run_verification(args, text, graph, task, repo):
     """Execute one CLI-run verification and write its record itself.
 
@@ -2444,7 +2488,7 @@ def _run_run_verification(args, text, graph, task, repo):
     or timed-out command still writes a `fail` record (that is the
     evidence) and exits 1; only refusals write nothing.
     """
-    errors, worktree, head, env, secrets = _run_verification_errors(args, task, repo)
+    errors, worktree, head, env, secrets = _run_verification_errors(args, task, repo, graph)
     if errors:
         return report_errors(errors)
     try:
@@ -2926,7 +2970,7 @@ def dispatch_plan(args, graph, repo):
     root = args.worktree_root or os.path.join(
         os.path.dirname(os.path.abspath(repo)), os.path.basename(os.path.abspath(repo)) + "-wt")
     by_id = tasks_by_id(graph)
-    ready = ready_tasks(graph)
+    ready = ready_tasks(graph, answer_policy_hash(repo))
     for tid in args.task:
         if tid not in by_id:
             print("error: unknown task %s" % tid)
@@ -2957,7 +3001,7 @@ def dispatch_plan(args, graph, repo):
         if _quality is not None:
             qres = _quality.resolve_policy(repo)
             if _quality.opted_in(graph, qres):
-                quality_lines = _quality.brief_lines(graph, qres.get("policy"), task)
+                quality_lines = _quality.brief_lines(graph, qres.get("policy"), task, repo=repo)
         row = {"task": tid, "title": task.get("title"), "scope": task.get("scope") or [],
                "quality_brief": quality_lines,
                "branch": branch, "base": base, "worktree": worktree,
@@ -3438,6 +3482,9 @@ def main(argv=None):
     q_add.add_argument("--command", dest="command_text", default=None, help="command check argv as a quoted string, e.g. 'python3 -m unittest discover'")
     q_add.add_argument("--skill", default=None, help="review check skill as name@version")
     q_add.add_argument("--timeout-seconds", type=float, default=None)
+    q_add.add_argument("--propose-policy", action="store_true",
+                       help="instead of adding the check to this run, write it as a pending proposal to "
+                            ".jstack/quality.proposed.json for the operator to review; the policy file is never changed")
     q_rec = quality_sub.add_parser("record-review", help="record a structured review result JSON file (verdict, findings, sha, skill, runner) as a quality review")
     q_rec.add_argument("task")
     q_rec.add_argument("--result-file", required=True, help="JSON file with the structured reviewer result")
@@ -3447,7 +3494,7 @@ def main(argv=None):
     q_gate.add_argument("--candidate", default=None, help="candidate SHA for candidate-stage checks (default: plan candidate_sha)")
     q_gate.add_argument("--base", default=None, help="full 40-hex base SHA whose policy is trusted for weakening detection")
     q_gate.add_argument("--rerun-commands", action="store_true", help="local mode: also rerun mandatory command checks now (always on in CI mode)")
-    q_gate.add_argument("--ci", action="store_true", help="CI mode: trust only the base policy, the real BASE..HEAD diff, commands the gate reruns and review evidence from --evidence-dir; plan-recorded evidence is ignored (implied by --json when $CI is set)")
+    q_gate.add_argument("--ci", action="store_true", help="CI mode: trust only the base policy, the real BASE..HEAD diff, commands the gate reruns and review evidence from --evidence-dir; plan-recorded evidence is ignored (implied by a non-empty $CI alone)")
     q_gate.add_argument("--evidence-dir", default=None, help="CI mode: directory of review results from a trusted job; must be outside the checked-out work tree")
     q_gate.add_argument("--no-rerun", action="store_true", help="CI mode: evaluate evidence and diff but never execute the change's code (pair with a separate --rerun-only job)")
     q_gate.add_argument("--rerun-only", action="store_true", help="CI mode: only rerun mandatory command checks; reads no evidence and needs no --evidence-dir")
@@ -3600,6 +3647,26 @@ def _gate_usage_error(args, message):
     return 2
 
 
+def _plan_graph_at(repo, plan_path, rev):
+    """The plan graph as committed at ``rev`` (the trusted base), or None
+    when the plan is outside the repository, absent there or unparseable."""
+    top = run_git(repo, "rev-parse", "--show-toplevel") if repo else None
+    if not top or top[0] != 0:
+        return None
+    rel = os.path.relpath(os.path.realpath(plan_path), os.path.realpath(top[1].strip()))
+    if rel.startswith(os.pardir):
+        return None
+    got = run_git_raw(repo, "show", "%s:%s" % (rev, rel.replace(os.sep, "/")))
+    if not got or got[0] != 0:
+        return None
+    match = BLOCK_RE.search(got[1])
+    try:
+        graph = json.loads(match.group(1)) if match else None
+    except ValueError:
+        return None
+    return graph if isinstance(graph, dict) and isinstance(graph.get("tasks"), list) else None
+
+
 def _run_quality_gate(args, graph, repo, resolved, require_flag):
     ci = _gate_ci_mode(args)
     if getattr(args, "no_rerun", False) and getattr(args, "rerun_only", False):
@@ -3616,6 +3683,13 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
                                            "read from the protected base, never from the PR")
         if not head:
             return _gate_usage_error(args, "CI mode needs a git work tree with a HEAD")
+        status = run_git(repo, "status", "--porcelain", "--untracked-files=all")
+        if not status or status[0] != 0:
+            return _gate_usage_error(args, "CI mode cannot read git status; refusing")
+        if status[1].strip():
+            return _gate_usage_error(args, "CI mode refuses a dirty work tree (uncommitted or "
+                                           "untracked files); the gate checks HEAD %s exactly"
+                                     % head)
         candidate = getattr(args, "candidate", None)
         if candidate and candidate != head:
             return _gate_usage_error(args, "CI mode checks the checked-out HEAD %s; --candidate "
@@ -3629,12 +3703,19 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
             err = _quality.evidence_dir_error(repo, evidence_dir)
             if err:
                 return _gate_usage_error(args, err)
+            if rerun_mode == "both" and os.access(evidence_dir, os.W_OK):
+                return _gate_usage_error(
+                    args, "combined CI mode reruns the change's code in the job that reads "
+                          "evidence, so the evidence dir %s must be read-only for this "
+                          "process, but it is writable; mount it read-only or use the two-job "
+                          "split (--rerun-only and --no-rerun --evidence-dir)" % evidence_dir)
         base_res = _quality.resolve_policy(repo, base_sha=base_sha)
         head_res = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None))
         gate = _quality.evaluate_ci_gate(graph, base_res, head_res, repo, base_sha, head,
                                          evidence_dir=evidence_dir, require_flag=require_flag,
                                          task_id=getattr(args, "task", None),
-                                         rerun_mode=rerun_mode)
+                                         rerun_mode=rerun_mode,
+                                         base_graph=_plan_graph_at(repo, args.plan, base_sha))
         gate["blockers"] = graph_errors + gate["blockers"]
         gate["ok"] = not gate["blockers"]
         return _gate_emit(args, gate, gate.get("rerun") or [])
@@ -3691,6 +3772,54 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
     return _gate_emit(args, gate, rerun_results)
 
 
+def _propose_policy_check(repo, task, check):
+    """Append ``check`` to the pending proposals file; never the policy."""
+    if not repo:
+        print("error: --propose-policy needs a git repository for %s"
+              % _quality.PROPOSALS_REL_PATH)
+        return 1
+    proposals, error = _quality.load_proposals(repo)
+    if error:
+        print("error: %s; refusing to overwrite it" % error)
+        return 1
+    policy = _quality.resolve_policy(repo).get("policy") or {}
+    taken = {c.get("id") for c in policy.get("checks") or []} \
+        | {(p.get("check") or {}).get("id") for p in proposals}
+    if check["id"] in taken:
+        print("error: check id %s already exists in the policy or a pending proposal"
+              % check["id"])
+        return 1
+    proposals.append({"check": check, "task": task["id"], "status": "pending",
+                      "proposed_at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+    path = os.path.join(repo, _quality.PROPOSALS_REL_PATH)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "proposals": proposals}, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    print("%s: proposed %s check %s for the project policy in %s (pending operator review; "
+          "%s and this run are unchanged)"
+          % (task["id"], "mandatory" if check["mandatory"] else "advisory", check["id"],
+             _quality.PROPOSALS_REL_PATH, _quality.POLICY_REL_PATH))
+    return 0
+
+
+def _bind_answer(graph, qid, answer_text, policy_hash, task_hint=None):
+    """Record a binding answer (every answer path uses this): bound to the
+    explicit task, the question's task, or the task it blocks, with both the task
+    and the task-plus-policy context hashes. Returns (entry, task)."""
+    questions = graph.get("questions")
+    if not isinstance(questions, list):
+        questions = graph["questions"] = []
+    entry = next((q for q in questions if isinstance(q, dict) and q.get("id") == qid), None)
+    if entry is None:
+        entry = {"id": qid}
+        questions.append(entry)
+    bound = _quality.answer_task(graph, entry, task_hint)
+    _quality.bind_answer(graph, entry, bound, policy_hash, answer_text,
+                         datetime.datetime.now(datetime.timezone.utc).isoformat())
+    return entry, bound
+
+
 def _run_quality(args, text, graph, repo):
     """`jstack quality ...`: policy show/preflight (read-only), answer,
     add-run-check and record-review (plan writes, under the plan lock),
@@ -3708,29 +3837,12 @@ def _run_quality(args, text, graph, repo):
             if not args.text.strip():
                 print("error: answer --text must not be empty")
                 return 1
-            bound_task = task
-            questions = graph.setdefault("questions", [])
-            if questions is None:
-                questions = graph["questions"] = []
-            entry = next((q for q in questions if isinstance(q, dict) and q.get("id") == qid), None)
-            if entry is None:
-                entry = {"id": qid}
-                questions.append(entry)
-            if bound_task is None and entry.get("task"):
-                bound_task = tasks_by_id(graph).get(entry["task"])
-            if bound_task is None:
-                for cand in graph.get("tasks") or []:
-                    if isinstance(cand, dict) and qid in (cand.get("blocked_by") or []):
-                        bound_task = cand
-                        break
+            if getattr(args, "task", None) and task is None:
+                print("error: unknown task %s" % args.task)
+                return 1
             resolved = _quality.resolve_policy(repo)
-            entry["answered"] = True
-            entry["answer"] = args.text
-            entry["context_sha256"] = _quality.question_context(graph, bound_task, resolved.get("hash"))
-            entry["task_context_sha256"] = _quality.question_context(graph, bound_task, None)
-            entry["answered_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            if bound_task is not None:
-                entry["task"] = bound_task.get("id")
+            entry, bound_task = _bind_answer(graph, qid, args.text, resolved.get("hash"),
+                                             getattr(args, "task", None))
             save_plan(args.plan, text, graph)
             print("%s: answered (bound to %s)" % (qid, bound_task.get("id") if bound_task else "run"))
             return 0
@@ -3756,6 +3868,8 @@ def _run_quality(args, text, graph, repo):
             errors = _quality.validate_check(check, "add-run-check")
             if errors:
                 return report_errors(errors)
+            if getattr(args, "propose_policy", False):
+                return _propose_policy_check(repo, task, check)
             task.setdefault("run_checks", [])
             if task["run_checks"] is None:
                 task["run_checks"] = []
@@ -3783,31 +3897,21 @@ def _run_quality(args, text, graph, repo):
                   % (task["id"], result.get("check_id")))
             return 1
         run_id = result.get("run_id")
-        if not run_id:
-            print("error: %s: review result has no run_id; a completed run record is "
-                  "required as evidence of the review" % task["id"])
+        lookup = _quality.registry_lookup(repo) if repo else None
+        if lookup is None:
+            print("error: %s: no run registry (runs.py or a git repository missing); "
+                  "cannot verify the review run" % task["id"])
             return 1
-        try:
-            import runs as _runs
-        except ImportError:
-            print("error: %s: runs.py unavailable; cannot verify the review run" % task["id"])
+        problem = _quality.review_run_problem(result, task["id"], check,
+                                               lookup(run_id) if run_id else None)
+        if problem:
+            print("error: %s: review result %s; a declared skill or an attempted review "
+                  "is not a completed review" % (task["id"], problem))
             return 1
-        try:
-            run_rec = _runs.get_run(_runs.runs_dir_for(repo, None), run_id)
-        except Exception:
-            run_rec = None
-        if run_rec is None:
-            print("error: %s: run_id %r is not a registered run; a declared skill is "
-                  "not a completed review" % (task["id"], run_id))
-            return 1
-        if run_rec.get("status") != "exited":
-            print("error: %s: run %s is %s, not a completed run"
-                  % (task["id"], run_id, run_rec.get("status")))
-            return 1
-        declared = run_rec.get("skills_declared") or []
-        skill_name = str(result.get("skill") or "").split("@", 1)[0]
-        if skill_name and declared and skill_name not in declared:
-            print("error: %s: run %s did not declare skill %s" % (task["id"], run_id, skill_name))
+        if _quality.review_run_ids(graph).get(run_id):
+            print("error: %s: run %s already backs a recorded review; one reviewer run "
+                  "evidences one review (register a new run for a new review)"
+                  % (task["id"], run_id))
             return 1
         record = dict(result)
         record.setdefault("status", "completed")
@@ -3898,28 +4002,22 @@ def _run_quality(args, text, graph, repo):
                 print("error: --answer needs QID=TEXT, got %r" % item)
                 return 1
             qid, ans = item.split("=", 1)
-            questions = graph.setdefault("questions", [])
-            if questions is None:
-                questions = graph["questions"] = []
-            entry = next((q for q in questions if isinstance(q, dict) and q.get("id") == qid), None)
-            if entry is None:
-                entry = {"id": qid}
-                questions.append(entry)
-            bound = tasks_by_id(graph).get(entry.get("task") or getattr(args, "task", None))
-            entry["answered"] = True
-            entry["answer"] = ans
-            entry["context_sha256"] = _quality.question_context(
-                graph, bound, resolved.get("hash"))
-            entry["answered_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            if not qid.strip() or not ans.strip():
+                print("error: --answer needs a question id and a non-empty answer, got %r" % item)
+                return 1
+            _bind_answer(graph, qid.strip(), ans, resolved.get("hash"))
         save_plan(args.plan, text, graph)
         resolved = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None),
                                            base_sha=getattr(args, "policy_base", None))
         policy = resolved.get("policy")
     available = list(getattr(args, "available_skill", []) or []) or None
+    proposals, proposals_error = _quality.load_proposals(repo)
     preflight = _quality.build_preflight(graph, policy, resolved,
                                          task_id=getattr(args, "task", None),
                                          available_skills=available,
-                                         require_flag=require_flag)
+                                         require_flag=require_flag, proposals=proposals)
+    if proposals_error:
+        preflight["proposals_error"] = proposals_error
     if getattr(args, "interactive", False):
         if sys.stdin.isatty():
             changed = False
@@ -3935,25 +4033,15 @@ def _run_quality(args, text, graph, repo):
                     except EOFError:
                         ans = ""
                     if ans:
-                        questions = graph.setdefault("questions", [])
-                        if questions is None:
-                            questions = graph["questions"] = []
-                        entry = next((x for x in questions if isinstance(x, dict) and x.get("id") == q["id"]), None)
-                        if entry is None:
-                            entry = {"id": q["id"], "task": t["id"]}
-                            questions.append(entry)
-                        entry["answered"] = True
-                        entry["answer"] = ans
-                        entry["context_sha256"] = _quality.question_context(
-                            graph, tasks_by_id(graph).get(t["id"]), resolved.get("hash"))
-                        entry["answered_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        _bind_answer(graph, q["id"], ans, resolved.get("hash"), t["id"])
                         changed = True
             if changed:
                 save_plan(args.plan, text, graph)
                 preflight = _quality.build_preflight(graph, policy, resolved,
                                                      task_id=getattr(args, "task", None),
                                                      available_skills=available,
-                                                     require_flag=require_flag)
+                                                     require_flag=require_flag,
+                                                     proposals=proposals)
         else:
             print("preflight: --interactive needs a TTY; refusing to wait for input in a non-interactive run")
     if getattr(args, "as_json", False):
@@ -3991,6 +4079,13 @@ def _run_quality(args, text, graph, repo):
         for s in preflight["suggestions"]:
             print("suggestion %s: %s" % (s["id"], s["text"]))
             print("  recommended: %s" % s["recommendation"])
+        for p in preflight["proposals"]:
+            c = p.get("check") or {}
+            print("proposal %s (%s, %s, from %s): pending operator review in %s; not in effect"
+                  % (c.get("id"), c.get("kind"), "mandatory" if c.get("mandatory") else "advisory",
+                     p.get("task") or "-", _quality.PROPOSALS_REL_PATH))
+        if preflight.get("proposals_error"):
+            print("proposals: %s" % preflight["proposals_error"])
         if preflight["blockers"]:
             for b in preflight["blockers"]:
                 print("blocker [%s]: %s" % (b.get("task") or "-", b["reason"]))
@@ -4024,7 +4119,7 @@ def _run(args):
         errors = validate(graph)
         if errors:
             return report_errors(errors)
-        for tid in ready_tasks(graph):
+        for tid in ready_tasks(graph, answer_policy_hash(repo)):
             print(tid)
         return 0
     if args.command == "dispatch":

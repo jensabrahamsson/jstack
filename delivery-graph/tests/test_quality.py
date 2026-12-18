@@ -126,12 +126,14 @@ def with_sources(rec, repo, pol, rev="HEAD"):
     return rec
 
 
-def make_run(repo, task_id="T2", skill="compat-review", finish=True):
-    """Register a completed reviewer run in the repo's run registry; returns run_id."""
+def make_run(repo, task_id="T2", skill="compat-review@1", finish=True, head=None,
+             role="reviewer"):
+    """Register a run in the repo's run registry (finished with exit 0 unless
+    ``finish`` is False); ``head`` is the reviewed SHA. Returns the run_id."""
     import runs
     directory = runs.runs_dir_for(repo, None)
-    rid = runs.new_run_id(task_id, "reviewer", 1)
-    rec = {"v": 1, "run_id": rid, "task": task_id, "attempt": 1, "role": "reviewer",
+    rid = runs.new_run_id(task_id, role, 1)
+    rec = {"v": 1, "run_id": rid, "task": task_id, "attempt": 1, "role": role,
            "vendor": "local", "model_requested": "fake", "model_observed": None,
            "effort": None, "profile": None, "vendor_session_id": None, "pid": None,
            "worktree": "/tmp/wt-x", "branch": "feat/x", "base_sha": SHA_A,
@@ -140,10 +142,19 @@ def make_run(repo, task_id="T2", skill="compat-review", finish=True):
            "last_seen_at": "2026-12-11T09:00:00+00:00", "brief": None, "report": None,
            "skills_declared": [skill], "context_files_declared": [], "argv0": None,
            "parent_run": None}
+    if head is not None:
+        rec["head_sha"] = head
     runs.write_run(directory, rec)
     if finish:
         runs.finish_run(directory, rid, 0)
     return rid
+
+
+def stub_lookup(task_id="T2", head=SHA_A, skill="compat-review@1"):
+    """run_lookup knowing every run id as a finished reviewer run of task_id at head."""
+    run = {"role": "reviewer", "task": task_id, "status": "exited",
+           "skills_declared": [skill], "head_sha": head}
+    return lambda rid: dict(run, run_id=rid)
 
 
 def resolved_ok(pol):
@@ -256,6 +267,7 @@ class EvidenceEvaluation(unittest.TestCase):
 
     def _eval(self, t, **kw):
         g = kw.pop("graph", graph(t))
+        kw.setdefault("run_lookup", stub_lookup())
         return q.evaluate_checks(g, self.pol, self.res, t, revision=kw.pop("revision", SHA_A), **kw)
 
     def test_declared_skill_without_completed_review_blocks(self):
@@ -298,7 +310,7 @@ class EvidenceEvaluation(unittest.TestCase):
                  verifications=[cli_run("unit", SHA_A, self.pol, result="fail", exit_code=1)],
                  quality_reviews=[review_rec(
                      "rev", SHA_A, self.pol,
-                     findings=[{"id": "F1", "criterion": "AC1", "severity": "blocking",
+                     findings=[{"id": "F1", "criterion": "AC1", "severity": "blocker",
                                 "message": "breaks AC1"}])])
         result = self._eval(t)
         states = {b["check"]: b["state"] for b in result["blockers"]}
@@ -530,7 +542,7 @@ class CliQuality(TempRepo):
 
     def test_record_review_timeout_blocks_gate(self):
         result = review_rec("rev", SHA_A, self.pol, verdict="fail", status="timeout",
-                            run_id=make_run(self.repo))
+                            run_id=make_run(self.repo, head=SHA_A))
         path = os.path.join(self.dir, "timeout.json")
         with open(path, "w") as h:
             json.dump(result, h)
@@ -555,13 +567,17 @@ class CliQuality(TempRepo):
         t2["verifications"] = [with_sources(cli_run("unit", SHA_A, self.pol), self.repo, self.pol),
                                with_sources(cli_run("cand", SHA_C, self.pol, criteria=("AC1",)),
                                             self.repo, self.pol)]
-        t2["quality_reviews"] = [with_sources(review_rec("rev", SHA_A, self.pol), self.repo, self.pol)]
+        t2["quality_reviews"] = [with_sources(review_rec("rev", SHA_A, self.pol,
+                                                         run_id=make_run(self.repo, head=SHA_A)),
+                                              self.repo, self.pol)]
         write_plan(self.repo, g)
         code, out = self.cli("quality", "gate", "--candidate", SHA_C, "--json")
         self.assertEqual(code, 0, out)
         self.assertTrue(json.loads(out)["ok"])
 
     def test_run_verification_stamps_check_binding(self):
+        self.pol["checks"][0]["command"] = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+        self.write_policy_file(self.pol)
         _, g = jc.load_plan(self.plan)
         g["tasks"][0]["worktree"] = self.repo
         g["tasks"][0]["status"] = "in_progress"
@@ -618,7 +634,8 @@ class ExampleFlow(TempRepo):
         proc = subprocess.run(
             [sys.executable, os.path.join(self.repo, "fake_reviewer.py"),
              "--repo", self.repo, "--base", self.base, "--head", head,
-             "--run-id", make_run(self.repo), "--out", out], capture_output=True, text=True)
+             "--run-id", make_run(self.repo, head=head), "--out", out],
+            capture_output=True, text=True)
         return proc, out
 
     def test_preflight_question_and_docs_task_independent(self):
@@ -660,11 +677,12 @@ class ExampleFlow(TempRepo):
         pol_res = q.resolve_policy(self.repo)
         t2 = next(t for t in g["tasks"] if t["id"] == "T2")
         t2["tip_sha"] = good_head
+        argv = pol_res["policy"]["checks"][0]["command"]
         t2["verifications"] = [
-            with_sources(cli_run("parser-tests", good_head, pol_res["policy"]),
+            with_sources(cli_run("parser-tests", good_head, pol_res["policy"], argv=argv),
                          self.repo, pol_res["policy"]),
             with_sources(cli_run("candidate-tests", good_head, pol_res["policy"],
-                                 criteria=("AC1", "AC2")), self.repo, pol_res["policy"])]
+                                 criteria=("AC1", "AC2"), argv=argv), self.repo, pol_res["policy"])]
         g["candidate_sha"] = good_head
         write_plan(self.repo, g)
         code, out = self.cli("quality", "gate", "--task", "T2", "--json")
@@ -705,8 +723,8 @@ def ci_policy(**kw):
     return pol
 
 
-class CiGate(TempRepo):
-    """CI mode: only the base policy, the real diff, reruns and a trusted evidence dir count."""
+class CiBase(TempRepo):
+    """Fixture for CI-mode tests (no tests of its own)."""
 
     def setUp(self):
         super().setUp()
@@ -734,13 +752,25 @@ class CiGate(TempRepo):
             h.write(body)
         return self.commit_all(message)
 
-    def gate(self, *extra, base=True, evidence=True):
+    def gate(self, *extra, base=True, evidence=True, readonly=True):
+        """Run the CI gate. Combined mode (no --no-rerun/--rerun-only) needs a
+        read-only evidence dir, so it is made read-only for the call."""
         argv = ["quality", "gate", "--ci", "--json"]
         if base:
             argv += ["--base", self.base]
         if evidence:
             argv += ["--evidence-dir", self.evidence]
-        return run_cli("--plan", self.plan, *(argv + list(extra)))
+        argv = ["--plan", self.plan] + argv + list(extra)
+        combined = evidence and not {"--no-rerun", "--rerun-only"} & set(extra)
+        if not (combined and readonly):
+            return run_cli(*argv)
+        os.chmod(self.evidence, 0o555)
+        try:
+            if os.access(self.evidence, os.W_OK):
+                self.skipTest("cannot make the evidence dir read-only here (root?)")
+            return run_cli(*argv)
+        finally:
+            os.chmod(self.evidence, 0o755)
 
     def bind(self, head, **over):
         result = review_rec("rev", head, self.pol)
@@ -755,6 +785,18 @@ class CiGate(TempRepo):
 
     def reasons(self, out):
         return " | ".join(b["reason"] for b in json.loads(out)["blockers"])
+
+    def _policy_with_command(self, argv, mandatory=True):
+        pol = ci_policy()
+        pol["checks"][0] = dict(pol["checks"][0], command=argv)
+        self.write_policy_file(pol)
+        self.base = self.commit_all("policy with tamper command")
+        self.pol = pol
+        return pol
+
+
+class CiGate(CiBase):
+    """CI mode: only the base policy, the real diff, reruns and a trusted evidence dir count."""
 
     def test_missing_base_in_ci_mode_is_a_usage_error(self):
         code, out = self.gate(base=False)
@@ -772,25 +814,19 @@ class CiGate(TempRepo):
     def test_missing_plan_file_in_ci_is_an_empty_graph(self):
         self.change("README.md", "docs\n")
         code, out = run_cli("--plan", os.path.join(self.repo, "NOPLAN.md"), "quality", "gate",
-                            "--ci", "--json", "--base", self.base, "--evidence-dir", self.evidence)
+                            "--ci", "--json", "--base", self.base, "--evidence-dir", self.evidence,
+                            "--no-rerun")
         self.assertEqual(code, 0, out)
 
-    def _policy_with_command(self, argv, mandatory=True):
-        pol = ci_policy()
-        pol["checks"][0] = dict(pol["checks"][0], command=argv)
-        self.write_policy_file(pol)
-        self.base = self.commit_all("policy with tamper command")
-        self.pol = pol
-        return pol
-
-    def test_evidence_planted_during_rerun_is_rejected(self):
+    def test_rerun_cannot_plant_evidence_in_combined_mode(self):
         planted = os.path.join(self.evidence, "planted.json")
         self._policy_with_command([sys.executable, "-c",
                                    "open(%r, 'w').write('{}')" % planted])
         self.change("src/new.py")
-        code, out = self.gate()
+        code, out = self.gate()  # combined mode: the evidence dir is read-only
         self.assertEqual(code, 1, out)
-        self.assertIn("changed during rerun", self.reasons(out))
+        self.assertFalse(os.path.exists(planted))
+        self.assertIn("rerun t failed", self.reasons(out))
 
     def test_ref_change_during_rerun_is_rejected(self):
         self._policy_with_command([sys.executable, "-c",
@@ -854,6 +890,7 @@ class CiGate(TempRepo):
                            quality_reviews=[with_sources(review_rec("rev", head, self.pol),
                                                          self.repo, self.pol)])]
         write_plan(self.repo, g)
+        self.commit_all("forged plan evidence")
         code, out = self.gate()
         self.assertEqual(code, 1, out)
         payload = json.loads(out)
@@ -957,8 +994,11 @@ class LocalHardening(TempRepo):
         pol = dict(self.pol)
         pol["checks"] = [dict(c, applies_to={"tasks": ["T2"]}) for c in self.pol["checks"]]
         res = resolved_ok(pol)
-        t["quality_reviews"] = [with_sources(review_rec("rev", head, pol), self.repo, pol)]
-        t["verifications"] = [with_sources(cli_run("t", head, pol, criteria=("AC1",)), self.repo, pol)]
+        t["quality_reviews"] = [with_sources(review_rec("rev", head, pol,
+                                                        run_id=make_run(self.repo, head=head)),
+                                             self.repo, pol)]
+        t["verifications"] = [with_sources(cli_run("t", head, pol, criteria=("AC1",), argv=CI_CMD),
+                                           self.repo, pol)]
         ok = q.evaluate_checks(graph(t), pol, res, t, revision=head, repo=self.repo)
         self.assertEqual(ok["blockers"], [], ok)
         with open(os.path.join(self.repo, "REQUIREMENTS.md"), "w") as h:
@@ -981,8 +1021,10 @@ class LocalHardening(TempRepo):
     def test_advisory_findings_in_passing_review_are_kept(self):
         pol = dict(self.pol)
         pol["checks"] = [dict(c, applies_to={"tasks": ["T2"]}) for c in self.pol["checks"]]
-        rec = with_sources(review_rec("rev", self.base, pol, findings=[
-            {"id": "F9", "criterion": "AC1", "severity": "minor", "message": "nit"}]), self.repo, pol)
+        rec = with_sources(review_rec("rev", self.base, pol, run_id=make_run(self.repo, head=self.base),
+                                      findings=[{"id": "F9", "criterion": "AC1",
+                                                 "severity": "minor", "message": "nit"}]),
+                           self.repo, pol)
         t = task("T2", base_sha=self.base, tip_sha=self.base, review={"sha": self.base},
                  quality_reviews=[rec])
         res = q.evaluate_checks(graph(t), pol, resolved_ok(pol), t, revision=self.base,

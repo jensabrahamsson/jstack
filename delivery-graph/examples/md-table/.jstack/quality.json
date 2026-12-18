@@ -10,6 +10,8 @@
     "default_scope": "implementation",
     "planning_paths": ["*.md", "**/*.md", "docs/**"]
   },
+  "protected_paths": ["tests/**", "unittest/**", "unittest.py", "sitecustomize.py",
+                      "usercustomize.py", "conftest.py", "*.pth"],
   "checks": [
     {
       "id": "parser-tests",
@@ -17,8 +19,8 @@
       "mandatory": true,
       "stage": "task",
       "criteria": ["AC1", "AC2"],
-      "command": ["python3", "-m", "unittest", "discover", "-s", "tests"],
-      "applies_to": {"tasks": ["T2"]},
+      "command": ["python3", "-I", "-m", "unittest", "discover", "-s", "tests"],
+      "applies_to": {"globs": ["src/**", "tests/**"]},
       "timeout_seconds": 120
     },
     {
@@ -29,7 +31,8 @@
       "criteria": ["AC3"],
       "skill": "compat-review@1",
       "runners": ["fake-runner"],
-      "applies_to": {"tasks": ["T2"]},
+      "applies_to": {"globs": ["src/**", "tests/**", "unittest/**", "unittest.py",
+                               "sitecustomize.py", "usercustomize.py", "conftest.py", "*.pth"]},
       "timeout_seconds": 600
     },
     {
@@ -40,7 +43,7 @@
       "criteria": ["AC4"],
       "skill": "docs-review@1",
       "runners": ["fake-runner"],
-      "applies_to": {"tasks": ["T3"]}
+      "applies_to": {"globs": ["docs/**"]}
     },
     {
       "id": "candidate-tests",
@@ -48,8 +51,8 @@
       "mandatory": true,
       "stage": "candidate",
       "criteria": ["AC1", "AC2"],
-      "command": ["python3", "-m", "unittest", "discover", "-s", "tests"],
-      "applies_to": {"tasks": ["T2"]},
+      "command": ["python3", "-I", "-m", "unittest", "discover", "-s", "tests"],
+      "applies_to": {"globs": ["src/**", "tests/**"]},
       "timeout_seconds": 120
     }
   ]
