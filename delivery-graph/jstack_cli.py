@@ -3058,7 +3058,7 @@ def main(argv=None):
     disp_p = sub.add_parser("dispatch", help="plan the next starts: per ready task, print the start command, "
                             "the compiled agent argv and the heavy-work lock lines (--dry-run only; starts nothing)")
     disp_p.add_argument("--dry-run", action="store_true", required=False,
-                        help="required in this version: print, never start or write")
+                        help="print only, never start or write; dispatch refuses without it")
     disp_p.add_argument("--task", action="append", default=[], help="limit to these ready tasks (repeatable)")
     disp_p.add_argument("--vendor", required=True, help="claude|codex|muse|agy")
     disp_p.add_argument("--binary", required=True, help="absolute vendor binary path (never resolved from PATH)")
@@ -3075,7 +3075,8 @@ def main(argv=None):
     disp_p.add_argument("--brief-dir", default=None,
                         help="directory holding one brief per task, <TASK>.md; the prompt names it "
                              "(default: a <brief for TASK> placeholder)")
-    disp_p.add_argument("--json", action="store_true", dest="as_json")
+    disp_p.add_argument("--json", action="store_true", dest="as_json",
+                        help="machine-readable plan instead of text")
     trans_p = sub.add_parser("transition", help="move a task to a new status, with guards")
     trans_p.add_argument("task")
     trans_p.add_argument("new_status")
