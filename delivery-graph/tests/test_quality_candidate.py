@@ -1,7 +1,7 @@
 """Tests for shared candidate verification in quality.py.
 
-Synthetic, generic data only (task ids T1..T3, check ids, fixed SHAs).
-Real temp git repositories where a git fact matters. Run:
+Synthetic, generic data only (task ids T1..T3, check ids). Git facts
+(ancestry, source hashes, tips) come from real temp repositories. Run:
 python3 -m unittest discover -s delivery-graph/tests -p 'test_quality*.py'
 """
 
@@ -13,10 +13,12 @@ import platform
 import sys
 import unittest
 
-from test_quality import (SHA_A, SHA_B, SHA_C, TempRepo, cli_run, graph, policy, q,
-                          resolved_ok, task, with_sources)
+import test_quality as tq
+from test_quality import (SHA_A, SHA_B, SHA_C, TempRepo, cli_run, git, graph, policy, q,
+                          resolved_ok, task, with_sources, write_plan)
 
 CMD = ["python3", "-m", "unittest"]
+CAND = ["true"]  # candidate-stage check argv; never executed by these tests
 
 
 def check_obj(**over):
@@ -205,6 +207,228 @@ class EvidenceRevisionBinding(TempRepo):
         self.assertEqual(cand[0]["state"], "stale")
         self.assertEqual(cand[0]["revision"], second)
         self.assertIn("old revision", cand[0]["reason"])
+
+
+def cand_policy(timeout=60):
+    """One candidate-stage command check that applies to any task changing src/."""
+    return {
+        "version": 1,
+        "sources": {"requirements": "REQUIREMENTS.md"},
+        "checks": [{"id": "cand", "kind": "command", "mandatory": True, "stage": "candidate",
+                    "criteria": ["AC1"], "command": list(CAND),
+                    "applies_to": {"globs": ["src/**"]}, "timeout_seconds": timeout}],
+    }
+
+
+def shared_record(repo, pol, check, revision, expected, covers, cv_id="cv-1",
+                  result="pass", **over):
+    """A structurally valid shared record built with the pure helpers.
+
+    ``check`` is the effective check object (None: a free-argv run). Fields
+    may be overridden through ``over``; a test that edits ``context`` must
+    recompute ``context_key`` itself (see retag).
+    """
+    argv = list(check["command"]) if check else list(CAND)
+    ctx = q.verification_context(
+        revision, check, argv, 60.0, q.policy_hash(pol),
+        q.source_hashes(repo, pol, revision) if pol else None, {"LANG": "C"},
+        "cli-run", expected, covers)
+    rec = {"id": cv_id, "kind": "cli-run", "attested": False, "result": result,
+           "revision": revision, "command": " ".join(argv), "argv": argv,
+           "environment": "cli-run", "criteria": ["AC1"],
+           "exit_code": 0 if result == "pass" else 1,
+           "started_at": "2026-12-11T09:00:00+00:00",
+           "ended_at": "2026-12-11T09:00:01+00:00", "timeout_seconds": 60.0,
+           "timed_out": False, "output_sha256": "0" * 64, "output_bytes": 0,
+           "output_tail": "", "policy_sha256": q.policy_hash(pol), "policy_version": 1,
+           "context": ctx, "context_key": q.context_key(ctx)}
+    if check:
+        rec["check_id"] = check["id"]
+    rec.update(over)
+    return rec
+
+
+def retag(rec, **context_fields):
+    """Edit context fields and recompute the key, as a forged-but-valid record would."""
+    rec["context"].update(context_fields)
+    rec["context_key"] = q.context_key(rec["context"])
+    return rec
+
+
+def commit_on(repo, parent, message):
+    """A new commit on ``parent`` with its tree, not reachable from the candidate line."""
+    tree = git(repo, "rev-parse", parent + "^{tree}")
+    return git(repo, "commit-tree", tree, "-p", parent, "-m", message)
+
+
+class SharedCandidate(TempRepo):
+    """Three tasks merged one after another into a candidate (c3). One shared
+    run covers T1 and T2 only. Real git history, hand-built records."""
+
+    def setUp(self):
+        super().setUp()
+        self.pol = cand_policy()
+        self.write_policy_file(self.pol)
+        self.write("REQUIREMENTS.md", "R1\n")
+        self.base = self.commit_all("base")
+        self.c1 = self.add_file("src/t1.txt", "one\n", "T1 merged")
+        self.c2 = self.add_file("src/t2.txt", "two\n", "T2 merged")
+        self.c3 = self.add_file("src/t3.txt", "three\n", "T3 merged")
+
+    def write(self, path, body):
+        full = os.path.join(self.repo, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as handle:
+            handle.write(body)
+
+    def add_file(self, path, body, message):
+        self.write(path, body)
+        return self.commit_all(message)
+
+    def tasks(self, t1_tip=None):
+        return [task("T1", status="integrated", base_sha=self.base, tip_sha=t1_tip or self.c1),
+                task("T2", status="integrated", base_sha=self.base, tip_sha=self.c2),
+                task("T3", status="integrated", base_sha=self.base, tip_sha=self.c3)]
+
+    def expected(self, t1_tip=None):
+        return [("T1", t1_tip or self.c1, None), ("T2", self.c2, None), ("T3", self.c3, None)]
+
+    def shared(self, pol=None, revision=None, result="pass", cv_id="cv-1", covers=None,
+               expected=None, **over):
+        pol = pol or self.pol
+        check = dict(pol["checks"][0], origin="policy")
+        return shared_record(self.repo, pol, check, revision or self.c3,
+                             expected or self.expected(),
+                             covers if covers is not None else {"T1": ["AC1"], "T2": ["AC1"]},
+                             cv_id=cv_id, result=result, **over)
+
+    def graph_for(self, candidate=None, records=None, tasks=None):
+        g = graph(*(tasks or self.tasks()), candidate_sha=candidate or self.c3)
+        if records is not None:
+            g["candidate_verifications"] = records
+        return g
+
+    def cand_entries(self, g, pol=None):
+        """{task id: (satisfied, cand blocker or None)} for the candidate stage."""
+        pol = pol or self.pol
+        res = resolved_ok(pol)
+        out = {}
+        for t in g["tasks"]:
+            result = q.evaluate_checks(g, pol, res, t, stage="candidate", repo=self.repo)
+            blocked = [b for b in result["blockers"] if b["check"] == "cand"]
+            out[t["id"]] = ("cand" in result["satisfied"], blocked[0] if blocked else None)
+        return out
+
+    def test_one_shared_run_satisfies_covered_tasks_and_not_others(self):
+        got = self.cand_entries(self.graph_for(records=[self.shared()]))
+        self.assertEqual(got["T1"], (True, None))
+        self.assertEqual(got["T2"], (True, None))
+        satisfied, blocker = got["T3"]
+        self.assertFalse(satisfied)
+        self.assertEqual(blocker["state"], "missing")
+        self.assertEqual(blocker["evidence"], "task")
+        self.assertNotIn("cv-1", blocker["reason"])
+
+    def test_candidate_move_reports_revision_mismatch(self):
+        moved = self.add_file("src/t4.txt", "four\n", "candidate moves")
+        blocked = self.cand_entries(self.graph_for(candidate=moved,
+                                                   records=[self.shared()]))["T1"][1]
+        self.assertIn("shared run cv-1: ran at candidate %s, not %s" % (self.c3, moved),
+                      blocked["reason"])
+        self.assertNotIn("sources changed", blocked["reason"])
+
+    def test_policy_timeout_edit_reports_policy_and_check_definition(self):
+        edited = cand_policy(timeout=61)
+        g = self.graph_for(records=[self.shared()])
+        blocked = self.cand_entries(g, pol=edited)["T2"][1]
+        self.assertIn("shared run cv-1: policy changed since the run", blocked["reason"])
+        self.assertIn("shared run cv-1: check definition changed since the run",
+                      blocked["reason"])
+        self.assertEqual(blocked["evidence"], "task")
+
+    def test_source_edit_in_a_new_candidate_reports_sources(self):
+        self.write("REQUIREMENTS.md", "R2\n")
+        moved = self.commit_all("requirements change lands with the candidate")
+        blocked = self.cand_entries(self.graph_for(candidate=moved,
+                                                   records=[self.shared()]))["T1"][1]
+        self.assertIn("shared run cv-1: ran at candidate %s, not %s" % (self.c3, moved),
+                      blocked["reason"])
+        self.assertIn("shared run cv-1: requirement/decision sources changed since the run",
+                      blocked["reason"])
+
+    def test_repaired_task_is_stale_alone(self):
+        repaired = commit_on(self.repo, self.c1, "T1 repaired on its branch")
+        tasks = self.tasks(t1_tip=repaired)
+        got = self.cand_entries(self.graph_for(records=[self.shared()], tasks=tasks))
+        self.assertEqual(got["T2"], (True, None), got)
+        blocked = got["T1"][1]
+        self.assertIn("task T1 changed since the candidate was verified", blocked["reason"])
+        self.assertIn(repaired, blocked["reason"])
+
+    def test_platform_mismatch_is_stale(self):
+        rec = retag(self.shared(), platform="other-os/other-cpu")
+        blocked = self.cand_entries(self.graph_for(records=[rec]))["T2"][1]
+        self.assertIn("ran on platform other-os/other-cpu, not %s" % q.platform_id(),
+                      blocked["reason"])
+
+    def test_failed_shared_run_is_shown_on_every_covered_task(self):
+        rec = self.shared(result="fail", failure_reason="worktree changed during run: HEAD moved")
+        got = self.cand_entries(self.graph_for(records=[rec]))
+        for tid in ("T1", "T2"):
+            blocked = got[tid][1]
+            self.assertEqual(blocked["state"], "fail", blocked)
+            self.assertEqual(blocked["evidence"], "cv-1")
+            self.assertIn("shared run cv-1 failed at candidate %s (exit 1): worktree changed "
+                          "during run: HEAD moved; covers T1, T2" % self.c3, blocked["reason"])
+        self.assertEqual(got["T3"][1]["evidence"], "task")
+
+    def test_timed_out_shared_run_is_named_as_timed_out(self):
+        rec = self.shared(result="fail", timed_out=True, exit_code=None)
+        blocked = self.cand_entries(self.graph_for(records=[rec]))["T1"][1]
+        self.assertIn("shared run cv-1 timed out at candidate %s; covers T1, T2" % self.c3,
+                      blocked["reason"])
+
+    def test_task_record_alone_still_satisfies_and_stale_shared_is_silent_on_pass(self):
+        own = cli_run("cand", self.c3, self.pol, criteria=("AC1",), argv=list(CAND),
+                      command="true")
+        own = with_sources(own, self.repo, self.pol, rev=self.c3)
+        stale = self.shared(revision=self.c2, cv_id="cv-2")
+        tasks = self.tasks()
+        tasks[2] = dict(tasks[2], verifications=[own])
+        got = self.cand_entries(self.graph_for(records=[stale], tasks=tasks))
+        self.assertEqual(got["T3"], (True, None), got)
+        self.assertEqual(got["T1"][1]["evidence"], "task")
+        self.assertIn("shared run cv-2: ran at candidate %s, not %s"
+                      % (self.c2, self.c3), got["T1"][1]["reason"])
+
+    def test_absent_and_empty_field_give_identical_gate_json(self):
+        pol = self.pol
+        plain = q.evaluate_gate(self.graph_for(), pol, resolved_ok(pol), repo=self.repo)
+        empty = q.evaluate_gate(self.graph_for(records=[]), pol, resolved_ok(pol),
+                                repo=self.repo)
+        self.assertEqual(json.dumps(plain, sort_keys=True), json.dumps(empty, sort_keys=True))
+        entries = plain["blockers"] + plain["advisory"]
+        self.assertTrue(entries)
+        for entry in entries:
+            if entry.get("check"):
+                self.assertEqual(entry["evidence"], "task", entry)
+
+
+class SharedCandidateCi(tq.CiBase):
+    """CI mode reads no plan evidence: candidate_verifications cannot change its output."""
+
+    def test_ci_gate_output_is_identical_with_and_without_candidate_verifications(self):
+        t1 = task("T1", status="integrated", base_sha=self.base, tip_sha=self.base)
+        self.plan = write_plan(self.dir, graph(t1))
+        code_plain, out_plain = self.gate("--no-rerun")
+        record = shared_record(self.repo, None, None, self.base, [("T1", self.base, None)],
+                               {"T1": ["AC1"]})
+        self.plan = write_plan(self.dir, graph(t1, candidate_sha=self.base,
+                                               candidate_verifications=[record]))
+        code_shared, out_shared = self.gate("--no-rerun")
+        self.assertEqual(code_plain, code_shared, out_shared)
+        self.assertEqual(out_plain, out_shared)
+        self.assertNotIn("cv-1", out_shared)
 
 
 if __name__ == "__main__":
