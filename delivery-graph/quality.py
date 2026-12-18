@@ -919,6 +919,42 @@ def shared_views(graph, task, check, revision, repo, current_hash, sources_now):
     return views, reasons
 
 
+def shared_pass_criteria(graph, task, revision, repo):
+    """Criteria ``task`` holds from usable shared passes at ``revision`` (DESIGN section 7).
+
+    A shared record counts when it passed, covers the task and satisfies
+    every condition of section 6 (for a free-argv record, the
+    check-independent ones; for a check record, its candidate-stage
+    command check must still exist). Failed, timed-out or stale records
+    add nothing. Empty when there are no shared records, so graphs
+    without the field keep their coverage exactly.
+    """
+    records = shared_records(graph)
+    tid = task.get("id")
+    if not records or not revision or not repo or not tid:
+        return set()
+    resolved = resolve_policy(repo)
+    policy = resolved.get("policy")
+    current_hash = resolved.get("hash")
+    sources_now = source_hashes(repo, policy, revision) if policy else None
+    checks = {c.get("id"): c for c in effective_checks(graph, policy, task)}
+    covered = set()
+    for record in records:
+        if tid not in _record_covers(record) or record.get("result") != "pass" \
+                or record.get("timed_out"):
+            continue
+        check = None
+        if record.get("check_id") is not None:
+            check = checks.get(record.get("check_id"))
+            if check is None or check.get("kind") != "command" \
+                    or check.get("stage") != "candidate":
+                continue
+        if _shared_problems(record, task, check, revision, repo, current_hash, sources_now):
+            continue
+        covered.update(_record_covers(record).get(tid) or [])
+    return covered
+
+
 def _evidence_label(state, views):
     """``cv-N`` when a shared run decided the state, else ``task``."""
     if state == "pass":

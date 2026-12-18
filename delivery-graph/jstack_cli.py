@@ -1653,20 +1653,25 @@ def _same_revision(left, right):
                 and left.lower() == right.lower())
 
 
-def covered_criteria(task, revision):
+def covered_criteria(task, revision, graph=None, repo=None):
+    """Criteria covered at ``revision``: passing task records, and with a
+    graph and repo also the usable shared candidate passes that cover the
+    task (DESIGN section 7). Shared evidence is only ever at a candidate."""
     covered = set()
     for ver in task.get("verifications") or []:
         if ver.get("result") == "pass" and _same_revision(ver.get("revision"), revision):
             covered.update(ver.get("criteria") or [])
+    if graph is not None and repo and _quality is not None:
+        covered.update(_quality.shared_pass_criteria(graph, task, revision, repo))
     return covered
 
 
-def verification_errors(task, revision, what):
+def verification_errors(task, revision, what, graph=None, repo=None):
     errors = []
     needed = set(task.get("acceptance_criteria") or [])
     if revision is None:
         return ["%s: no %s revision recorded" % (task["id"], what)]
-    covered = covered_criteria(task, revision)
+    covered = covered_criteria(task, revision, graph, repo)
     missing = sorted(needed - covered)
     if missing:
         errors.append("%s: verification at %s revision %s does not cover "
@@ -2306,7 +2311,7 @@ def transition_errors(graph, task, new_status, repo):
             if not anc or anc[0] != 0:
                 errors.append("%s: candidate %s does not contain reviewed SHA %s"
                               % (tid, candidate, rsha))
-        errors.extend(verification_errors(task, candidate, "candidate"))
+        errors.extend(verification_errors(task, candidate, "candidate", graph, repo))
         errors.extend(quality_transition_errors(graph, task, repo, candidate, "candidate"))
     if new_status == "done":
         landed = task.get("landed") or {}
