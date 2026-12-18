@@ -182,6 +182,16 @@ with `quality add-run-check` live in the plan only, never in the policy
 file. See `reference/quality-checks-design.md` for the existing-path
 trace and trust boundary.
 
+**Verify a combined candidate.** Use
+`run-verification TASK --candidate-worktree PATH --criteria AC1 --check-id ID`
+to run a candidate-stage command in an existing clean checkout of this
+repository. Relative paths resolve from the repository root. The checkout
+must be at the graph's full `candidate_sha` and include the task's work.
+Keep the builder's worktree assigned to the task. This option only selects
+the checkout for the verification run. The same locks, clean-tree checks
+and evidence recording apply. Without the option, verification continues
+to use the task worktree. See the [combined candidate example](examples/md-table/README.md#when-the-integration-commit-differs-from-the-task-tip).
+
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
 each `record-review` with `fail` adds one, and a passing review does
 not reset it. It only warns in `status` and never gates a transition,

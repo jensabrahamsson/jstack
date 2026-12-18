@@ -2402,7 +2402,8 @@ def _run_verification_errors(args, task, repo, graph=None):
         return errors, None, None, env, secrets
     if not repo:
         return ["%s: no git repo to resolve the task worktree against" % tid], None, None, env, secrets
-    raw_worktree = task.get("worktree")
+    candidate_worktree = getattr(args, "candidate_worktree", None)
+    raw_worktree = candidate_worktree if candidate_worktree is not None else task.get("worktree")
     if not raw_worktree:
         errors.append("%s: no worktree recorded; run `start` for this task first" % tid)
         return errors, None, None, env, secrets
@@ -2426,6 +2427,18 @@ def _run_verification_errors(args, task, repo, graph=None):
     if not head:
         errors.append("%s: worktree %s has no HEAD commit to verify" % (tid, raw_worktree))
         return errors, None, None, env, secrets
+    if candidate_worktree is not None:
+        candidate_sha = (graph or {}).get("candidate_sha")
+        if not isinstance(candidate_sha, str) or not SHA_RE.fullmatch(candidate_sha):
+            return ["%s: candidate_sha must be a full 40-hex SHA" % tid], None, None, env, secrets
+        if candidate_sha.lower() != head.lower():
+            return ["%s: candidate_sha does not match worktree HEAD" % tid], None, None, env, secrets
+        tie_error = _candidate_tie_error(repo, task, head)
+        if tie_error:
+            return ["%s: %s" % (tid, tie_error)], None, None, env, secrets
+        tip = _norm(task.get("tip_sha"))
+        if tip and (not _is_commit(repo, tip) or not _ancestor(repo, tip, head)):
+            return ["%s: candidate does not contain recorded tip %s" % (tid, tip)], None, None, env, secrets
     status = run_git(worktree, "status", "--porcelain")
     if not status or status[0] != 0:
         errors.append("%s: could not check git status in worktree %s "
@@ -2438,7 +2451,8 @@ def _run_verification_errors(args, task, repo, graph=None):
                       % (tid, raw_worktree, head))
         return errors, None, None, env, secrets
     if check_id:
-        policy_argv, check_error = _check_command_argv(args.check_id, graph, task, worktree)
+        policy_argv, check_error = _check_command_argv(args.check_id, graph, task, worktree,
+                                                      candidate_only=candidate_worktree is not None)
         if check_error:
             return ["%s: %s" % (tid, check_error)], None, None, env, secrets
         if cmd and cmd != policy_argv:
@@ -2461,7 +2475,7 @@ def _run_verification_errors(args, task, repo, graph=None):
     return [], worktree, head, env, secrets
 
 
-def _check_command_argv(check_id, graph, task, worktree):
+def _check_command_argv(check_id, graph, task, worktree, candidate_only=False):
     """(argv, error): the command of quality check ``check_id`` as the
     policy in the task worktree (plus the plan's run-scoped checks)
     defines it. A check id that is not a command check is refused."""
@@ -2475,6 +2489,8 @@ def _check_command_argv(check_id, graph, task, worktree):
     if check is None or check.get("kind") != "command":
         return None, ("--check-id %s is not a command check of the quality policy or this "
                       "task's run-scoped checks" % check_id)
+    if candidate_only and check.get("stage") != "candidate":
+        return None, "--check-id %s must be a candidate-stage check" % check_id
     return list(check.get("command") or []), None
 
 
@@ -3245,6 +3261,8 @@ def main(argv=None):
                           help="run a verification command in the task worktree behind the "
                                "machine lock and record its exit code, times and output hash")
     runv.add_argument("task")
+    runv.add_argument("--candidate-worktree", default=None,
+                      help="existing clean worktree at the graph candidate SHA")
     runv.add_argument("--criteria", required=True, help="comma-separated criterion ids, e.g. AC1,AC2")
     runv.add_argument("--timeout", type=float, default=RUN_VERIFICATION_DEFAULT_TIMEOUT,
                       help="finite command timeout in seconds (default 600)")

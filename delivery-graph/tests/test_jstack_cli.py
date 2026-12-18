@@ -1749,6 +1749,71 @@ class RunVerification(TempDir):
         _, g = jc.load_plan(self.plan)
         return g["tasks"][0]["verifications"]
 
+    def test_candidate_worktree_success_and_refusals(self):
+        with open(os.path.join(self.worktree, "task.txt"), "w") as handle:
+            handle.write("task")
+        git(self.worktree, "add", "task.txt")
+        git(self.worktree, "commit", "-qm", "task")
+        tip = git(self.worktree, "rev-parse", "HEAD")
+        git(self.repo, "merge", "--ff-only", "feat/t1")
+        with open(os.path.join(self.repo, "other.txt"), "w") as handle:
+            handle.write("combined")
+        git(self.repo, "add", "other.txt")
+        git(self.repo, "commit", "-qm", "combined")
+        candidate = git(self.repo, "rev-parse", "HEAD")
+        t = task("T1", status="in_progress", branch="feat/t1", base_sha=self.head,
+                 tip_sha=tip, worktree=self.worktree)
+        write_plan(self.dir, graph(t, candidate_sha=candidate))
+        def run(path):
+            return run_cli("--plan", self.plan, "--repo", self.repo, "run-verification", "T1",
+                           "--criteria", "AC1", "--lock-dir", self.lock_dir,
+                           "--candidate-worktree", path, "--", sys.executable, "-c",
+                           "assert open('other.txt').read() == 'combined'")
+        code, out = run(self.repo)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.records()[0]["revision"], candidate)
+        self.assertEqual(self.records()[0]["kind"], "cli-run")
+        t["run_checks"] = [{"id": "task-check", "kind": "command", "mandatory": True,
+                            "stage": "task", "criteria": ["AC1"],
+                            "command": [sys.executable, "-c", "pass"]}]
+        write_plan(self.dir, graph(t, candidate_sha=candidate))
+        code, out = run_cli("--plan", self.plan, "--repo", self.repo, "run-verification", "T1",
+                            "--criteria", "AC1", "--lock-dir", self.lock_dir,
+                            "--candidate-worktree", self.repo, "--check-id", "task-check")
+        self.assertNotEqual(code, 0)
+        self.assertIn("candidate-stage", out)
+        # A reviewed base cannot substitute for the recorded task tip.
+        t["review"] = {"sha": self.head, "verdict": "pass", "reviewer": "reviewer"}
+        t["tip_sha"] = "f" * 40
+        write_plan(self.dir, graph(t, candidate_sha=candidate))
+        code, out = run(self.repo)
+        self.assertNotEqual(code, 0)
+        self.assertIn("recorded tip", out)
+        t["tip_sha"] = tip
+        write_plan(self.dir, graph(t, candidate_sha=candidate))
+        before = self.plan_bytes()
+        code, out = run(self.worktree)
+        self.assertNotEqual(code, 0)
+        self.assertIn("does not match", out)
+        self.assertEqual(self.plan_bytes(), before)
+        with open(os.path.join(self.repo, "dirty"), "w") as handle:
+            handle.write("dirty")
+        code, out = run(self.repo)
+        self.assertNotEqual(code, 0)
+        self.assertIn("dirty", out)
+        os.remove(os.path.join(self.repo, "dirty"))
+        other = self.make_other_repo()
+        code, out = run(other)
+        self.assertNotEqual(code, 0)
+        self.assertIn("does not belong", out)
+        self.assertEqual(self.plan_bytes(), before)
+
+    def make_other_repo(self):
+        other = os.path.join(self.dir, "other-repo")
+        os.mkdir(other)
+        git(other, "init", "-q")
+        return other
+
     def test_pass_run_records_exit_times_hash_and_head(self):
         # T10-AC1 (pass half) + T10-AC2: revision is the worktree HEAD
         # at run time, the command runs in the worktree, and the

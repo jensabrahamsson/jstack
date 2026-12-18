@@ -184,6 +184,25 @@ graph `candidate_sha` is the integration candidate, and the gated
 transitions (`review -> integrated`, `integrated -> verified`, `done`)
 check the same evidence, including the reviewer run in the registry.
 
+#### When the integration commit differs from the task tip
+
+Suppose two tasks pass on their own branches. Record the combined commit
+in the graph's `candidate_sha` and check it out in a clean worktree of the
+same repository. If that checkout is at `../demo-candidate` relative to the
+repository root, run the candidate check for T2 with
+
+```sh
+jstack --plan PLAN.md run-verification T2 --candidate-worktree ../demo-candidate \
+  --criteria AC1,AC2 --check-id candidate-tests
+```
+
+Use the existing task ID. The command records the result against the
+combined commit and leaves T2's branch and worktree assignment in place.
+Repeat for each task that requires this evidence. A failed check on the
+combined commit can block verification even when both branches passed.
+Keep the plan outside the candidate's tracked files so that writing a
+record leaves the checkout clean for the next run.
+
 ### 5. CI: nothing recorded in the plan counts
 
 Locally recorded evidence is attestation-level. In CI the gate trusts the
