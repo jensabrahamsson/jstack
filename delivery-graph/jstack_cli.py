@@ -84,7 +84,6 @@ import subprocess
 import sys
 import shutil
 import tempfile
-import threading
 import time
 import uuid
 
@@ -126,7 +125,7 @@ VIEW_END = "<!-- jstack:status:end -->"
 # `jstack version` print it here. It is distinct from the plan graph
 # schema version (the documented "version": 1 block field) and from
 # each registry record version (runs, projects, messages, lock).
-CORE_VERSION = "2.0.0-rc2"
+CORE_VERSION = "2.0.0-rc3"
 # Plan graph block schema version (the documented "version": 1 field).
 GRAPH_SCHEMA_VERSION = 1
 
@@ -1063,12 +1062,18 @@ def answer_policy_hash(repo):
     return _quality.resolve_policy(repo).get("hash")
 
 
-def ready_tasks(graph, policy_hash=_UNSET):
+def ready_tasks(graph, policy_hash=_UNSET, repo=None):
     ready = []
+    resolved = _quality.resolve_policy(repo) if repo and _quality else {}
+    policy = resolved.get("policy")
     for task in graph["tasks"]:
         if task.get("status") in ("blocked", "ready"):
             if all(blocker_satisfied(graph, d, task, policy_hash)
                    for d in task.get("blocked_by") or []):
+                if resolved.get("state") == "invalid":
+                    continue
+                if policy and _quality.readiness_blockers(policy, task, repo):
+                    continue
                 ready.append(task["id"])
     return ready
 
@@ -1330,10 +1335,11 @@ def _verification_kind_errors(tid, i, ver):
             code = ver.get("exit_code")
             if code is not None and (not isinstance(code, int) or isinstance(code, bool)):
                 errors.append("%s exit_code must be an integer or null" % prefix)
-            elif ver.get("result") == "pass" and code != 0:
-                # T10-AC1 at the validate level too: a hand-edited
-                # cli-run record can never claim pass on a nonzero,
-                # missing, or null exit code.
+            elif ver.get("result") == "pass" and code != 0 and not (
+                    code is not None and ver.get("check_id") and isinstance(ver.get("enforcer"), dict)
+                    and ver["enforcer"].get("exit_outcome") == ver["enforcer"].get("outcome") == "pass"):
+                # Only a mapped enforcer exit may be nonzero. The gate
+                # independently checks its mapping against the policy.
                 errors.append("%s cli-run pass requires exit_code 0, not %r"
                               % (prefix, code))
         if ver.get("timed_out") and ver.get("result") == "pass":
@@ -1553,9 +1559,8 @@ def _worktree_changed_reason(worktree, expected_head):
 def _run_verification_record(args, task, worktree, head, env, secrets):
     """Run the argv in the worktree and build the record (no writes).
 
-    Output is streamed chunk by chunk into the SHA-256 and a bounded
-    tail buffer, so memory use does not grow with output size while
-    both locks are held. Exec failures (OSError such as
+    File-backed output prevents inherited pipe handles from extending a
+    timeout. Hash in chunks and keep only a bounded tail. Exec failures (OSError such as
     FileNotFoundError/PermissionError, OverflowError from a huge
     timeout, ValueError) propagate to the caller, which refuses
     cleanly and writes nothing.
@@ -1565,83 +1570,60 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
     started = datetime.datetime.now(datetime.timezone.utc)
     hasher = hashlib.sha256()
     tail_bytes = bytearray()
-    total = [0]
+    total = 0
     check_id = getattr(args, "check_id", None)
     resolved = None
     result_cfg = None
     if check_id and _quality is not None:
         resolved = _quality.resolve_policy(worktree)
-        for chk in ((resolved.get("policy") or {}).get("checks") or []):
+        for chk in _quality.effective_checks(getattr(args, "run_graph", {}), resolved.get("policy"), task):
             if isinstance(chk, dict) and chk.get("id") == check_id:
                 result_cfg = chk.get("result") or None
     # An enforcer check parses stdout alone (stderr goes to a temp file
     # and only feeds the output tail), capped so memory stays bounded.
     stdout_buf = bytearray()
     err_file = tempfile.TemporaryFile() if result_cfg else None
-
-    def drain(stream):
-        while True:
-            chunk = stream.read(65536)
-            if not chunk:
-                break
-            hasher.update(chunk)
-            total[0] += len(chunk)
-            if result_cfg:
-                if len(stdout_buf) <= _quality.enforcer.MAX_OUTPUT_BYTES:
-                    stdout_buf.extend(chunk)
-            else:
-                tail_bytes.extend(chunk)
-                if len(tail_bytes) > 16384:
-                    del tail_bytes[:-16384]
-
-    proc = subprocess.Popen(
-        argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=err_file if result_cfg else subprocess.STDOUT,
-        shell=False)
-    reader = threading.Thread(target=drain, args=(proc.stdout,),
-                              daemon=True)
-    reader.start()
-    timed_out = False
     try:
-        exit_code = proc.wait(timeout=timeout_value)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        exit_code = None
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-    reader.join(timeout=5)
-    if reader.is_alive():
-        try:
-            proc.stdout.close()
-        except (OSError, ValueError):
-            pass
-        reader.join(timeout=5)
-    if proc.stdout is not None:
-        try:
-            proc.stdout.close()
-        except (OSError, ValueError):
-            pass
-    ended = datetime.datetime.now(datetime.timezone.utc)
-    evaluation = None
-    if result_cfg:
-        if timed_out:
-            evaluation = {"outcome": "fail", "exit_outcome": "fail", "rules": {},
-                          "problems": ["timed out"], "required": list(result_cfg.get("require") or []),
-                          "output_sha256": hasher.hexdigest()}
-        else:
-            evaluation = _quality.enforcer.evaluate(
-                result_cfg, exit_code, bytes(stdout_buf[:_quality.enforcer.MAX_OUTPUT_BYTES]),
-                truncated=len(stdout_buf) > _quality.enforcer.MAX_OUTPUT_BYTES)
-        err_file.seek(0)
-        tail_bytes.extend(err_file.read()[-16384:])
-        err_file.close()
-        tail_bytes.extend(bytes(stdout_buf[-8192:]))
+        with tempfile.TemporaryFile() as output:
+            try:
+                proc = subprocess.run(argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=output, stderr=err_file if result_cfg else subprocess.STDOUT,
+                                      timeout=timeout_value)
+                exit_code, timed_out = proc.returncode, False
+            except subprocess.TimeoutExpired:
+                exit_code, timed_out = None, True
+            ended = datetime.datetime.now(datetime.timezone.utc)
+            remaining = output.seek(0, os.SEEK_END)
+            output.seek(0)
+            while remaining:
+                chunk = output.read(min(65536, remaining))
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                remaining -= len(chunk)
+                total += len(chunk)
+                if result_cfg:
+                    limit = _quality.enforcer.MAX_OUTPUT_BYTES + 1
+                    stdout_buf.extend(chunk[:limit - len(stdout_buf)])
+                else:
+                    tail_bytes.extend(chunk)
+                    del tail_bytes[:-16384]
+        evaluation = None
+        if result_cfg:
+            if timed_out:
+                evaluation = {"outcome": "fail", "exit_outcome": "fail", "rules": {},
+                              "problems": ["timed out"], "required": list(result_cfg.get("require") or []),
+                              "output_sha256": hasher.hexdigest()}
+            else:
+                evaluation = _quality.enforcer.evaluate(
+                    result_cfg, exit_code, bytes(stdout_buf[:_quality.enforcer.MAX_OUTPUT_BYTES]),
+                    truncated=len(stdout_buf) > _quality.enforcer.MAX_OUTPUT_BYTES)
+            err_file.seek(max(0, err_file.seek(0, os.SEEK_END) - 16384))
+            tail_bytes.extend(err_file.read(16384))
+            tail_bytes.extend(bytes(stdout_buf[-8192:]))
+    finally:
+        if err_file is not None:
+            err_file.close()
     text = bytes(tail_bytes).decode("utf-8", errors="replace")
     tail = _scrub_secrets(text[-OUTPUT_TAIL_LIMIT:], secrets)
     record = {
@@ -1661,7 +1643,7 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
         "timeout_seconds": timeout_value,
         "timed_out": timed_out,
         "output_sha256": hasher.hexdigest(),
-        "output_bytes": total[0],
+        "output_bytes": total,
         "output_tail": tail,
     }
     if evaluation is not None:
@@ -1848,6 +1830,8 @@ def worktrees(repo):
             current = {}
         elif line.startswith("worktree "):
             current["path"] = line[len("worktree "):]
+        elif line.startswith("HEAD "):
+            current["head"] = line[5:]
         elif line.startswith("branch refs/heads/"):
             current["branch"] = line[len("branch refs/heads/"):]
     return out
@@ -2126,6 +2110,8 @@ def quality_start_errors(graph, task, repo):
         errors.append("%s: required quality policy is missing (%s)"
                       % (task["id"], _quality.POLICY_REL_PATH))
     policy = resolved.get("policy")
+    errors.extend("%s: %s" % (task["id"], b["reason"])
+                  for b in _quality.readiness_blockers(policy, task, repo))
     scope = _quality.task_authorized_scope(policy, task)
     if task.get("authorized_scope") is not None \
             and task.get("authorized_scope") not in _quality.SCOPES:
@@ -2611,6 +2597,17 @@ def _run_verification_errors(args, task, repo, graph=None):
                     "argv after -- to run the policy command"
                     % (tid, check_id, shlex.join(policy_argv), shlex.join(cmd))], \
                 None, None, env, secrets
+        if getattr(args, "scheduled", None):
+            policy_hash, revision, graph_key = args.scheduled
+            current = _quality.resolve_policy(worktree)
+            if (not policy_hash or current["hash"] != policy_hash
+                    or _quality.resolve_policy(repo)["hash"] != policy_hash
+                    or not _same_revision(revision, head)
+                    or graph_key != _quality.context_key(graph)
+                    or not any(c["id"] == check_id and c["mandatory"] and c["kind"] == "command"
+                               for c in current["policy"]["checks"])
+                    or _quality.readiness_blockers(current["policy"], task, repo)):
+                return ["scheduled inputs changed; replan"], None, None, env, secrets
         cmd = args.cmd = list(policy_argv)
     shown = cmd[0]
     if "/" in shown:
@@ -2644,6 +2641,181 @@ def _check_command_argv(check_id, graph, task, worktree, candidate_only=False):
         return None, ("in a candidate worktree, --check-id %s must be a candidate-stage check"
                       % check_id)
     return list(check.get("command") or []), None
+
+
+def _shared_coverage(args, checks, tasks):
+    """Narrow coverage only. Never remove an expected task from containment."""
+    selected = list(checks) if args.tasks is None else [x.strip() for x in args.tasks.split(",")]
+    if not selected or len(set(selected)) != len(selected) or not set(selected) <= checks.keys():
+        raise ValueError("--tasks must name distinct expected tasks with an applicable candidate check")
+    overrides = {}
+    for group in args.covers or []:
+        tid = None
+        for item in group.split(","):
+            if "=" in item:
+                tid, item = (part.strip() for part in item.split("=", 1))
+                if tid not in selected:
+                    raise ValueError("--covers names an unselected task: %s" % tid)
+            if not tid or not item.strip():
+                raise ValueError("--covers needs T=AC,...")
+            overrides.setdefault(tid, []).append(item.strip())
+    covers = {}
+    for tid in selected:
+        criteria = checks[tid]["criteria"]
+        covered = overrides.get(tid, criteria)
+        allowed = set(criteria) | set(tasks[tid].get("acceptance_criteria") or [])
+        if not set(criteria) <= set(covered) <= allowed:
+            raise ValueError("%s: --covers must include check criteria %s and only known criteria"
+                             % (tid, ",".join(criteria)))
+        covers[tid] = covered
+    return covers
+
+
+def _shared_snapshot(args, recheck=False):
+    """Under the plan lock, resolve and prove every input to the shared run."""
+    text, graph = load_plan(args.plan)
+    errors = validate(graph)
+    repo = git_repo_for(args.plan, args.repo)
+    if errors or not repo or _quality is None:
+        raise ValueError("\n".join(errors) or "--candidate requires a Git repository and quality.py")
+    candidate = _norm(graph.get("candidate_sha"))
+    if not _is_commit(repo, candidate):
+        raise ValueError("candidate_sha must be a full commit SHA in this repository")
+    branch = integration_branch(graph)
+    if not isinstance(branch, str) or not branch.strip():
+        raise ValueError("invalid integration branch")
+    target = _branch_ref_head(repo, branch)
+    if not target or not _ancestor(repo, candidate, target):
+        errors.append("candidate %s is not on integration branch %s" % (candidate, branch))
+    expected, tasks = [], {}
+    for task in graph["tasks"]:
+        if task["status"] not in ("integrated", "verified") or integration_branch(graph, task) != branch:
+            continue
+        tid = task["id"]
+        tip = task.get("tip_sha")
+        review = (task.get("review") or {}).get("sha")
+        expected.append((tid, tip, review))
+        tasks[tid] = task
+        # A landing record must never substitute for the recorded task tip.
+        problem = _candidate_tie_error(repo, dict(task, landed=None), candidate, require_tip=True)
+        if not _valid_sha(tip):
+            errors.append("%s: missing recorded tip or invalid SHA" % tid)
+        elif problem:
+            errors.append("%s: %s" % (tid, problem))
+        if review is not None and (not _is_commit(repo, review) or not _ancestor(repo, review, candidate)):
+            errors.append("%s: candidate does not contain reviewed SHA %s" % (tid, review))
+    if not tasks:
+        errors.append("no integrated or verified tasks on integration branch %s" % branch)
+    if errors:
+        # Include a checkout mismatch in the same containment report.
+        raw = args.candidate_worktree if args.candidate_worktree is not None else repo
+        path = _resolve_worktree_path(repo, raw)
+        head = _worktree_head(path) if path and os.path.isdir(path) else None
+        if not _same_revision(head, candidate):
+            errors.append("candidate worktree HEAD %s does not match candidate_sha %s"
+                          % (head or "unavailable", candidate))
+        raise ValueError("\n".join(errors))
+    resolved = _quality.resolve_policy(repo)
+    if resolved["state"] == "invalid":
+        raise ValueError("invalid policy: " + "; ".join(resolved["errors"]))
+    policy = resolved.get("policy")
+    checks = {}
+    for tid, task in tasks.items():
+        paths = _quality.check_paths(repo, task, candidate)
+        matches = [c for c in _quality.applicable_checks(graph, policy, task, "candidate", paths)
+                   if c["id"] == args.check_id and c["kind"] == "command"]
+        if len(matches) > 1:
+            raise ValueError("ambiguous check definition for %s" % tid)
+        if matches:
+            checks[tid] = matches[0]
+    if not checks:
+        raise ValueError("--check-id must name an applicable candidate-stage command check")
+    covers = _shared_coverage(args, checks, tasks)
+    first = next(iter(covers))
+    check = checks[first]
+    if args.scheduled:
+        for tid in covers:
+            errors.extend(b["reason"] for b in _quality.readiness_blockers(policy, tasks[tid], repo))
+        if errors:
+            raise ValueError("\n".join(errors))
+    if any(checks[tid] != check for tid in covers):
+        raise ValueError("covered tasks require different check definitions; narrow --tasks")
+    run = argparse.Namespace(**vars(args))
+    run.run_graph = graph
+    if recheck:
+        # The second proof compares context inputs below. Notes are not inputs.
+        run.scheduled = None
+    if run.candidate_worktree is None:
+        run.candidate_worktree = repo
+    run.criteria = ",".join(sorted(set().union(*covers.values())))
+    if run.timeout is None:
+        run.timeout = check.get("timeout_seconds", RUN_VERIFICATION_DEFAULT_TIMEOUT)
+    errors, worktree, head, env, secrets = _run_verification_errors(run, tasks[first], repo, graph)
+    if errors:
+        raise ValueError("\n".join(errors))
+    sources = _quality.source_hashes(repo, policy, head) if policy else None
+    context = _quality.verification_context(head, check, run.cmd, float(run.timeout),
+                                             resolved.get("hash"), sources, env, "cli-run",
+                                             expected, covers)
+    key = _quality.context_key(context)
+    binding = (key, branch, worktree, {tid: tasks[tid]["status"] for tid in covers})
+    return text, graph, context, binding, (run, tasks[first], worktree, head, env, secrets)
+
+
+def _run_shared(args):
+    """Hold the machine lock throughout. Release the plan lock during execution."""
+    try:
+        with plan_lock(args.plan):
+            _, graph, context, binding, command = _shared_snapshot(args)
+            records = _quality.shared_records(graph)
+            latest = [next((r for r in reversed(records) if r.get("check_id") == args.check_id
+                            and tid in r["context"]["covers"]), None) for tid in context["covers"]]
+            if not args.again and all(r and r["context_key"] == binding[0] and r["result"] == "pass"
+                                      for r in latest):
+                print("%s: already verified" % latest[0]["id"])
+                return 0
+        record = _run_verification_record(*command)
+    except (PlanError, ValueError, OSError, OverflowError) as exc:
+        return report_errors([str(exc)])
+    with plan_lock(args.plan):
+        try:
+            text, graph, _, current, _ = _shared_snapshot(args, recheck=True)
+        except (PlanError, ValueError, OSError, OverflowError):
+            current = None
+        if current != binding or record["policy_sha256"] != context["policy_sha256"] \
+                or record["sources"] != context["sources"]:
+            return report_errors(["plan changed during run; rerun"])
+        records = graph.get("candidate_verifications") or []
+        number = max((int(r["id"][3:]) for r in records), default=0) + 1
+        record.update(id="cv-%d" % number, context=context, context_key=binding[0])
+        graph["candidate_verifications"] = records + [record]
+        errors = candidate_verifications_errors(graph)
+        if errors:
+            return report_errors(errors)
+        save_plan(args.plan, text, graph)
+    print("%s: %s %s @ %s covers %s" % (record["id"], args.check_id, record["result"],
+                                        record["revision"], ", ".join(context["covers"])))
+    return 0 if record["result"] == "pass" else 1
+
+
+def _print_shared_status(graph, repo):
+    resolved = _quality.resolve_policy(repo)
+    policy = resolved.get("policy")
+    revision = graph.get("candidate_sha")
+    sources = _quality.source_hashes(repo, policy, revision) if policy else None
+    tasks = tasks_by_id(graph)
+    for record in _quality.shared_records(graph):
+        states = []
+        for tid in sorted(record["context"]["covers"]):
+            task = tasks[tid]
+            check = next((c for c in _quality.effective_checks(graph, policy, task)
+                          if c["id"] == record.get("check_id")), None)
+            stale = (record.get("check_id") and not check) or _quality._shared_problems(
+                record, task, check, revision, repo, resolved.get("hash"), sources)
+            states.append("%s=%s" % (tid, "stale" if stale else "ok"))
+        print("%s candidate %s check %s %s covers %s" % (
+            record["id"], record["revision"], record.get("check_id") or "-", record["result"],
+            ", ".join(states)))
 
 
 def _run_run_verification(args, text, graph, task, repo):
@@ -3171,7 +3343,7 @@ def dispatch_plan(args, graph, repo):
     root = args.worktree_root or os.path.join(
         os.path.dirname(os.path.abspath(repo)), os.path.basename(os.path.abspath(repo)) + "-wt")
     by_id = tasks_by_id(graph)
-    ready = ready_tasks(graph, answer_policy_hash(repo))
+    ready = ready_tasks(graph, answer_policy_hash(repo), repo)
     for tid in args.task:
         if tid not in by_id:
             print("error: unknown task %s" % tid)
@@ -3356,7 +3528,7 @@ def _join_dash_float_values(argv):
     return joined
 
 
-def main(argv=None):
+def main(argv=None, *, scheduled=None):
     parser = argparse.ArgumentParser(prog="jstack", description=__doc__.splitlines()[0])
     parser.add_argument("--plan", default="PLAN.md", help="plan file holding the jstack-graph block")
     parser.add_argument("--repo", default=None, help="git repo (default: repo containing the plan)")
@@ -3445,15 +3617,19 @@ def main(argv=None):
     runv = sub.add_parser("run-verification",
                           help="run a verification command in the task worktree behind the "
                                "machine lock and record its exit code, times and output hash")
-    runv.add_argument("task")
+    runv.add_argument("task", nargs="?")
+    runv.add_argument("--candidate", action="store_true", help="record one shared candidate check")
+    runv.add_argument("--tasks", help="restrict coverage to these comma-separated expected task ids")
+    runv.add_argument("--covers", action="append", help="criteria per task, e.g. T1=AC1,AC2,T2=AC1")
+    runv.add_argument("--again", action="store_true", help="repeat a passing candidate context")
     runv.add_argument("--candidate-worktree", default=None,
                       help="run in an existing clean checkout of this repository at the graph "
                            "candidate_sha instead of the task worktree; a relative PATH resolves "
                            "from the repository root, not the current directory; with --check-id "
                            "only candidate-stage checks are accepted, and a free command here is "
                            "recorded as attestation-level evidence")
-    runv.add_argument("--criteria", required=True, help="comma-separated criterion ids, e.g. AC1,AC2")
-    runv.add_argument("--timeout", type=float, default=RUN_VERIFICATION_DEFAULT_TIMEOUT,
+    runv.add_argument("--criteria", help="comma-separated criterion ids, e.g. AC1,AC2")
+    runv.add_argument("--timeout", type=float,
                       help="finite command timeout in seconds (default 600)")
     runv.add_argument("--lock-timeout", type=float, default=0.0,
                       help="finite seconds to wait for the machine lock before refusing (default 0)")
@@ -3736,6 +3912,10 @@ def main(argv=None):
     q_next = quality_sub.add_parser("next", help="read-only planning: the next required action per task (run check, run reviewer, repair, answer question, candidate verification, transition); never executes or writes; exit 0 nothing required, 1 actions remain, 2 error")
     _quality_common(q_next)
     q_next.add_argument("--task", default=None, help="limit to one task")
+    q_next.add_argument("--wave", action="store_true", help="include conflict-free starts, deferred tasks and unique checks")
+    advance = quality_sub.add_parser("advance", help="activate unblocked tasks and optionally run a bounded number of mandatory policy commands locally")
+    advance.add_argument("--run-checks", action="store_true", help="execute trusted project policy commands")
+    advance.add_argument("--max-steps", type=int, default=10, help="maximum activations and checks (1..100)")
     q_bind = quality_sub.add_parser("bind-evidence", help="trusted reviewer job: bind a reviewer result to base/HEAD/policy/sources and write it to an evidence directory")
     q_bind.add_argument("--result-file", required=True)
     q_bind.add_argument("--base", required=True, help="full 40-hex base SHA whose policy is trusted")
@@ -3750,6 +3930,7 @@ def main(argv=None):
             run_verification_cmd = raw_argv[sep + 1:]
             raw_argv = raw_argv[:sep]
     args = parser.parse_args(_join_dash_float_values(raw_argv))
+    args.scheduled = scheduled
     if args.command == "run-verification" and run_verification_cmd is not None:
         args.cmd = run_verification_cmd
     if args.command == "version":
@@ -3815,13 +3996,16 @@ def main(argv=None):
         return mcp_server.serve(plan_path=args.plan, repo=args.repo,
                                 role=args.role, **serve_kwargs)
     if args.command == "run-verification":
-        # Machine lock outermost, plan lock inside it: the whole check,
-        # the command run, the revision capture and the plan write
-        # happen in that one serialized unit, so two heavy
-        # verifications (even for different projects) never run at
-        # once and no decision is made outside the locks. A lock
-        # refusal happens before the plan is even loaded, writes
-        # nothing and never runs the command.
+        if args.candidate == bool(args.task):
+            return report_errors(["provide exactly one of TASK and --candidate"])
+        if args.candidate:
+            if not args.check_id or args.criteria is not None or args.cmd:
+                return report_errors(["--candidate requires --check-id and uses --covers, not --criteria or argv"])
+        elif args.tasks is not None or args.covers or args.again:
+            return report_errors(["--tasks, --covers and --again require --candidate"])
+        elif args.timeout is None:
+            args.timeout = RUN_VERIFICATION_DEFAULT_TIMEOUT
+        # The machine lock always encloses both plan locks and the command.
         try:
             import machinelock  # lazy: pinned copies without machinelock.py fail closed here
         except ImportError as exc:
@@ -3832,9 +4016,11 @@ def main(argv=None):
         lock_path = machinelock._holder_target(getattr(args, "lock_dir", None))
         try:
             with machinelock.heavy_lock(project,
-                                         label="run-verification %s" % args.task,
+                                         label="run-verification %s" % (args.task or "candidate"),
                                          timeout=getattr(args, "lock_timeout", 0.0),
                                          path=lock_path):
+                if args.candidate:
+                    return _run_shared(args)
                 with plan_lock(args.plan):
                     return _run(args)
         except machinelock.LockError as exc:
@@ -4060,7 +4246,6 @@ def _bind_answer(graph, qid, answer_text, policy_hash, task_hint=None):
 
 def _run_quality_next(args, graph, repo):
     """`quality next`: planning only; exit 0 none required, 1 remain, 2 error."""
-    import schedule
     if getattr(args, "task", None) and args.task not in tasks_by_id(graph):
         print("error: unknown task %s" % args.task)
         return 2
@@ -4068,16 +4253,82 @@ def _run_quality_next(args, graph, repo):
     if errors:
         print("error: plan invalid: %s" % "; ".join(errors))
         return 2
+    import schedule
+    result = _schedule(args, graph, repo)
+    result.pop("policy_hash")
+    if args.as_json and not args.wave:
+        for key in ("checks", "deferred", "start_wave"):
+            result.pop(key)
+    print(json.dumps(result, indent=2, sort_keys=True) if getattr(args, "as_json", False)
+          else schedule.render(result))
+    return 1 if result["remaining"] else 0
+
+
+def _schedule(args, graph, repo):
+    import schedule
     resolved = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None),
                                        base_sha=getattr(args, "policy_base", None))
     phash = resolved.get("hash") if resolved.get("state") == "ok" else None
+    checkout = None
+    if graph.get("candidate_sha") and repo:
+        checkout = next((w["path"] for w in worktrees(repo)
+                         if _same_revision(w.get("head"), graph["candidate_sha"])
+                         and not _worktree_changed_reason(w["path"], w["head"])), None)
     result = schedule.build(
         graph, resolved.get("policy"), resolved, args.plan, repo,
         lambda dep, task: blocker_satisfied(graph, dep, task, phash),
         repair_errors=repair_errors, max_review_rounds=_limit(graph, "max_review_rounds"),
-        task_id=getattr(args, "task", None))
-    print(json.dumps(result, indent=2, sort_keys=True) if getattr(args, "as_json", False)
-          else schedule.render(result))
+        task_id=getattr(args, "task", None), checkout=checkout,
+        start_errors=lambda g, t: start_guard_errors(g, t, phash))
+    result["policy_hash"] = phash
+    return result
+
+
+def _advance(args, repo):
+    """Only unblock tasks and run policy commands. Replan after every step."""
+    if _gate_ci_mode(args) or not repo or not 1 <= args.max_steps <= 100:
+        return report_errors(["advance requires a local repository and --max-steps 1..100 outside CI"])
+    executed = set()
+    for step in range(args.max_steps + 1):
+        try:
+            with plan_lock(args.plan):
+                text, graph = load_plan(args.plan)
+                errors = validate(graph)
+                if errors:
+                    return report_errors(errors)
+                result = _schedule(args, graph, repo)
+                if step == args.max_steps:
+                    break
+                ready = sorted(e["task"] for e in result["tasks"] if e["status"] == "blocked"
+                               and any(a["kind"] == "transition" for a in e["actions"]))
+                if ready:
+                    task = tasks_by_id(graph)[ready[0]]
+                    errors = transition_errors(graph, task, "ready", repo) + quality_start_errors(graph, task, repo)
+                    if errors:
+                        return report_errors(errors)
+                    task["status"] = "ready"
+                    save_plan(args.plan, text, graph)
+                    print("%s: ready" % task["id"])
+                    continue
+        except PlanError as exc:
+            return report_errors([str(exc)])
+        action = next((a for a in result["checks"] if a.get("origin") == "policy"
+                       and tuple(a["argv"]) not in executed), None)
+        if not args.run_checks or not action:
+            break
+        # The normal CLI re-resolves policy, checkout and locks. Never run
+        # an arbitrary rendered command, a reviewer or a run-scoped addition.
+        argv = action["argv"]
+        executed.add(tuple(argv))
+        task = tasks_by_id(graph)[action["task"]]
+        revision = (graph.get("candidate_sha") if action["kind"] == "candidate_verification"
+                    else _quality.check_revision_head(task, None))
+        code = main(argv[1:],
+                    scheduled=(result["policy_hash"], revision, _quality.context_key(graph)))
+        if code:
+            return code
+    import schedule
+    print(schedule.render(result))
     return 1 if result["remaining"] else 0
 
 
@@ -4184,7 +4435,7 @@ def _run_quality(args, text, graph, repo):
         if reviews is None:
             reviews = task["quality_reviews"] = []
         reviews.append(record)
-        if record.get("verdict") == "fail":
+        if record.get("verdict") == "fail" and record["status"] == "completed":
             rounds = task.get("review_rounds")
             task["review_rounds"] = (rounds if isinstance(rounds, int) else 0) + 1
         save_plan(args.plan, text, graph)
@@ -4192,6 +4443,8 @@ def _run_quality(args, text, graph, repo):
               % (task["id"], record.get("check_id"), record.get("verdict"), record.get("sha"),
                  record.get("skill"), record.get("runner") or record.get("reviewer")))
         return 0
+    if sub == "advance":
+        return _advance(args, repo)
     if sub == "next":
         return _run_quality_next(args, graph, repo)
     # Read-only subcommands (policy / preflight / gate) below.
@@ -4278,7 +4531,7 @@ def _run_quality(args, text, graph, repo):
     preflight = _quality.build_preflight(graph, policy, resolved,
                                          task_id=getattr(args, "task", None),
                                          available_skills=available,
-                                         require_flag=require_flag, proposals=proposals)
+                                         require_flag=require_flag, proposals=proposals, repo=repo)
     if proposals_error:
         preflight["proposals_error"] = proposals_error
     if getattr(args, "interactive", False):
@@ -4304,7 +4557,7 @@ def _run_quality(args, text, graph, repo):
                                                      task_id=getattr(args, "task", None),
                                                      available_skills=available,
                                                      require_flag=require_flag,
-                                                     proposals=proposals)
+                                                     proposals=proposals, repo=repo)
         else:
             print("preflight: --interactive needs a TTY; refusing to wait for input in a non-interactive run")
     if getattr(args, "as_json", False):
@@ -4383,7 +4636,7 @@ def _run(args):
         errors = validate(graph)
         if errors:
             return report_errors(errors)
-        for tid in ready_tasks(graph, answer_policy_hash(repo)):
+        for tid in ready_tasks(graph, answer_policy_hash(repo), repo):
             print(tid)
         return 0
     if args.command == "dispatch":
@@ -4398,6 +4651,8 @@ def _run(args):
     if args.command == "status":
         errors = validate(graph)
         print(render_status(graph))
+        if not errors and graph.get("candidate_verifications"):
+            _print_shared_status(graph, repo)
         print_warnings(size_warnings(graph) + review_round_warnings(graph)
                        + artifact_warnings(graph))
         warnings = restart_warnings(graph, repo)

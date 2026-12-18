@@ -24,15 +24,18 @@ TERMINAL = ("integrated", "verified", "done", "stopped")
 NEXT_STATUS = {"in_progress": "review", "review": "integrated"}
 
 
-def _cmd(plan, *argv):
-    full = ["jstack", "--plan", plan] + [str(a) for a in argv]
+def _cmd(plan, *argv, repo=None):
+    full = ["jstack", "--plan", plan]
+    if repo:
+        full.extend(["--repo", repo])
+    full.extend(str(a) for a in argv)
     return full, " ".join(shlex.quote(a) for a in full)
 
 
-def _action(kind, task_id, reason, plan=None, argv=None, commands=None, **extra):
+def _action(kind, task_id, reason, plan=None, argv=None, commands=None, repo=None, **extra):
     act = {"kind": kind, "task": task_id, "reason": reason}
     if argv:
-        act["argv"], act["command"] = _cmd(plan, *argv)
+        act["argv"], act["command"] = _cmd(plan, *argv, repo=repo)
     if commands:
         act["commands"] = [dict(zip(("argv", "command"), _cmd(plan, *c))) if isinstance(c, list)
                            else {"argv": None, "command": c} for c in commands]
@@ -55,7 +58,7 @@ def _budget(task, repair_errors, max_rounds):
             "exhausted": bool(errors), "errors": errors}
 
 
-def _blocker_action(plan, task, blocker, budget):
+def _blocker_action(plan, task, blocker, budget, repo=None):
     tid, check = task["id"], blocker.get("check")
     state, kind = blocker.get("state"), blocker.get("kind")
     reason = blocker.get("reason")
@@ -64,13 +67,19 @@ def _blocker_action(plan, task, blocker, budget):
     if kind == "diff" or check is None:
         return _repair_or_escalate(tid, reason, budget, check)
     if state == "fail":
-        # A failed command or a review with blocking findings is a correctable defect.
-        return _repair_or_escalate(tid, reason, budget, check)
+        category = blocker["failure_class"]
+        if category in ("infrastructure", "integration"):
+            hint = ("restore the runner or correct tool input before retrying"
+                    if category == "infrastructure" else "isolate the failing combination before repair")
+            return _action("escalate", tid, "%s; %s" % (reason, hint), to="operator",
+                           check=check, failure_class=category, evidence=blocker["evidence"])
+        return dict(_repair_or_escalate(tid, reason, budget, check), failure_class=category)
     if kind == "command":
         crit = ",".join(blocker.get("criteria") or []) or "AC1"
         return _action("run_check", tid, reason, plan,
                        ["run-verification", tid, "--criteria", crit, "--check-id", check],
-                       check=check, state=state, stage=blocker.get("stage"))
+                       check=check, state=state, stage=blocker.get("stage"),
+                       origin=blocker.get("origin"), repo=repo)
     skill = blocker.get("skill")
     head = blocker.get("revision") or "<reviewed-sha>"
     return _action(
@@ -92,11 +101,20 @@ def _repair_or_escalate(tid, reason, budget, check):
 
 
 def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_errors=None,
-              max_review_rounds=None, opted=True):
+              max_review_rounds=None, opted=True, checkout=None):
     """Ordered actions one task needs next; [] when nothing is required."""
     tid, status = task["id"], task.get("status")
     if status in TERMINAL and status != "integrated":
-        return []
+        if status != "verified" or not quality.shared_records(graph):
+            return []
+    missing = quality.readiness_blockers(policy, task, repo)
+    if missing:
+        return [_action("escalate", tid, b["reason"], to="operator",
+                        failure_class="readiness") for b in missing]
+    if resolved and resolved.get("state") == "invalid":
+        return [_action("escalate", tid, "invalid quality policy", to="operator")]
+    if resolved and resolved.get("state") == "absent" and quality.policy_required(graph, resolved):
+        return [_action("escalate", tid, "required policy is missing", to="operator")]
     if status in ("blocked", "ready"):
         open_questions, open_tasks = [], []
         questions = {q["id"]: q for q in graph.get("questions") or []
@@ -120,18 +138,28 @@ def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_error
                 acts.append(_action("start", tid, "ready to start", plan,
                                     ["transition", tid, "in_progress"]))
         return acts
-    stage = "candidate" if status == "integrated" else "task"
+    stage = "candidate" if status in ("integrated", "verified") else "task"
     blockers = []
     if opted:
+        revision = graph.get("candidate_sha") if stage == "candidate" else None
         blockers = quality.evaluate_checks(graph, policy, resolved, task, stage=stage,
-                                           repo=repo)["blockers"]
-    if status == "integrated":
-        return [_action("candidate_verification", tid, b.get("reason"), plan,
-                        (["run-verification", tid, "--candidate-worktree", "<clean-checkout>",
-                          "--criteria", ",".join(b.get("criteria") or []) or "AC1",
-                          "--check-id", b["check"]] if b.get("kind") == "command" else None),
-                        check=b.get("check"), state=b.get("state"))
-                for b in blockers if b.get("check")]
+                                           revision=revision, repo=repo)["blockers"]
+    if stage == "candidate":
+        actions = []
+        for b in blockers:
+            if b.get("kind") == "command" and b["state"] != "fail":
+                argv = ["run-verification", "--candidate", "--candidate-worktree",
+                        checkout or repo or ".", "--check-id", b["check"]]
+                if (task.get("integration_branch") and task["integration_branch"] !=
+                        (graph.get("integration_branch") or "main")):
+                    argv = ["run-verification", tid, "--candidate-worktree", checkout or repo or ".",
+                            "--criteria", ",".join(b["criteria"]), "--check-id", b["check"]]
+                actions.append(_action("candidate_verification", tid, b["reason"], plan, argv,
+                                       check=b["check"], state=b["state"], origin=b.get("origin"),
+                                       repo=repo))
+            else:
+                actions.append(_blocker_action(plan, task, b, _budget(task, repair_errors, max_review_rounds)))
+        return actions
     if status == "repairing":
         budget = _budget(task, repair_errors, max_review_rounds)
         if budget["exhausted"]:
@@ -141,7 +169,7 @@ def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_error
     if not task.get("tip_sha") and not (task.get("review") or {}).get("sha"):
         return [_action("wait", tid, "builder has not recorded a tip yet")]
     budget = _budget(task, repair_errors, max_review_rounds)
-    acts = [_blocker_action(plan, task, b, budget) for b in blockers]
+    acts = [_blocker_action(plan, task, b, budget, repo) for b in blockers]
     if acts:
         return acts
     nxt = NEXT_STATUS.get(status)
@@ -152,7 +180,7 @@ def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_error
 
 
 def build(graph, policy, resolved, plan, repo, satisfied, repair_errors=None,
-          max_review_rounds=None, task_id=None):
+          max_review_rounds=None, task_id=None, checkout=None, start_errors=None):
     """Read-only schedule: {"tasks": [...], "actionable": [...], "remaining": bool}."""
     opted = quality.opted_in(graph, resolved)
     entries = []
@@ -160,12 +188,37 @@ def build(graph, policy, resolved, plan, repo, satisfied, repair_errors=None,
         if not isinstance(task, dict) or (task_id and task.get("id") != task_id):
             continue
         acts = plan_task(graph, policy, resolved, task, plan, repo, satisfied,
-                         repair_errors, max_review_rounds, opted)
+                         repair_errors, max_review_rounds, opted, checkout)
         entries.append({"task": task["id"], "status": task.get("status"), "actions": acts})
+    # Simulate the real start guards in stable task order without mutating
+    # the caller's graph. Reserve shared artifacts as well as write scopes.
+    reserved = dict(graph, tasks=[dict(t) for t in graph["tasks"]])
+    by_id = {t["id"]: t for t in reserved["tasks"]}
+    wave, deferred, checks, seen = [], {}, [], set()
+    for entry in sorted(entries, key=lambda e: e["task"]):
+        tid = entry["task"]
+        acts = entry["actions"]
+        if any(a["kind"] == "start" for a in acts):
+            errors = start_errors(reserved, by_id[tid]) if start_errors else []
+            if errors:
+                deferred[tid] = errors
+            else:
+                wave.append(tid)
+                by_id[tid]["status"] = "in_progress"
+        if any(a["kind"] in ("repair", "escalate") for a in acts):
+            continue
+        for action in acts:
+            if action["kind"] not in ("run_check", "candidate_verification"):
+                continue
+            key = tuple(action["argv"])
+            if key not in seen:
+                checks.append(action)
+                seen.add(key)
     live = [e["task"] for e in entries if any(a["kind"] not in ("wait", "escalate")
                                               for a in e["actions"])]
     return {"version": 1, "policy_state": (resolved or {}).get("state"), "tasks": entries,
-            "parallel": live,
+            "parallel": [tid for tid in live if tid not in deferred],
+            "start_wave": wave, "deferred": deferred, "checks": checks,
             "operator": [e["task"] for e in entries
                          if any(a["kind"] in ("escalate", "answer_question") for a in e["actions"])],
             "remaining": any(e["actions"] for e in entries)}
@@ -173,7 +226,12 @@ def build(graph, policy, resolved, plan, repo, satisfied, repair_errors=None,
 
 def render(result):
     lines = []
+    if result["start_wave"]:
+        lines.append("Start together: " + ", ".join(result["start_wave"]))
     for entry in result["tasks"]:
+        if entry["task"] in result["deferred"]:
+            lines.append("%s deferred: %s" % (entry["task"], "; ".join(result["deferred"][entry["task"]])))
+            continue
         if not entry["actions"]:
             lines.append("%s (%s): nothing required" % (entry["task"], entry["status"]))
         for act in entry["actions"]:

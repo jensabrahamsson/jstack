@@ -1,0 +1,103 @@
+"""Trusted publisher fixtures for the optional pre-implementation gate."""
+import hashlib
+import json
+import os
+from pathlib import Path
+from unittest import mock
+
+from test_quality import TempRepo, graph, jc, q, run_cli, task, write_plan
+import cockpit
+
+
+class Readiness(TempRepo):
+    def setUp(self):
+        super().setUp()
+        self.store = Path(self.dir, "published")
+        self.store.mkdir()
+        self.path = self.store / "pilot.json"
+        self.artifact = Path(self.repo, "design.md")
+        self.artifact.write_text("Reviewed design")
+        self.pin = self.commit_all("reviewed inputs")
+        self.rule = dict(id="pilot", project="demo", scope="feature", revision=self.pin,
+                         tasks=["A"], activities=["options", "design"])
+        self.policy = {"version": 1, "readiness": [self.rule], "checks": []}
+        self.write_policy_file(self.policy)
+        self.head = self.commit_all("policy")
+        self.g = graph(task("A", scope=["one"]), task("B", scope=["two"]))
+        self.plan = Path(write_plan(self.dir, self.g))
+        digest = hashlib.sha256(self.artifact.read_bytes()).hexdigest()
+        self.report = dict(version=1, project="demo", scope="feature", revision=self.pin,
+                           boundary="ready", blockers=[], preflightEligible=True,
+                           requirements=["R1"], cases=["AC1", "AC2"],
+                           selectedOption="extend", optionStatus="approved",
+                           activities={name: dict(status="completed", version="1", artifacts=["design.md"],
+                                                  sha256={"design.md": digest})
+                                       for name in self.rule["activities"]},
+                           decisions={stage: dict(status="verified", digest="1"*64,
+                                                  proof=dict(by="operator", reference="approval", sha256="2"*64))
+                                      for stage in ("HD-01", "HD-02", "HD-03")})
+        env = mock.patch.dict(os.environ, JSTACK_READINESS_DIR=str(self.store),
+                              JSTACK_SPECS_REPO=self.repo)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def cli(self, *args):
+        return run_cli("--repo", self.repo, "--plan", str(self.plan), *args)
+
+    def publish(self):
+        self.path.write_text(json.dumps(self.report))
+
+    def test_scoped_block_then_release(self):
+        before = self.plan.read_bytes()
+        code, result = self.cli("quality", "preflight", "--json")
+        self.assertEqual(code, 1, result)
+        self.assertEqual([x["ready"] for x in json.loads(result)["tasks"]], [False, True])
+        self.assertEqual(self.cli("ready"), (0, "B\n"))
+        self.assertEqual(self.cli("transition", "A", "in_progress")[0], 1)
+        self.assertEqual(self.cli("quality", "gate")[0], 1)
+        self.assertEqual(json.loads(self.cli("quality", "next", "--json")[1])["operator"], ["A"])
+        self.assertEqual(self.plan.read_bytes(), before)
+        self.publish()
+        self.assertEqual(self.cli("quality", "preflight")[0], 0)
+        self.assertEqual(self.cli("transition", "A", "in_progress")[0], 0)
+        self.artifact.write_text("amended")
+        self.assertIn("stale artifact", self.cli("quality", "gate")[1])
+        self.assertIn("stale artifact", cockpit.collect_quality(self.g, self.repo)["tasks"]["A"]["summary"])
+
+    def test_reports_must_bind_all_inputs_and_decisions(self):
+        for field, value in (("revision", "0"*40), ("scope", "other"), ("project", "x"),
+                             ("blockers", ["pending"]), ("requirements", ["R2"]), ("cases", ["AC1"]),
+                             ("boundary", "blocked"), ("activities", {}), ("preflightEligible", False)):
+            with self.subTest(field=field):
+                self.path.write_text(json.dumps(dict(self.report, **{field: value})))
+                self.assertEqual(self.cli("quality", "preflight")[0], 1)
+        for stage, decision in self.report["decisions"].items():
+            decision["status"] = "pending"
+            self.publish()
+            self.assertIn(stage, self.cli("quality", "preflight")[1])
+            decision["status"] = "verified"
+
+    def test_report_in_checkout_or_symlink_or_duplicate_key_refused(self):
+        self.publish()
+        other = Path(self.repo, self.path.name)
+        self.path.rename(other)
+        self.path.symlink_to(other)
+        self.assertEqual(self.cli("quality", "preflight")[0], 1)
+        with mock.patch.dict(os.environ, JSTACK_READINESS_DIR=self.repo):
+            self.assertEqual(self.cli("quality", "preflight")[0], 1)
+        self.path.unlink()
+        self.path.write_text('{"scope":"x","scope":"y"}')
+        self.assertIn("duplicate report key", self.cli("quality", "preflight")[1])
+
+    def test_policy_and_ci_ignore_forged_plan(self):
+        res = q.resolve_policy(self.repo)
+        self.assertEqual(res["state"], "ok", res)
+        self.assertTrue(q.weakening_blockers(self.policy, {"version": 1, "checks": []}))
+        forged = graph(task("B"), readiness=self.report)
+        gate = q.evaluate_ci_gate(forged, res, res, self.repo, self.head, self.head,
+                                  base_graph=self.g, rerun_mode="none")
+        self.assertFalse(gate["ok"])
+        self.assertIn("readiness", [b["kind"] for b in gate["blockers"]])
+        for bad in ([], [dict(self.rule, id="../bad")], [dict(self.rule, tasks=[])],
+                    [dict(self.rule, activities=[])], [self.rule, self.rule]):
+            self.assertTrue(q.validate_policy(dict(self.policy, readiness=bad)))

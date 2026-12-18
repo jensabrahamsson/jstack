@@ -79,6 +79,22 @@ const setHidden = async (env, h) => { env.hidden = h;
 const S = (n) => n * 1000;
 
 (async () => {
+  { // A stale project snapshot must never advertise moving live activity.
+    const env = await boot();
+    const evaluate = source => vm.runInContext(source, env.ctx);
+    const fixture = {tasks:[{id:"A", title:"<untrusted>"}],
+      runs:[{task:"A", role:"builder", liveness:"live", runtime_seconds:12},
+            {task:"A", role:"reviewer", liveness:"unknown"}],
+      schedule:{actions:{},start_wave:[],operator:[],deferred:[]}};
+    env.ctx.fixture = fixture;
+    const cards = evaluate("activeAgents(fixture)");
+    assert.strictEqual((cards.match(/class="worker /g)||[]).length,1);
+    assert.ok(cards.includes("&lt;untrusted&gt;"));
+    assert.ok(!cards.includes("<untrusted>"));
+    assert.ok(cards.includes('data-live="'+(!isStatic)+'"'));
+    assert.ok(evaluate("runPlan(fixture)").includes("In progress"));
+    assert.ok(evaluate('scopeFilter="Attention";runPlan(fixture)').includes("No tasks"));
+  }
   if (isStatic) {
     const env = await boot();
     await advance(env, POLL * 5);

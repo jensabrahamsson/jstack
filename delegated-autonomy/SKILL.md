@@ -489,7 +489,18 @@ You coordinate. Builders and reviewers do focused work.
   attestation; the CI gate is what protects the branch. Feed blocking findings into the bounded repair loop and
   re-run affected checks after corrections. Before landing, `jstack
   quality gate` must pass at the combined candidate.
-- **Scheduling checks and repairs.** Loop on `jstack quality next --json` instead of remembering what is due: it only plans (never runs or writes). For each task in `parallel`, execute the listed action: the exact `run-verification --check-id` line, or register the reviewer run, run it through an agent profile and `quality record-review`; send `repair` to the builder within its budget. Tasks under `operator` (`answer_question`, `escalate`) go to the operator without stalling the rest: a decision is not a defect, and an exhausted repair budget needs a new diagnosis, never another blind retry. Stop looping at exit 0; exit 2 is an error to fix first.
+- **Scheduling checks and repairs.** Loop on `jstack quality next --wave --json`.
+  Inspect `operator` for decisions, missing readiness evidence and exhausted
+  budgets. Assign compatible starts from `start_wave`. Leave `deferred`
+  work queued. Run each distinct candidate command in `checks` once per
+  context. Register reviewers with the required skill and revision, run
+  them through the selected agent profile and record their structured
+  results. Replan after every outcome. Use `quality advance` for local
+  activation and opt into `--run-checks` only within the mandate in a
+  trusted checkout. Diagnose infrastructure and integration failures
+  separately from budgeted code and review repairs. A failed shared run
+  blocks every covered task. Rebuild the candidate after repairs. Exit 0
+  from the planner ends the loop. Exit 2 requires correcting the input.
 - **Assume other sessions share the machine and the repository.** Do
   multi-step work in your own worktree, not the main checkout. Run
   `git branch --show-current` right before every commit, stage explicit

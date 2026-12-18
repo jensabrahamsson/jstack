@@ -1,19 +1,76 @@
 # jstack
 
-**Stop supervising your coding agent. Delegate to it.**
+**Coordinate coding agents in the tools you already use.**
 
-jstack is a set of agent skills for running Claude Code, Codex or Gemini
-(`agy`) the way you would run a senior team. Version 2.0.0-rc2. You give it a goal that spans
-days or weeks, a mandate and clear boundaries. It plans the work,
-delegates to sub-agents, verifies the results, ships through gates and
-keeps a written record. It interrupts you only for the decisions that
-are actually yours to make.
+jstack 2.0.0-rc3 keeps requirements, task dependencies and verification
+evidence in a Git project. Use a single task for a small fix. For parallel
+work, give each builder a separate worktree, review its exact revision
+and test the combined candidate once. Open Cockpit to see who is running,
+what can start together and which decisions need attention.
 
-> Most developers use AI as an assistant: autocomplete and a chat on the
-> side. A growing group runs an agent on one task at a time and watches
-> each step. Few delegate. The gap between those last two groups is not
-> tooling. It is the mandate, the memory, the written record and the
-> discipline around shared resources. jstack writes that down.
+## Try it without an agent
+
+With Python 3.10+ and Git, run these commands from the repository root.
+The core uses the Python standard library. The demo writes a self-contained
+HTML file with fictional data and no network calls.
+
+```sh
+python3 delivery-graph/jstack version
+python3 delivery-graph/examples/cockpit_demo.py > cockpit-demo.html
+```
+
+Open `cockpit-demo.html` in a browser. Select an agent, filter the schedule
+to **Attention**, then open **Quality** to inspect review priorities.
+The demo illustrates the interface. Use the [formatter walkthrough](delivery-graph/examples/md-table/README.md)
+to exercise the real gates, or run `./run_tests.sh` for the regression suite.
+
+## Use your existing harness
+
+| What you want to do | What you need |
+|---|---|
+| Inspect a plan, calculate dependencies, verify a candidate or export Cockpit | Python and Git. No agent binary or hosted service is required. |
+| Use your current agent as coordinator | Give it the skill instructions and access to the CLI. Keep the existing plan and repository when switching tools. |
+| Compile host-specific commands | `jstack agent profiles` lists the supported combinations for Claude Code, Codex, Muse and agy. Permissions differ by host. |
+| Connect a read-only client | Use `jstack mcp` over stdio. Writes go through the CLI. |
+| Add another harness | Invoke the CLI and consume JSON. An adapter is needed for native launch flags, permissions, hooks and telemetry. |
+
+The MIT license covers jstack. Model use, agent subscriptions and CI
+compute may have separate costs. The core does not require a replacement
+harness. A portable plan does not guarantee equivalent sandboxing.
+
+## Coordinate a project
+
+Set `J` to the absolute path of this checkout's `delivery-graph/jstack`.
+A bare `jstack` may select the Java diagnostic tool. In a project with an
+existing plan, use the following read-only commands.
+
+```sh
+"$J" --plan ops/PLAN.md quality preflight --json
+"$J" --plan ops/PLAN.md quality next --wave --json
+"$J" --plan ops/PLAN.md cockpit --html cockpit.html
+```
+
+1. **Authorize the work.** A project can require an independently verified
+   [readiness report](delivery-graph/reference/quality-policy.schema.md#implementation-readiness)
+   for requirements, solution selection and human authorization. Missing
+   decisions or changed artifacts hold the affected tasks.
+2. **Schedule independent work.** Read `start_wave`, `deferred`, `operator`
+   and the unique `checks`. The coordinator launches agents. Local
+   `quality advance` moves eligible blocked tasks to ready. Add
+   `--run-checks --max-steps 5` only in a trusted checkout to execute
+   mandatory project commands. It replans after each step.
+3. **Verify the combination.** Run the suggested
+   `run-verification --candidate --candidate-worktree PATH --check-id ID`
+   once. Inspect `status` for coverage and freshness per task. CI always
+   performs its own checks against protected inputs.
+4. **Triage exceptions.** Code and review failures use the repair budget.
+   Runner problems and integration failures require diagnosis first.
+   Cockpit ranks human review by recorded failures, repairs and review
+   rounds. The ranking never grants approval.
+
+`quality next` returns 1 while actions remain and 2 for a usage or plan
+error. A quiet schedule alone grants no permission to land or deploy.
+See the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc3.md) test plans.
 
 ---
 
@@ -200,7 +257,7 @@ The CLI is the repo's `delivery-graph/jstack` entry point. Commands:
 (`--create`, `--adopt`), `transition`, `render`,
 `set-tip`, `record-review`, `record-verification`, `run-verification`,
 `record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
-`agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
+`quality`, `agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
 `session` (`start`, `stop`, `status`). Run `python3 delivery-graph/jstack --help`
 for flags. On some machines `jstack` on `PATH` is the Java tool, so invoke
 it by path or put `delivery-graph` first on `PATH`.
@@ -287,12 +344,21 @@ add `~/jstack/delivery-graph` to `PATH`), and `openai-usage` needs Python
 3.9 or later; both use only the Python standard library. Run all tests from
 the repo root with `sh run_tests.sh` (no dependencies).
 
-**Versioning.** jstack follows [semver](https://semver.org); this is 2.0.0-rc2 (release candidate).
+**Versioning.** jstack follows [semver](https://semver.org); this is 2.0.0-rc3 (release candidate).
 See [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
 ## Cockpit
+
+Overview combines registered live agents, a timeline based on actual run
+timestamps and a schedule derived from the same planner as `quality next`.
+Dots and moving bars indicate liveness only. They do not measure throughput
+or percent complete. The progress ring counts tasks marked done. A stale
+snapshot freezes activity. Pause motion with the header control or use
+the system reduced-motion setting. Open a row for details and press Escape
+to return. The other views cover dependencies, all agent runs, quality,
+resources and evidence. Static exports keep their capture time.
 
 The cockpit is a read-only page for a project's delivery graph, tasks,
 agents, gates, quota and mandate. It is served on loopback (`127.0.0.1`)
@@ -376,7 +442,7 @@ Every host starts and versions the core the same way, whatever the
 host:
 
 ```bash
-python3 delivery-graph/jstack --version        # jstack 2.0.0-rc2
+python3 delivery-graph/jstack --version        # jstack 2.0.0-rc3
 python3 delivery-graph/jstack version          # core version, then every surface
 python3 delivery-graph/jstack version --json   # machine-readable capabilities
 python3 delivery-graph/jstack_cli.py --plan PLAN.md mcp   # read-only MCP over stdio
@@ -390,15 +456,15 @@ its own version, and whether it is core or a vendor adapter.
 
 | Surface | Owner module | Version | Core or adapter |
 |---|---|---|---|
-| cli | jstack_cli.py | 2.0.0-rc2 | core |
+| cli | jstack_cli.py | 2.0.0-rc3 | core |
 | graph | jstack_cli.py | 1 | core |
 | run registry | runs.py | 1 | core |
 | projects registry | projects.py | 1 | core |
 | message queue | messages.py | 1 | core |
 | machine lock | machinelock.py | 1 | core |
-| cockpit | cockpit.py | 2.0.0-rc2 | core |
+| cockpit | cockpit.py | 2.0.0-rc3 | core |
 | quality policy | quality.py | 1 | core |
-| mcp server | mcp_server.py | 2.0.0-rc2 | core |
+| mcp server | mcp_server.py | 2.0.0-rc3 | core |
 | mcp protocol | mcp_server.py | 2024-11-05 | core |
 | agent profiles | agents.py | unversioned | adapter |
 | heartbeat | heartbeat.py | unversioned | adapter |

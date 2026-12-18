@@ -25,6 +25,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 
 import enforcer
 
@@ -49,7 +50,7 @@ DEFAULT_PLANNING_PATHS = ("*.md", "**/*.md", "docs/**")
 UNSET = object()  # "argument not given", distinct from None
 
 _POLICY_FIELDS = ("version", "required", "sources", "authorization", "protected_paths",
-                  "checks")
+                  "checks", "readiness")
 _SOURCES_FIELDS = ("requirements", "plan", "decisions")
 _AUTH_FIELDS = ("default_scope", "tasks", "planning_paths")
 _CHECK_FIELDS = ("id", "kind", "mandatory", "stage", "criteria", "applies_to",
@@ -399,6 +400,9 @@ def validate_policy(policy):
                 errors.append("policy.authorization.planning_paths must be a list of globs")
     if "protected_paths" in policy and not _str_list(policy.get("protected_paths")):
         errors.append("policy.protected_paths must be a list of globs")
+    if "readiness" in policy:
+        import readiness
+        errors.extend(readiness.validate(policy["readiness"]))
     checks = policy.get("checks")
     if checks is None:
         errors.append("policy.checks is required (use [] for a policy with no checks)")
@@ -867,6 +871,10 @@ def _shared_problems(record, task, check, revision, repo, current_hash, sources_
     if allowed and context.get("runner") not in allowed:
         problems.append("ran with runner %s; the check requires %s"
                         % (context.get("runner"), ", ".join(allowed)))
+    if record.get("result") == "pass":
+        problem = enforcer.enforcer_problem(check, record)
+        if problem:
+            problems.append(problem)
     covered = set(_record_covers(record).get(tid) or [])
     missing = sorted(set(check.get("criteria") or []) - covered)
     if missing:
@@ -883,7 +891,7 @@ def _shared_view(record, task, revision):
             "policy_sha256": context.get("policy_sha256"), "sources": context.get("sources"),
             "exit_code": record.get("exit_code"),
             "criteria": list(_record_covers(record).get(task.get("id")) or []),
-            "shared_id": record.get("id")}
+            "enforcer": record.get("enforcer"), "shared_id": record.get("id")}
 
 
 def _shared_failure(record):
@@ -946,10 +954,9 @@ def shared_pass_criteria(graph, task, revision, repo):
     current_hash = resolved.get("hash")
     sources_now = source_hashes(repo, policy, revision) if policy else None
     checks = {c.get("id"): c for c in effective_checks(graph, policy, task)}
-    covered = set()
-    for record in records:
-        if tid not in _record_covers(record) or record.get("result") != "pass" \
-                or record.get("timed_out"):
+    covered, seen = set(), set()
+    for record in reversed(records):
+        if tid not in _record_covers(record) or record.get("check_id") in seen:
             continue
         check = None
         if record.get("check_id") is not None:
@@ -959,7 +966,9 @@ def shared_pass_criteria(graph, task, revision, repo):
                 continue
         if _shared_problems(record, task, check, revision, repo, current_hash, sources_now):
             continue
-        covered.update(_record_covers(record).get(tid) or [])
+        seen.add(record.get("check_id"))
+        if record.get("result") == "pass" and not record.get("timed_out"):
+            covered.update(_record_covers(record).get(tid) or [])
     return covered
 
 
@@ -980,6 +989,60 @@ def _advisory_findings(findings):
             and f.get("severity") not in BLOCKING_SEVERITIES]
 
 
+def readiness_blockers(policy, task, repo, ci=False):
+    if not (policy or {}).get("readiness"):
+        return []
+    import readiness
+    return readiness.blockers(policy, task, repo, ci)
+
+
+def _failure_class(check, task, revision, views):
+    """Classify recorded outcomes, never guess from command output text."""
+    if check["kind"] == "review":
+        _, reviews = _select_review(task, check, revision)
+        if reviews and reviews[-1].get("status") in ("timeout", "error"):
+            return "infrastructure"
+        return "review"
+    records = views or [v for v in task.get("verifications") or []
+                        if v.get("check_id") == check["id"] and v.get("revision") == revision]
+    last = records[-1] if records else {}
+    assessment = last.get("enforcer") if isinstance(last.get("enforcer"), dict) else {}
+    if (last.get("timed_out") or assessment.get("outcome") in ("missing", "invalid")
+            or assessment.get("exit_outcome") in ("missing", "invalid")):
+        return "infrastructure"
+    return "integration" if check["stage"] == "candidate" else "code"
+
+
+def review_priority(graph, task, blockers):
+    """Transparent human triage. No priority can satisfy or weaken a gate."""
+    failures = sum(v.get("result") == "fail" for v in task.get("verifications") or [])
+    failures += sum(r.get("result") == "fail" and task["id"] in _record_covers(r)
+                    for r in shared_records(graph))
+    repairs = len((task.get("repair") or {}).get("attempts") or [])
+    rounds = task.get("review_rounds")
+    rounds = rounds if isinstance(rounds, int) else 0
+    signals = {"failed_checks": sum(b.get("state") == "fail" for b in blockers),
+               "failed_verifications": failures, "repairs": repairs, "review_rounds": rounds}
+    score = 3 * signals["failed_checks"] + failures + 2 * repairs + rounds
+    return {"score": score, "signals": signals,
+            "priority": "high" if score >= 3 else "normal" if score else "low"}
+
+
+def check_paths(repo, task, revision):
+    """Use the same path selection for shared recording and gating."""
+    changed = None
+    head = check_revision_head(task, revision)
+    if repo and task.get("base_sha") and head:
+        # Select from the task's own diff plus the evaluated revision's: a
+        # candidate that does not (yet) contain the task still selects its checks.
+        own = check_revision_head(task, None)
+        diffs = [diff_files(repo, task.get("base_sha"), rev)
+                 for rev in dict.fromkeys(r for r in (own, head) if r)]
+        changed = (DIFF_UNREADABLE if any(d is None for d in diffs)
+                   else sorted(set().union(*diffs)))
+    return changed
+
+
 def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, repo=None,
                     sources_now=None, run_lookup=None):
     """Evaluate applicable checks for one task.
@@ -997,6 +1060,7 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
     blockers, advisory, satisfied = [], [], []
     if run_lookup is None and repo:
         run_lookup = registry_lookup(repo)
+    blockers.extend(readiness_blockers(policy, task, repo))
     run_uses = review_run_ids(graph)
     current_hash = resolved.get("hash") if resolved else None
     if resolved and resolved.get("state") == "invalid":
@@ -1019,16 +1083,8 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
         if key not in sources_cache:
             sources_cache[key] = source_hashes(repo, policy, key)
         return sources_cache[key]
-    changed = None
     head = check_revision_head(task, revision)
-    if repo and task.get("base_sha") and head:
-        # Select from the task's own diff plus the evaluated revision's: a
-        # candidate that does not (yet) contain the task still selects its checks.
-        own = check_revision_head(task, None)
-        diffs = [diff_files(repo, task.get("base_sha"), rev)
-                 for rev in dict.fromkeys(r for r in (own, head) if r)]
-        changed = (DIFF_UNREADABLE if any(d is None for d in diffs)
-                   else sorted(set().union(*diffs)))
+    changed = check_paths(repo, task, revision)
     for check in applicable_checks(graph, policy, task, stage=stage, changed=changed):
         if check.get("stage") == "candidate":
             check_revision = revision or graph.get("candidate_sha") or review_sha
@@ -1039,12 +1095,19 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
             check_sources = sources_at(check_revision)
             views, shared_reasons = shared_views(graph, task, check, check_revision, repo,
                                                  current_hash, check_sources)
+            # The newest usable shared verdict supersedes earlier runs for
+            # this task/check. A failure cannot be hidden by a task pass.
+            views = views[-1:]
             # Shared views go first: a usable pass satisfies at once, so a
             # task record that passes without covering the criteria cannot
             # stop the loop before a shared pass is seen.
             scoped = dict(task, verifications=views + list(task.get("verifications") or []))
             state, reason = _command_evidence(scoped, check, check_revision, current_hash,
                                               check_sources)
+            if views and views[0]["result"] != "pass":
+                state, reason = "fail", "shared candidate verification failed"
+            elif not views and shared_reasons and state == "missing":
+                state = "stale"
             evidence = _evidence_label(state, views)
             if state != "pass" and shared_reasons:
                 reason = "; ".join([reason] + shared_reasons)
@@ -1057,6 +1120,9 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
                  "state": state, "reason": reason, "evidence": evidence,
                  "criteria": check.get("criteria") or [],
                  "skill": check.get("skill"), "revision": check_revision}
+        if state == "fail":
+            entry["failure_class"] = _failure_class(check, task, check_revision,
+                                                     views if check["kind"] == "command" else [])
         if state == "pass":
             satisfied.append(check.get("id"))
             if check.get("kind") == "review":
@@ -1121,6 +1187,8 @@ def evaluate_gate(graph, policy, resolved, repo=None, candidate=None, task_id=No
                          "reason": "required project policy is missing (%s); "
                                    "a missing required policy is not 'never opted in'"
                                    % POLICY_REL_PATH})
+    if not candidate and shared_records(graph):
+        candidate = graph.get("candidate_sha")
     candidate = candidate or git_head(repo) or graph.get("candidate_sha")
     for task in graph.get("tasks") or []:
         if not isinstance(task, dict) or not task.get("id"):
@@ -1331,6 +1399,12 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
     plan_tasks = [t for t in graph.get("tasks") or [] if isinstance(t, dict) and t.get("id")]
     base_tasks = [t for t in ((base_graph or {}).get("tasks") or [])
                   if isinstance(t, dict) and t.get("id")]
+    # The change cannot select readiness tasks or provide authorization.
+    # An unscoped diff must satisfy every protected scope, even without a plan.
+    if policy.get("readiness") and use_evidence:
+        trusted = {t["id"]: t for t in base_tasks}
+        for tid in sorted({tid for r in policy["readiness"] for tid in r["tasks"]}):
+            blockers.extend(readiness_blockers(policy, trusted.get(tid, {"id": tid}), repo, ci=True))
     scopes = [policy_authorized_scope(policy, t) for t in base_tasks] \
         or [policy_authorized_scope(policy, {})]
     if max(scopes, key=_scope_rank) == "planning":
@@ -1456,6 +1530,9 @@ def weakening_blockers(base_policy, head_policy):
             weak(cid, "mandatory check %s covers fewer criteria" % cid)
     if base_policy.get("required") and not head_policy.get("required"):
         weak(None, "policy.required was turned off")
+    for rule in base_policy.get("readiness", []):
+        if rule not in head_policy.get("readiness", []):
+            weak(None, "readiness rule %s removed or changed" % rule["id"])
     base_auth = base_policy.get("authorization") or {}
     head_auth = head_policy.get("authorization") or {}
     if _scope_rank(head_auth.get("default_scope", "implementation")) \
@@ -1491,13 +1568,18 @@ def rerun_commands(repo, checks, timeout_default=600):
         argv = list(check.get("command") or [])
         timeout = check.get("timeout_seconds") or timeout_default
         try:
-            proc = subprocess.run(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
-                                  capture_output=True, timeout=float(timeout))
+            # A descendant retaining stdout cannot keep a pipe open on timeout.
+            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+                proc = subprocess.run(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=stdout, stderr=stderr, timeout=float(timeout))
+                if check.get("result"):
+                    stdout.seek(0)
+                    output = stdout.read(enforcer.MAX_OUTPUT_BYTES + 1)
             entry = {"check": check.get("id"), "result": "pass" if proc.returncode == 0 else "fail",
                      "exit_code": proc.returncode, "timed_out": False}
             if check.get("result"):
                 ev = enforcer.evaluate(check["result"], proc.returncode,
-                                       proc.stdout[:enforcer.MAX_OUTPUT_BYTES + 1])
+                                       output)
                 entry["enforcer"] = ev
                 entry["result"] = "pass" if ev["outcome"] == "pass" else "fail"
             results.append(entry)
@@ -1594,7 +1676,7 @@ def load_proposals(repo):
 
 
 def build_preflight(graph, policy, resolved, task_id=None, available_skills=None,
-                    require_flag=False, proposals=None):
+                    require_flag=False, proposals=None, repo=None):
     """Read-only resolved plan: goal, checks, open questions, blockers."""
     current_hash = resolved.get("hash") if resolved else None
     questions_by_id = {}
@@ -1613,6 +1695,8 @@ def build_preflight(graph, policy, resolved, task_id=None, available_skills=None
             continue
         if task_id and task.get("id") != task_id:
             continue
+        readiness = readiness_blockers(policy, task, repo)
+        blockers.extend(readiness)
         task_questions = []
         required_qs = []
         for dep in task.get("blocked_by") or []:
@@ -1667,10 +1751,10 @@ def build_preflight(graph, policy, resolved, task_id=None, available_skills=None
             "traces_to": task.get("traces_to") or [],
             "acceptance_criteria": task.get("acceptance_criteria") or [],
             "blocked_by": task.get("blocked_by") or [], "authorized_scope": scope,
-            "implementation_blocked": scope == "planning",
+            "implementation_blocked": scope == "planning" or bool(readiness),
             "mandatory_checks": mandatory, "advisory_checks": advisory,
             "missing": missing, "questions": task_questions,
-            "ready": all(_is_satisfied(graph, questions_by_id, d, task, current_hash)
+            "ready": not readiness and all(_is_satisfied(graph, questions_by_id, d, task, current_hash)
                          for d in task.get("blocked_by") or [])})
     suggestions = []
     if resolved and resolved.get("state") == "absent":

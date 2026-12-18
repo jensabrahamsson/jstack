@@ -149,6 +149,8 @@ def enforcer_problem(check, record):
     ev = record.get("enforcer")
     if not isinstance(ev, dict):
         return "no enforcer evaluation recorded"
+    if map_exit(result, record.get("exit_code")) != "pass":
+        return "recorded exit code does not map to pass"
     if ev.get("outcome") != "pass":
         return "enforcer outcome is %s" % ev.get("outcome")
     if sorted(ev.get("required") or []) != sorted(result.get("require") or []):

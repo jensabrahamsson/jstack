@@ -184,3 +184,92 @@ can register its own reviewer run). See
 repository settings (required status check, CODEOWNERS on
 `.jstack/quality.json` and workflows, jstack and policy run from the
 protected base, trusted evidence job, no secrets to untrusted jobs).
+
+## Shared candidate records (optional plan field)
+
+`candidate_verifications` is a graph-level list. Each entry is a normal
+`cli-run` record with a unique positive `cv-N` id, `context` and
+`context_key`. The latter is `sha256:` plus the SHA-256 digest of the
+canonical JSON context. Version 1 binds these fields.
+
+- `v`, `candidate_sha`, `check_id`, effective `check_sha256`, exact
+  `argv`, `timeout_seconds`, `policy_sha256` and `sources` at the candidate.
+- `platform`, `runner`, sorted `env_keys` and `env_sha256` of the selected
+  locale and time zone variables. The environment affects deduplication
+  only. Reading a record never compares the reader's environment.
+- Sorted `expected` triples of task ID, tip SHA and nullable reviewed SHA.
+  The `covers` object maps selected expected tasks to sorted criterion IDs.
+
+Example for a check requiring AC1 on both tasks.
+
+```sh
+jstack run-verification --candidate --candidate-worktree ../combined --check-id suite --tasks T1,T2 --covers T1=AC1,T2=AC1
+```
+
+All required check criteria must be present. Extra criteria must belong
+to that task. The gate checks revision, policy and effective check hashes,
+argv, sources, platform, allowed runner, criteria and Git ancestry.
+A changed check timeout changes the definition hash. A moved task tip or
+review invalidates its own coverage. A new candidate invalidates the run.
+A usable failure blocks covered tasks and reports its id. CI ignores plan
+records, including successful ones. A context hash is not a signature.
+
+## Implementation readiness
+
+The optional `readiness` array binds an implementation scope to a protected
+report. Each rule has a distinct file-safe id, a project, a scope, a full
+lowercase specification commit SHA, task ids and required activity names.
+The project chooses its own activity vocabulary. Omit the field for the
+existing workflow. The following pin is fictional.
+
+```json
+{
+  "version": 1,
+  "readiness": [{
+    "id": "formatter",
+    "project": "demo",
+    "scope": "tables",
+    "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tasks": ["T1", "T2"],
+    "activities": ["requirements", "options", "architecture", "test-plan"]
+  }],
+  "checks": []
+}
+```
+
+A trusted operator or CI publisher verifies the current authorization,
+signatures, signer membership, mandate and expiry, then supplies a fresh
+report at `$JSTACK_READINESS_DIR/formatter.json`. Set this environment
+variable to an absolute directory outside both repositories. Set
+`JSTACK_SPECS_REPO` to a separate specification checkout when needed.
+The implementation repository is the default. Keep the report store outside
+agent control, revoke old reports and mount the store read-only in CI.
+Projects cannot select a verifier executable through the readiness policy.
+
+The report must be a UTF-8 JSON object at most 1 MiB with unique keys.
+The expected fields are as follows.
+
+| Field | Required value |
+|---|---|
+| `version`, `project`, `scope`, `revision` | 1 and exact policy values |
+| `requirements`, `cases` | Nonempty arrays covering task `traces_to` and `acceptance_criteria` |
+| `boundary`, `preflightEligible`, `blockers` | `"ready"`, `true`, `[]` |
+| `optionStatus`, `selectedOption` | `"approved"` and the selected option id |
+| `decisions` | HD-01 requirements, HD-02 solution choice and HD-03 authorization. Each has `status: "verified"`, a SHA-256 `digest` and `proof` containing `by`, `reference` and `sha256`. |
+| `activities` | Each required name maps to `status` of `completed` or `reused`, nonempty `version`, `artifacts` paths and a `sha256` map keyed by those paths. |
+
+See `tests/test_readiness.py` for a complete synthetic packet. The checker
+compares each regular nonempty Git blob at the approved pin and the artifact
+in the supplied checkout with its recorded digest. Symlinks and path traversal
+are refused. A pending decision, absent activity, stale file or unmatched
+scope blocks only the specified tasks locally. CI checks every protected
+scope because a change cannot choose its own authorization. The evidence
+job uses base task IDs and the protected policy. Changing or removing a base
+rule requires separate policy review. Pair `--rerun-only` with `--no-rerun`
+to separate command execution from the evidence job.
+
+**Trust limit.** The publisher authenticates human decisions. jstack
+validates the handoff and artifact hashes. A user who controls the store,
+environment or publisher can substitute a report. A saved report alone
+cannot establish current human authority. Never grant the change author
+write access to the publisher or trust store.

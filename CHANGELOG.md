@@ -1,12 +1,26 @@
 # Changelog
 
+## 2.0.0-rc3 - local release candidate
+
+Builds on the completed rc2 changes below. See [the rc3 test plan](TESTING-2.0.0-rc3.md).
+
+### Added
+- Optional readiness rules check an externally verified report, three human decisions, task coverage and current artifacts at a pinned Git revision.
+- `quality next --wave --json` groups independent starts and distinct commands. Local `quality advance` unblocks eligible tasks and optionally runs bounded policy checks.
+- Structured failure classes separate code, review, infrastructure, integration and readiness. Human review priority is advisory.
+- Cockpit shows active agents, an animated run timeline, filterable schedule, risk signals and keyboard-accessible detail views. An offline fictional demo is included.
+
+### Limits
+- The external publisher owns signature verification, expiry and revocation. Protect its report store independently.
+- Agent launch, repair assignment and integration diagnosis remain with the coordinator.
+
 ## 2.0.0-rc2 - 2026-12-18
 
 Release candidate. Builds on 2.0.0-rc1; its test plan (`TESTING-2.0.0-rc1.md`) still applies.
 
 ### Added
 - **`run-verification --candidate-worktree PATH`.** Runs a task's verification in an existing clean checkout of the combined integration candidate. HEAD must equal `candidate_sha`, the candidate must contain the task's recorded tip, the checkout must belong to the same repository (a separate clone is refused even when it shares objects), and with `--check-id` only candidate-stage checks run and the candidate's policy must match the repository's. A relative path resolves from the repository root. Every refusal leaves the plan unchanged; a command that fails after launch records failure evidence at the candidate revision. Evidence goes stale when `candidate_sha` moves.
-- **Shared candidate evidence in the gate (`candidate_verifications`).** An optional graph-level list of candidate runs, each bound to a verification context key (candidate, check definition hash, argv, timeout, policy hash, sources, platform, runner, expected tasks with tips and reviewed SHAs, and a `covers` map from tasks to criteria). One passing run can satisfy a candidate-stage check and its criteria for every covered task; it is re-validated at read time and goes stale per task when that task's tip moves, and for all tasks when the candidate, policy, check, sources, platform or runner change. A failed shared run blocks every covered task and names the run. The CI gate ignores it. Command to record shared runs (`run-verification --candidate`) is not in this release candidate.
+- **Shared candidate evidence in the gate (`candidate_verifications`).** An optional graph-level list of candidate runs, each bound to a verification context key (candidate, check definition hash, argv, timeout, policy hash, sources, platform, runner, expected tasks with tips and reviewed SHAs, and a `covers` map from tasks to criteria). One passing run can satisfy a candidate-stage check and its criteria for every covered task; it is re-validated at read time and goes stale per task when that task's tip moves, and for all tasks when the candidate, policy, check, sources, platform or runner change. A failed shared run blocks every covered task and names the run. The CI gate ignores it. Record with `run-verification --candidate --check-id ID`. The machine lock spans execution and two plan snapshots. See [the rc2 test plan](TESTING-2.0.0-rc2.md).
 - **`jstack quality next [--task T] [--json]`.** A read-only planner listing the next mandatory action per task with the exact command: run a check, register and run a reviewer, repair within the budget, escalate to the operator when the budget is spent, answer a blocking question (kept apart from code defects), verify the candidate, start, transition or wait. Independent tasks are listed as parallel. Exit 0 nothing required, 1 actions remain, 2 error.
 - **Result contract for external enforcer tools.** A command check may carry a `result` block: an `exit_codes` map (pass, fail, missing, invalid), `format: "json"` assessments and `require` rule ids from the base policy. The check passes only when the exit code maps to pass and every required rule has exactly one passing assessment; missing, duplicate or contradictory assessments, malformed JSON and oversized output fail closed. The gate re-evaluates the stored output against the policy; CI treats weakening of `result` as policy weakening.
 - **Cockpit quality view.** Per task: mandatory and advisory checks with state and reason, the reviewed revision and reviewer run, failed verification count, review rounds and repairs, and a "blocked because ... / next: ..." line; candidate state; live runs with profile, model and effort. Data comes from the gate's own functions. The `--all` overview shows a quality-blocker count. Without a policy nothing changes.
@@ -16,7 +30,6 @@ Release candidate. Builds on 2.0.0-rc1; its test plan (`TESTING-2.0.0-rc1.md`) s
 - **Command evidence binds requirement and decision sources at its own revision**, not the repository HEAD. A requirements edit on the main line after a task-stage run no longer marks that evidence stale; a new revision carrying the edit does.
 
 ### Known issues (in addition to rc1)
-- Shared candidate runs cannot yet be recorded by the CLI (`run-verification --candidate` is planned); the gate and Cockpit already read them.
 - A free command recorded at a candidate (no `--check-id`) is attestation-level and can count toward acceptance coverage.
 - A task that changes the quality policy needs the repository working tree updated before candidate verification with `--check-id`.
 - A copy of jstack without `quality.py` rejects plans that contain `candidate_verifications` (fail closed).

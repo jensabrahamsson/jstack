@@ -365,6 +365,21 @@ class SharedCandidate(TempRepo):
         self.assertIn("task T1 changed since the candidate was verified", blocked["reason"])
         self.assertIn(repaired, blocked["reason"])
 
+    def test_covers_without_required_criteria(self):
+        g = self.graph_for(records=[self.shared(covers={"T1": ["AC2"]})])
+        self.assertIn("does not cover criteria AC1", self.cand_entries(g)["T1"][1]["reason"])
+
+    def test_covered_but_not_expected(self):
+        g = self.graph_for(records=[self.shared(expected=self.expected()[1:])])
+        self.assertIn("not in the candidate's expected set", self.cand_entries(g)["T1"][1]["reason"])
+
+    def test_shared_failure_beats_stale_task_record(self):
+        tasks = self.tasks()
+        tasks[0]["verifications"] = [cli_run("cand", self.c3, self.pol, argv=["old"])]
+        g = self.graph_for(records=[self.shared(result="fail")], tasks=tasks)
+        blocker = self.cand_entries(g)["T1"][1]
+        self.assertEqual((blocker["state"], blocker["evidence"]), ("fail", "cv-1"))
+
     def test_platform_mismatch_is_stale(self):
         rec = retag(self.shared(), platform="other-os/other-cpu")
         blocked = self.cand_entries(self.graph_for(records=[rec]))["T2"][1]

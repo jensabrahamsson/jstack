@@ -357,3 +357,80 @@ check re-validates the stored evaluation against the policy's own
 `require` list, and CI reruns evaluate the same way. The required rule
 list is policy data reviewed at base; a change that edits it is
 reported as weakening. Everything unparseable fails closed.
+
+## Shared candidate verification
+
+The coordinator builds a combined commit and runs one candidate-stage
+command for all applicable tasks. The expected set includes every
+integrated or verified task targeting the graph integration branch
+(default `main`). A task override targeting another branch is excluded.
+Every expected tip and every recorded review must be an ancestor of
+the candidate. The integration branch head must contain the candidate.
+Narrowing coverage never relaxes those checks.
+
+The machine lock encloses two short plan transactions. First resolve
+the checkout, effective check, expected set, coverage and context key.
+Release the plan lock while running. Under a new plan lock, read the
+latest plan and repeat the proof. Reject changed inputs, including
+covered status, without writing. Preserve concurrent notes and unrelated
+fields by appending to the latest graph. A command failure or timeout
+with unchanged inputs appends a failure and exits 1. A refusal appends
+nothing. Do not retry blindly after a failed containment check.
+
+The newest usable shared verdict for a task and check controls that
+pair. A failure names its cv-N and blocks every covered task even if a
+task pass exists. A later successful run can clear it. A pass contributes
+only that task's covered criteria. A repaired tip or review invalidates
+only that task at the same candidate. Moving the candidate invalidates
+all earlier runs. A matching pass skips execution unless `--again` is
+requested. The schema describes the other invalidation inputs.
+
+Local evidence remains an attestation. CI ignores every shared record,
+takes policy from the protected base and reruns the relevant commands.
+CI captures stdout and stderr separately in temporary files and reads
+at most the parser limit plus one byte of stdout. A descendant retaining
+a file descriptor cannot keep the parent waiting for a pipe to close.
+
+## Readiness, scheduling and review priority
+
+Before implementation, an optional [readiness rule](quality-policy.schema.md#implementation-readiness)
+checks the independently verified handoff. The scheduler, start commands,
+preflight, transition gates and Cockpit use the same local check. A
+protected CI evidence job repeats the check independently. Keep the
+trusted inputs outside the command runner's reach.
+
+`quality next --wave --json` adds three fields to the original plan.
+
+- `start_wave` collects compatible ready tasks in task-id order. The
+  planner simulates the actual start guards against in-flight and already
+  selected tasks, including branch, scope and artifact conflicts.
+- `deferred` explains each excluded start. Recompute the wave after every
+  change. A plan preview cannot reserve resources.
+- `checks` lists each distinct command once. The existing per-task actions
+  remain available. A shared candidate command can serve multiple tasks.
+
+`quality advance` runs locally. It moves eligible blocked tasks to ready
+under a plan lock. With `--run-checks` it can also run mandatory project
+policy commands in a trusted checkout. It rechecks graph, policy and
+revision under the normal verification locks. It stops on the first failure
+or refusal, at the step limit (default 10, range 1 to 100), or when no
+automatic action remains. Each completed step is durable. A later refusal
+leaves earlier successful steps intact. It never schedules a background job,
+launches agents, signs a decision, merges or deploys. Exit 1 can mean work
+remains even after successful execution. Read the resulting schedule.
+
+| Failure class | Coordinator response |
+|---|---|
+| code | Diagnose the task command failure within the repair budget. |
+| review | Return blocking findings to the builder within budget. |
+| infrastructure | Inspect runner timeouts, reviewer errors or invalid/missing tool results. Retry after correction without spending a code repair. |
+| integration | Inspect the shared failure and isolate the failing combination before assigning a repair. |
+| readiness | Refer missing evidence or authorization to the operator. |
+
+The classifier uses structured evidence. A plain nonzero task exit cannot
+distinguish a broken tool from broken code. Configure the result contract
+to identify missing or invalid tool inputs. Cockpit orders review by three
+points per current failed mandatory check, one per historical failed
+verification (including covered shared failures), two per repair and one
+per failed review round. Ties use task id. Zero is low, 1–2 normal and
+3 or more high. This is an explanation of observed work, never an approval.

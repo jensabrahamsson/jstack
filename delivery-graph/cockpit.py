@@ -341,11 +341,11 @@ def _delivery_branch(graph):
     return value if isinstance(value, str) and value.strip() else "main"
 
 
-def _frontier(graph):
+def _frontier(graph, repo=None):
     cli = _cli()
     if cli is not None:
         try:
-            return list(cli.ready_tasks(graph))
+            return list(cli.ready_tasks(graph, repo=repo))
         except Exception:
             pass
     by_id = {t.get("id"): t for t in _as_list((graph or {}).get("tasks"))
@@ -1211,6 +1211,7 @@ def _quality_mod():
 
 def _quality_entry(e, mandatory):
     return {"check": _clean_str(e.get("check")), "kind": _clean_str(e.get("kind")),
+            "failure_class": _clean_str(e.get("failure_class")),
             "stage": _clean_str(e.get("stage")), "mandatory": mandatory,
             "state": _clean_str(e.get("state")) or "blocked",
             "reason": _clean_str(e.get("reason")) or ""}
@@ -1226,6 +1227,10 @@ def _quality_review_info(task, check_id):
 
 
 def _next_step(entry):
+    if entry.get("failure_class") == "infrastructure":
+        return "restore the runner or fix its input, then retry"
+    if entry.get("failure_class") == "integration":
+        return "isolate the failing combination before repair"
     state, cid = entry.get("state"), entry.get("check")
     if entry.get("kind") == "review":
         return {"missing": "run review %s" % cid,
@@ -1235,6 +1240,26 @@ def _next_step(entry):
             "stale": "re-run verification %s" % cid,
             "untrusted": "re-run verification %s via the CLI" % cid}.get(
                 state, "repair the code, then re-run verification %s" % cid)
+
+
+def collect_schedule(graph, repo):
+    """Project only scheduling decisions. Commands and raw plan data stay out."""
+    cli, quality = _cli(), _quality_mod()
+    if not cli or not quality or not repo:
+        return None
+    import schedule
+    resolved = quality.resolve_policy(repo)
+    key = resolved.get("hash")
+    plan = schedule.build(
+        graph, resolved.get("policy"), resolved, "", repo,
+        lambda dep, task: cli.blocker_satisfied(graph, dep, task, key),
+        repair_errors=cli.repair_errors, max_review_rounds=cli._limit(graph, "max_review_rounds"),
+        start_errors=lambda g, t: cli.start_guard_errors(g, t, key))
+    fields = ("kind", "check", "failure_class", "waiting_on", "question", "evidence")
+    return {"start_wave": plan["start_wave"], "operator": plan["operator"],
+            "deferred": list(plan["deferred"]),
+            "actions": {e["task"]: [{k: a[k] for k in fields if k in a}
+                                    for a in e["actions"]] for e in plan["tasks"]}}
 
 
 def collect_quality(graph, repo):
@@ -1258,7 +1283,6 @@ def collect_quality(graph, repo):
         if resolved.get("state") != "ok" or not isinstance(policy, dict):
             out["policy_errors"] = [str(e) for e in resolved.get("errors") or []][:5]
             return out
-        sources = quality.source_hashes(repo, policy, "HEAD")
         lookup = quality.registry_lookup(repo)
         blocked = 0
         cand_states = []
@@ -1266,7 +1290,7 @@ def collect_quality(graph, repo):
             if not isinstance(task, dict) or not task.get("id"):
                 continue
             res = quality.evaluate_checks(graph, policy, resolved, task, repo=repo,
-                                          sources_now=sources, run_lookup=lookup)
+                                          run_lookup=lookup)
             by_id = {c.get("id"): c for c in quality.applicable_checks(graph, policy, task)}
             checks = [_quality_entry(e, True) for e in res["blockers"] if e.get("check")]
             checks += [_quality_entry(e, False) for e in res["advisory"]
@@ -1286,21 +1310,24 @@ def collect_quality(graph, repo):
             rounds = task.get("review_rounds")
             repair = task.get("repair") if isinstance(task.get("repair"), dict) else {}
             attempts = [a for a in _as_list(repair.get("attempts")) if isinstance(a, dict)]
-            failed = sum(1 for v in _as_list(task.get("verifications"))
-                         if isinstance(v, dict) and v.get("result") == "fail")
+            priority = quality.review_priority(graph, task, res["blockers"])
+            failed = priority["signals"]["failed_verifications"]
             if bad or other:
                 first = (bad[0]["check"] + ": " + bad[0]["reason"]) if bad else other[0]
                 why = "blocked because %s" % first
-                nxt = _next_step(bad[0]) if bad else "fix the policy or diff problem above"
+                nxt = _next_step(bad[0]) if bad else "resolve the reported blocker"
+                if any(b["kind"] == "readiness" for b in res["blockers"]):
+                    nxt = "confirm required decisions and artifacts with the operator"
             else:
                 why, nxt = "no quality blocker", "none"
             blocked += len(bad) + len(other)
             out["tasks"][task["id"]] = {
                 "checks": checks, "other_blockers": other,
-                "failed_verifications": failed,
+                "failed_verifications": failed, "risk": priority,
                 "review_rounds": rounds if isinstance(rounds, int) else 0,
                 "repair_attempts": len(attempts),
                 "summary": why, "next": nxt}
+        out["review_order"] = sorted(out["tasks"], key=lambda tid: (-out["tasks"][tid]["risk"]["score"], tid))
         out["counts"] = {"blocked": blocked}
         if cand_states:
             out["candidate"] = {"pass": all(s == "pass" for s in cand_states),
@@ -2246,7 +2273,7 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
         "validation_errors": validation,
         "warnings": {"size": size_warns, "review_rounds": round_warns,
                      "restart": restart_warns},
-        "frontier": _frontier(graph),
+        "frontier": _frontier(graph, repo),
         "tasks": tasks_proj,
         "runs": runs_proj,
         "runs_corrupt": corrupt,
@@ -2262,6 +2289,11 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
                   + ([git_error] if git_error and git_error != "no git repo" else []),
         "sources": collector.source_ages(moment) if collector else {},
     }
+    if not validation and not plan_error:
+        try:
+            snapshot["schedule"] = collect_schedule(graph, repo)
+        except Exception:
+            snapshot["schedule"] = None
     quality_view = collect_quality(graph, repo)
     if quality_view is not None:
         snapshot["quality"] = quality_view
@@ -2706,6 +2738,106 @@ tr.clickable{cursor:pointer} tr.clickable:hover td{background:#1a2534}
 .tline .dot.dot-ok{color:var(--green)}.tline .dot.dot-red{color:var(--red)}.tline .dot.dot-amber{color:var(--amber)}.tline .dot.dot-cyan{color:var(--cyan)}
 footer{margin-top:22px;color:var(--faint);font-size:12px}
 @media(max-width:560px){h1{font-size:19px}.wrap{padding:0 10px 40px}.panel{padding:12px}.kv dd{text-align:left}.top-meta{margin-left:0}}
+/* Project navigation and live execution */
+:root{--bg:#0b0e14;--panel:#131821;--panel2:#181e29;--line:#252c39;--line2:#323d4d;
+ --ink:#f1f5fb;--muted:#a8b4c6;--faint:#95a3b8;--green:#57e7bd;--cyan:#73dbff;--violet:#b69bff;--red:#ff898d;--amber:#f7c874}
+body::before{display:none}
+body{background:radial-gradient(ellipse at 68% 0%,#15203066,transparent 58%),var(--bg);min-height:100vh}
+.wrap,.topbar-in{max-width:1220px;padding-inline:28px}
+.topbar-in{min-height:65px}.brand{font-size:20px;letter-spacing:-.7px;gap:8px}.brand svg{color:var(--green)}
+.brand span{font-weight:450;color:var(--muted)}
+.top-meta{font-size:12px}.top-meta .pill{background:none;border:0;padding:0 6px}
+.top-meta .readonly{color:var(--muted);font:11px var(--mono);letter-spacing:.08em}
+.refreshbtn,.filters button{border-radius:8px;padding:7px 12px;color:var(--ink);font-weight:550}
+button{cursor:pointer;transition:background .16s,border-color .16s,transform .16s}
+button:active{transform:translateY(1px)}
+button:focus-visible,summary:focus-visible,tr:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.pagehead{margin:28px 0 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.pagehead h1{font-size:clamp(23px,3vw,32px);font-weight:650;letter-spacing:-.045em;line-height:1.2;overflow-wrap:anywhere}
+.branch{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font:12px var(--mono);overflow-wrap:anywhere}
+.health{margin-left:auto;max-width:100%}.health summary{cursor:pointer;list-style:none;padding:7px 10px;font-size:13px;border:1px solid var(--line2);border-radius:8px;color:var(--muted)}
+.health summary strong{color:var(--amber);font-weight:550}.health[open]{width:100%}
+.health .lamp{display:inline-flex;margin:5px 5px 0 0}.health p{overflow-wrap:anywhere}
+nav{display:flex;gap:24px;overflow-x:auto;border-bottom:1px solid var(--line);margin-bottom:20px;scrollbar-width:thin}
+nav button,.linkbtn,.filters button,.lane,.plan-row,.risk-row{display:flex;align-items:center;gap:8px;background:none;border:0}
+nav button{padding:10px 1px 14px;white-space:nowrap;font-size:14px;color:var(--muted);border-bottom:2px solid transparent}
+nav button[aria-current="page"]{color:var(--green);border-bottom-color:currentColor}
+nav button:hover,.linkbtn:hover{color:white}
+.panel,.summary,.worker,.empty{border:1px solid var(--line);border-radius:15px;background:var(--panel)}
+.summary{display:grid;grid-template-columns:86px repeat(4,1fr);align-items:center;padding:18px 24px;
+ background:radial-gradient(ellipse at top left,#1a3535,transparent 48%),linear-gradient(115deg,#121f26,#191c2b)}
+.meter{position:relative;display:grid;place-items:center;color:var(--green)}
+.meter strong{position:absolute;font:600 16px var(--mono)}
+.stat{display:grid;padding-left:clamp(12px,3vw,45px);border-left:1px solid #ffffff17}
+.stat:nth-child(2){border:0;padding-left:16px}
+.stat strong{font-size:29px;font-weight:600;letter-spacing:-.04em;font-variant-numeric:tabular-nums}
+.stat span,.secondary,.section-title small,.reason,.taskcode,.worker-foot,.empty,.risk-row span{color:var(--muted);font-size:13px}
+.section-title,.worker-head,.worker-foot,.filters,.wave,.empty,.indicator{display:flex;align-items:center;gap:9px}
+.section-title{justify-content:space-between;margin:25px 0 12px}
+h2{font-size:18px;font-weight:600;letter-spacing:-.025em}
+.counter{vertical-align:middle;font:12px var(--mono);padding:3px 7px;border-radius:6px;background:#223041;color:var(--muted)}
+.linkbtn{color:var(--cyan);font-size:13px}
+.empty{padding:24px}.workers{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr));gap:14px}
+.mint{--accent:var(--green)}.violet{--accent:var(--violet)}.blue{--accent:var(--cyan)}.coral{--accent:var(--red)}.past{--accent:#7589a6}
+.worker{display:grid;gap:5px;text-align:left;padding:17px 19px;min-width:0;position:relative;overflow:hidden;
+ background:radial-gradient(ellipse at 0% 0%,color-mix(in srgb,var(--accent) 10%,transparent),transparent 80%),var(--panel)}
+.worker:hover,.card:hover{border-color:var(--accent,var(--cyan));transform:translateY(-2px)}
+.worker-head{font-size:13px;text-transform:capitalize;color:var(--accent);margin-bottom:8px}
+.bot{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.indicator{margin-left:auto;font:11px var(--mono);text-transform:uppercase;letter-spacing:.06em}
+.indicator i{width:7px;height:7px;background:currentColor;border-radius:100%}
+.assignment,.secondary,.worker-foot,.lane span,.plan-row strong,.reason{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.assignment{font-size:16px;font-weight:600;letter-spacing:-.02em}
+.worker-foot{font:12px var(--mono);padding-top:12px;margin-top:8px;border-top:1px solid #ffffff10}
+.worker-foot svg{width:15px}.signal{margin-left:auto;display:flex;align-items:center;gap:3px;height:20px;color:var(--accent)}
+.signal b{height:6px;width:2px;border-radius:2px;background:currentColor}
+.signal b:nth-child(3n){height:15px;animation-delay:-.4s}.signal b:nth-child(2n){height:10px;animation-delay:-.8s}
+.signal b:nth-child(5n){height:18px;animation-delay:-1.1s}
+.trace{padding:14px 18px}.axis,.lane,.taskcode{font:12px var(--mono);color:var(--muted)}
+.axis{display:flex;justify-content:space-between;margin:0 92px 7px 166px;color:var(--faint);font-size:11px}
+.lane{display:grid;width:100%;text-align:left;grid-template-columns:150px 1fr 76px;gap:16px;padding:0;border-radius:6px;min-height:33px}
+.lane span:last-child{text-align:right;color:var(--accent)}.lane span:first-child{padding-left:6px;text-transform:capitalize}
+.lane svg{width:100%;height:21px;background:linear-gradient(to right,#ffffff0e 1px,transparent 1px) 0 0 / 25% 100%,#0d121b;border-radius:5px}
+.bar{fill:var(--accent);fill-opacity:.68}.trail{stroke:var(--bg);stroke-width:.7;opacity:.55}
+.queue{padding:0;overflow:hidden}.filters{padding:12px 16px;overflow:auto;gap:4px}
+.filters button{font-size:13px;white-space:nowrap;color:var(--muted)}.filters span{font:11px var(--mono)}
+.filters button[aria-pressed=true]{background:#263548;color:white}
+.wave{padding:10px 20px;font-size:13px;color:#90b8d5;background:#162436;flex-wrap:wrap}.wave strong{color:#c3e3ff;font:12px var(--mono);overflow-wrap:anywhere}
+.plan-row,.risk-row{display:grid;width:100%;grid-template-columns:92px minmax(0,1fr) 165px 19% 12px;text-align:left;padding:14px 20px;
+ border-top:1px solid var(--line);font-size:14px;gap:14px}
+.risk-row{grid-template-columns:1fr 5fr 1fr}.plan-row strong{font-weight:500}.plan-row>span:last-child{color:var(--faint)}
+.lane:hover,.filters button:hover,.plan-row:hover,.risk-row:hover{background:#202939}
+.taskcode{overflow-wrap:anywhere}.state{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--muted);text-transform:capitalize}
+.state::before{content:"";height:7px;width:7px;background:currentColor;border-radius:50%;flex:none}
+.Running{color:var(--green)}.Next{color:var(--cyan)}.Attention{color:var(--amber)}
+.drawer:not(.open){visibility:hidden}.drawer{overflow-wrap:anywhere}.drawer.open{box-shadow:-20px 0 70px #0006}
+.drawer header{position:sticky;top:-18px;background:var(--panel);padding:16px 0;z-index:1}
+.lamp.red .shape{animation:none}
+@keyframes pulse{0%{box-shadow:0 0 0 0 currentColor}75%,100%{box-shadow:0 0 0 7px transparent}}
+@keyframes signal{0%,100%{transform:scaleY(.38);opacity:.55}50%{transform:scaleY(1);opacity:1}}
+@keyframes flow{to{stroke-dashoffset:-6}}
+@keyframes reveal{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:no-preference){
+ .moving .indicator i{animation:pulse 2.2s ease-out infinite}
+ .moving .signal b{animation-name:signal;animation-duration:1.6s;animation-iteration-count:infinite}
+ .moving .trail{animation:flow 1.8s linear infinite}
+ .enter{animation:reveal .24s ease-out}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media(max-width:760px){
+ .topbar-in,.wrap{padding-inline:15px}.topbar-in{gap:6px}.top-meta{margin:0;font-size:11px}.top-meta .readonly{display:none}
+ .pagehead{margin:18px 0 8px;gap:8px}.health{margin:0}.branch{font-size:11px}
+ nav{gap:18px}.summary{grid-template-columns:68px 1fr 1fr;padding:12px;row-gap:12px}
+ .stat{padding-left:13px}.stat:nth-child(2),.stat:nth-child(4){border:none;padding-left:14px}
+ .stat strong{font-size:21px}.stat span{font-size:11px}.meter{grid-row:span 2}.meter svg{width:65px}
+ .workers{gap:10px}.worker{padding:13px 15px}.trace{padding:10px}.lane{grid-template-columns:92px 1fr 48px;gap:6px;font-size:11px}
+ .axis{margin:0 54px 7px 98px;font-size:10px}.axis span:nth-child(even){display:none}
+ .filters{padding:8px}.plan-row{padding:12px;grid-template-columns:48px minmax(0,1fr);gap:5px 10px}
+ .plan-row .state,.plan-row .reason{grid-column:2}.plan-row>span:last-child{display:none}
+ .plan-row strong,.assignment,.reason{white-space:normal;overflow-wrap:anywhere}
+ .section-title h2{font-size:16px}.section-title small{font-size:11px}.risk-row{padding:10px;gap:6px}
+ .grid{grid-template-columns:repeat(12,minmax(0,1fr))}.pill{white-space:normal}.panel{overflow-wrap:anywhere}
+}
 """
 
 _PAGE_JS = r"""
@@ -2880,7 +3012,7 @@ function panelAgents(p){
     "<dl><dt>Task</dt><dd>"+esc(r.task||"—")+"</dd><dt>Vendor</dt><dd>"+esc(r.vendor||"unknown")+"</dd>" +
     "<dt>Model (requested)</dt><dd>"+esc(r.model_requested||"unknown")+"</dd><dt>Model (observed)</dt><dd>"+esc(r.model_observed||"unknown")+"</dd>" +
     "<dt>Worktree</dt><dd class='mono'>"+esc(r.worktree||"—")+"</dd><dt>Status</dt><dd>"+esc(r.status||"unknown")+"</dd>" +
-    '<dt>Runtime</dt><dd><span class="runtime" data-base="'+(r.runtime_seconds||0)+'" data-live="'+(r.liveness==="live")+'">'+fmtRuntime(r.runtime_seconds)+"</span></dd>" +
+    '<dt>Runtime</dt><dd>'+agentTime(r)+'</dd>' +
     "<dt>Last seen</dt><dd>"+fmtTime(r.last_seen_at)+"</dd>" +
     (r.quiet_minutes!=null && r.liveness==="live" ? "<dt>Quiet</dt><dd>"+r.quiet_minutes+" min (heuristic)</dd>" : "") + "</dl>" +
     '<span class="skills">'+(r.skills_declared||[]).map(s=>'<span class="tag decl">declared skill: '+esc(s)+"</span>").join("") +
@@ -2908,7 +3040,7 @@ function panelEvidence(p){
     return '<tr class="clickable" data-task="'+esc(t.id)+'"><td><strong>'+esc(t.id)+"</strong></td><td>"+bits.map(esc).join("<br>")+"</td></tr>";
   }).join("");
   const tl = (p.timeline||[]).map(e=>'<li><time>'+esc(String(e.at||"").slice(0,16))+'</time><span class="dot dot-'+(e.kind==="ok"?"ok":e.kind==="red"?"red":e.kind==="amber"?"amber":"cyan")+'">'+(SHAPE[e.kind]||"◐")+'</span><span class="ev-muted">'+esc(e.text)+"</span></li>").join("");
-  return '<section class="panel span7"><header><h2>Evidence and flight recorder</h2><span class="src">graph evidence · heartbeat ticks · registry</span></header>' +
+  return '<section class="panel span12"><header><h2>Evidence and flight recorder</h2><span class="src">graph evidence · heartbeat ticks · registry</span></header>' +
     '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the jstack run itself. Briefs, reports and LOG.md are not shown as content in v1.</p>' +
     (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Task</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ No evidence recorded yet.</div>') +
     '<h3 class="mt14">Flight recorder — timeline</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ No events in the snapshot.</span></li>')+"</ol></section>";
@@ -2956,10 +3088,117 @@ function projectCards(p){
       ((card.lamps||[]).every(l=>l.level==="green"||l.level==="ok"||l.level==="unknown")?'<span class="faint">No red or amber lamps.</span>':"")+"</span>") +
     '<span class="card-open">Open cockpit →</span></a>').join("");
 }
+let section="Overview", scopeFilter="All", paused=false, returnTo=null;
+const navItems=["Overview","Tasks","Agents","Quality","Resources","Evidence"];
+const symbol=(path)=>'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+path+'"/></svg>';
+const icons=["M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z","M4 5l2 2 3-4 M12 5h9 M4 12l2 2 3-4 M12 12h9 M4 19l2 2 3-4 M12 19h9","M5 6h14a2 2 0 0 1 2 2v10H3V8a2 2 0 0 1 2-2 M12 3v3 M8 11v2 M16 11v2 M7 18v2 M17 18v2","M12 2l8 3v7q0 6-8 10-8-4-8-10V5z M8 12l3 3 5-6","M2 12h5l3-9 4 18 3-9h5","M5 3h10l4 4v14H5z M9 11h6 M9 15h6 M9 7h2"];
+const mark='<span class="brand" aria-label="JSTACK COCKPIT"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path fill="currentColor" d="M1 8 15 1l14 7-14 7zM1 15l4-2 10 5 10-5 4 2-14 7zM1 22l4-2 10 5 10-5 4 2-14 7z"/></svg>jstack <span>Cockpit</span></span>';
+function agentTime(r){
+  if(r.runtime_seconds==null) return "Unknown";
+  const seconds=Number(r.runtime_seconds);
+  return '<span class="runtime" data-base="'+seconds+'" data-live="'+(!STATIC_EXPORT && r.liveness==="live")+'">'+fmtRuntime(r.runtime_seconds)+'</span>';
+}
+function activeAgents(p){
+  const runs=p.runs||[], live=runs.filter(r=>r.liveness==="live");
+  const cards=live.map((r,i)=>{
+    const task=p.tasks.find(t=>t.id===r.task);
+    const title=task?.title||r.task||"No task linked";
+    const role=r.role||"Agent", model=r.model_observed||r.model_requested||r.vendor||"Unknown";
+    const kind=role==="reviewer"?"violet":role==="builder"?"mint":"blue";
+    return '<button class="worker '+kind+'" data-run="'+runs.indexOf(r)+'">'+
+      '<span class="worker-head"><span class="bot">'+symbol(icons[2])+'</span><strong>'+esc(role)+'</strong><span class="indicator"><i></i>'+(STATIC_EXPORT?"At capture":"Live")+'</span></span>'+
+      '<span class="assignment">'+esc(title)+'</span><span class="secondary">'+esc(r.task||"—")+' · '+esc(model)+(r.model_requested&&!r.model_observed?" (requested)":"")+'</span>'+
+      '<span class="worker-foot">'+symbol("M12 3a9 9 0 1 0 .01 0 M12 7v5l3 2")+agentTime(r)+
+      '<span class="signal" aria-hidden="true">'+Array.from({length:16},()=>"<b></b>").join("")+'</span></span></button>';
+  }).join("");
+  return '<div class="section-title"><h2>Active agents <span class="counter">'+live.length+'</span></h2><button class="linkbtn" data-view="Agents">All runs ↗</button></div>'+
+    (live.length?'<div class="workers">'+cards+'</div>':'<div class="empty">'+symbol(icons[2])+(runs.length?"No registered agent is confirmed live.":"No registered runs. Agent activity is unknown.")+'</div>');
+}
+function clockLabel(ms){return new Date(ms).toLocaleTimeString("en-GB",{hour:"2-digit",minute:"2-digit"});}
+function runTimeline(p){
+  const end=Date.parse(p.generated_at);
+  const runs=(p.runs||[]).map((r,i)=>({r,i,a:Date.parse(r.started_at),b:r.liveness==="live"?end:Date.parse(r.ended_at)}))
+    .filter(x=>Number.isFinite(x.a)&&Number.isFinite(x.b)&&x.a<=x.b&&x.a<=end&&x.b<=end)
+    .sort((a,b)=>b.b-a.b||a.a-b.a).slice(0,8);
+  if(!runs.length) return "";
+  const start=Math.min(end-60000,...runs.map(x=>x.a)), span=end-start;
+  const labels=Array.from({length:5},(_,i)=>"<span>"+clockLabel(start+span*i/4)+"</span>").join("");
+  const bars=runs.map(({r,i,a,b})=>{
+    const left=100*(a-start)/span, width=100*(b-a)/span, live=r.liveness==="live";
+    const kind=live?(r.role==="reviewer"?"violet":"mint"):(r.exit_code?"coral":"past");
+    return '<button class="lane '+kind+'" data-run="'+i+'" title="'+esc(r.run_id)+' · '+clockLabel(a)+' – '+clockLabel(b)+'"><span>'+esc(r.task||"—")+' · '+esc(r.role||"Agent")+'</span>'+
+      '<svg viewBox="0 0 100 8" preserveAspectRatio="none" aria-hidden="true"><rect class="bar" x="'+left+'" y="1" width="'+width+'" height="6" rx=".7" ry="3"/>'+
+      (live?'<path class="trail" d="M'+left+' 4H100" stroke-dasharray="1 2"/>':"")+
+      '</svg><span>'+(live?(STATIC_EXPORT?"Running":"Live"):esc(r.status||"Ended"))+'</span></button>';
+  }).join("");
+  return '<div class="section-title"><h2>Run timeline</h2><small>Latest '+runs.length+' · local time</small></div><div class="trace panel"><div class="axis">'+labels+'</div>'+bars+'</div>';
+}
+const actionNames={run_review:"Request review",run_check:"Run check",answer_question:"Decision needed",repair:"Repair",escalate:"Operator needed",candidate_verification:"Verify candidate",transition:"Transition",start:"Ready to start",wait:"Waiting"};
+function runPlan(p){
+  const s=p.schedule;
+  if(!s) return '<div class="empty">Schedule unavailable. Check plan validation and the repository.</div>';
+  const items=p.tasks.map(t=>{
+    const actions=s.actions[t.id]||[], action=actions[0]||{};
+    const active=(p.runs||[]).find(r=>r.task===t.id&&r.liveness==="live");
+    const deferred=s.deferred.includes(t.id), operator=s.operator.includes(t.id);
+    const group=operator?"Attention":active?"Running":deferred||action.kind==="wait"?"Waiting":
+      s.start_wave.includes(t.id)||actions.length?"Next":"Other";
+    const info=operator?(action.failure_class||action.question||action.check):active?active.role:
+      deferred?"Shared work area":action.waiting_on?.join(", ")||action.check;
+    const label=operator?actionNames[action.kind]:active?"In progress":deferred?"Deferred":
+      actionNames[action.kind]||STATUS[t.status]?.sv||"Unknown";
+    return {t,group,info,label};
+  });
+  const groups=["Attention","Running","Next","Waiting","Other"];
+  const filters=["All",...groups].map(k=>'<button data-filter="'+k+'" aria-pressed="'+(k===scopeFilter)+'">'+k+' <span>'+items.filter(x=>k==="All"||x.group===k).length+'</span></button>').join("");
+  const rows=items.filter(x=>scopeFilter==="All"||x.group===scopeFilter).sort((a,b)=>groups.indexOf(a.group)-groups.indexOf(b.group)).map(({t,group,label,info})=>
+    '<button class="plan-row" data-task="'+esc(t.id)+'"><span class="taskcode">'+esc(t.id)+'</span><strong>'+esc(t.title||t.id)+'</strong><span class="state '+group+'">'+esc(label)+'</span><span class="reason">'+esc(info||"—")+'</span><span aria-hidden="true">›</span></button>').join("");
+  return '<div class="section-title"><h2>Run schedule</h2><button class="linkbtn" data-view="Tasks">Dependency graph ↗</button></div>'+
+    '<div class="panel queue"><div class="filters" role="group" aria-label="Filter schedule">'+filters+'</div>'+
+    (s.start_wave.length?'<div class="wave">'+symbol("M4 5h16M4 12h16M4 19h16")+'Can start together <strong>'+esc(s.start_wave.join(" · "))+'</strong></div>':"")+
+    (rows||'<div class="empty">No tasks in this view.</div>')+'</div>';
+}
+function reviewQueue(p){
+  const q=p.quality;
+  if(!q||!q.review_order) return "";
+  const list=q.review_order.filter(id=>q.tasks[id].risk.score>0).map(id=>{
+    const row=q.tasks[id], risk=row.risk, x=risk.signals;
+    return '<button data-task="'+esc(id)+'" class="risk-row"><strong>'+esc(id)+'</strong><span>'+x.failed_checks+' failing checks · '+x.failed_verifications+' failed runs · '+x.repairs+' repairs · '+x.review_rounds+' review rounds</span><strong>'+esc(risk.priority)+' · '+risk.score+'</strong></button>';
+  }).join("");
+  return '<div class="section-title"><h2>Review priority</h2><small>Advisory only</small></div><div class="panel">'+(list||'No recorded risk signals.')+'</div>';
+}
+function overview(p){
+  const done=p.tasks.filter(t=>t.status==="done").length, n=p.tasks.length;
+  const progress=n?Math.round(done/n*100):0;
+  const group=(value,label)=>'<div class="stat"><strong>'+value+'</strong><span>'+label+'</span></div>';
+  const summary='<section class="summary"><div class="meter"><svg width="74" height="74" viewBox="0 0 80 80" aria-hidden="true"><circle cx="40" cy="40" r="34" fill="none" stroke="var(--line2)" stroke-width="6"/><circle class="arc" cx="40" cy="40" r="34" pathLength="100" stroke-dasharray="'+progress+' 100" transform="rotate(-90 40 40)" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="6"/></svg><strong>'+(n?progress+"%":"—")+'</strong></div>'+
+    group(done+" / "+n,"Tasks done")+group(p.schedule?p.schedule.start_wave.length:"—","Ready to start")+
+    group(p.tasks.filter(t=>t.status==="review").length,"In review")+group(p.schedule?p.schedule.operator.length:"—","Need attention")+'</section>';
+  return summary+activeAgents(p)+runTimeline(p)+runPlan(p);
+}
+function viewBody(p){
+  if(section==="Overview") return overview(p);
+  if(section==="Quality") return reviewQueue(p)+'<div class="grid">'+(panelQuality(p)||'<div class="panel span12">No quality policy is configured.</div>')+'</div>';
+  if(section==="Agents") return '<div class="grid">'+panelAgents(p)+'</div>'+runTimeline(p);
+  if(section==="Tasks") return runPlan(p)+'<div class="grid">'+panelGraph(p)+panelBlockers(p)+panelAutopilot(p)+'</div>';
+  if(section==="Resources") return '<div class="grid">'+panelGit(p)+panelQuota(p)+'</div>'+sourceAges(p);
+  return '<div class="grid">'+panelEvidence(p)+'</div>';
+}
+function selectView(name,filter){
+  if(name) section=name;
+  if(filter) scopeFilter=filter;
+  render();
+  const target=app.querySelector(name?'nav [aria-current="page"]':'.filters [aria-pressed="true"]');
+  if(target){
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:"nearest",inline:"nearest"});
+  }
+  if(name) window.scrollTo(0,0);
+}
 function renderOverview(p){
   app.innerHTML =
     '<div class="topbar"><div class="topbar-in">' +
-    '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' +
+    mark +
     '<span class="crumbs">Control tower — all projects</span>' +
     '<span class="top-meta"><span class="pill readonly">READ-ONLY — the plan is the source of truth</span>' +
     '<span class="pill">Snapshot '+fmtTime(p.generated_at)+"</span>" +
@@ -2986,37 +3225,62 @@ function render(){
   const proj=p.project||{};
   const crumbs = p.mode==="multi" ? '<span class="crumbs"><a href="/">Control tower — all projects</a><span aria-hidden="true">›</span><label class="faint">Project <select class="pswitch" id="pswitch" aria-label="Switch project">'+
     (p.project_switcher||[]).map(s=>'<option value="'+esc(s.id)+'"'+(s.id===p.project_id?" selected":"")+">"+esc(s.name)+"</option>").join("")+"</select></label></span>" : "";
-  app.innerHTML =
-    '<div class="topbar"><div class="topbar-in">' +
-    '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' + crumbs +
-    '<span class="top-meta"><span class="pill readonly">READ-ONLY — the plan is the source of truth</span>' +
-    '<span class="pill">Snapshot '+fmtTime(p.generated_at)+"</span>" +
-    (STATIC_EXPORT? '<span class="pill">static export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Refresh now</button><span class="pill">polling '+p.poll_seconds+' s · last success '+fmtTime(lastOkAt)+'</span>') +
-    "</span></div></div>" +
-    '<main class="wrap">' +
-    '<div class="pagehead"><h1>'+esc(proj.name||"project")+"</h1>" +
-    '<span class="tag">HEAD '+esc(proj.repo_head_short||"unknown")+"</span><span class='tag'>integration: "+esc(proj.integration_branch||"main")+"</span>" +
-    '<span class="tag">candidate: '+esc(proj.candidate_sha_short||"unknown")+"</span></div>" +
-    '<p class="faint mono m4t">'+esc(proj.plan_path||"")+'</p>' +
-    '<p class="faint">Read-only snapshot, the plan is the source of truth. '+(p.errors&&p.errors.length? "Source errors: "+esc(p.errors.join("; ")) : "")+'</p>' +
-    '<div class="stale" id="stale">◆ STALE SNAPSHOT — last successful fetch '+fmtTime(lastOkAt)+'.</div>' +
-    '<div class="lamps" role="group" aria-label="Warning lamps">'+(p.lamps||[]).map(lampHtml).join("")+"</div>" +
-    '<p class="faint">Hover over a lamp for its reason. Shape and level words always carry the meaning: ● GREEN, ▲ AMBER, ◆ RED, □ UNKNOWN. Unknown is grey — never zero and never green.</p>' +
-    sourceAges(p) +
-    '<div class="grid">'+panelAutopilot(p)+panelBlockers(p)+panelGraph(p)+panelAgents(p)+panelQuality(p)+panelGit(p)+panelQuota(p)+panelEvidence(p)+"</div>" +
-    '<footer>Read-only cockpit for one project. The plan and the CLI gates decide status; the cockpit is never a second source of truth and can never move a task. Click tasks and agents for detail panels.</footer></main>';
+  const warnings=(p.lamps||[]).filter(l=>l.level==="red"||l.level==="amber");
+  const unknown=(p.lamps||[]).filter(l=>l.level==="unknown");
+  const healthOpen=app.querySelector(".health[open]");
+  const tabs=navItems.map((v,i)=>'<button data-view="'+v+'"'+(section===v?' aria-current="page"':'')+'>'+symbol(icons[i])+v+'</button>').join("");
+  const refresh=STATIC_EXPORT?'<span class="pill">'+(p.demo?"Fictional demo":"Static export")+'</span>':
+    '<span class="pill">Polling '+p.poll_seconds+' s</span><button class="refreshbtn" id="refreshBtn" type="button">Refresh now</button>';
+  const before=document.activeElement, focusId=before?.id, focusView=before?.dataset?.view;
+  const navLeft=app.querySelector("nav")?.scrollLeft||0;
+  const filterLeft=app.querySelector(".filters")?.scrollLeft||0;
+  app.innerHTML='<div class="topbar"><div class="topbar-in">'+mark+crumbs+
+    '<span class="top-meta"><span class="pill readonly">READ-ONLY</span><span class="pill">Snapshot '+fmtTime(p.generated_at)+'</span>'+refresh+
+    ((!STATIC_EXPORT||p.demo)?'<button class="refreshbtn" data-motion aria-pressed="'+paused+'">'+(paused?"Resume motion":"Pause motion")+'</button>':"")+
+    '</span></div></div><main class="wrap"><div class="stale" role="alert" id="stale">STALE SNAPSHOT — Last success '+fmtTime(lastOkAt)+'. Live indicators paused.</div>'+
+    '<div class="pagehead"><h1>'+esc(proj.name||"Project")+'</h1><span class="branch">'+symbol("M6 4v11 M18 8q0 7-12 7 M6 15a3 3 0 1 0 .1 0 M18 3a2.5 2.5 0 1 0 .1 0")+
+    esc(proj.integration_branch||"main")+' · '+esc(proj.candidate_sha_short||proj.repo_head_short||"unknown")+'</span>'+
+    '<details class="health"'+(healthOpen?" open":"")+'><summary>System status · <strong>'+warnings.length+(warnings.length===1?' alert':' alerts')+'</strong> · '+unknown.length+' unknown ▾</summary>'+
+    (p.lamps||[]).map(l=>'<div>'+lampHtml(l)+' <span class="muted">'+esc(l.detail)+'</span></div>').join("")+
+    '<p class="mono">'+esc(proj.plan_path||"")+' · HEAD '+esc(proj.repo_head_short||"unknown")+' · Candidate '+esc(proj.candidate_sha_short||"unknown")+'</p>'+sourceAges(p)+'</details></div>'+
+    ((p.errors||[]).length?'<div class="notice warn">'+esc(p.errors.join("; "))+'</div>':"")+
+    '<nav aria-label="Project views">'+tabs+'</nav><div id="view">'+viewBody(p)+'</div>'+
+    '<footer>Read-only · The plan and CLI gates determine status. Select a task or agent for details.</footer></main>';
+  app.classList.toggle("moving",!paused&&!snapshotStale&&(!STATIC_EXPORT||p.demo===true));
+  const nav=app.querySelector("nav"), filters=app.querySelector(".filters");
+  if(nav) nav.scrollLeft=navLeft;
+  if(filters) filters.scrollLeft=filterLeft;
+  if(snapshotStale) document.getElementById("stale")?.classList.add("show");
+  app.querySelectorAll("tr[data-task]").forEach(row=>row.setAttribute("tabindex","0"));
+  if(focusId&&focusId!=="app") document.getElementById(focusId)?.focus({preventScroll:true});
+  else if(navItems.includes(focusView)) app.querySelector('nav [aria-current]')?.focus({preventScroll:true});
   const rb=document.getElementById("refreshBtn");
   if(rb) rb.addEventListener("click", ()=>{ fetchSnapshot(true); });
   const sw=document.getElementById("pswitch");
   if(sw) sw.addEventListener("change", ()=>{ if(sw.value) location.href="/p/"+sw.value+"/"; });
 }
-function openDrawer(html){ drawer.innerHTML=html; drawer.classList.add("open"); overlay.classList.add("open"); const x=drawer.querySelector(".xbtn"); if(x) x.focus(); }
-function closeDrawer(){ drawer.classList.remove("open"); overlay.classList.remove("open"); }
+function openDrawer(html){
+  if(!drawer.classList.contains("open")) returnTo=document.activeElement;
+  drawer.innerHTML=html; drawer.classList.add("open"); overlay.classList.add("open");
+  app.inert=true; drawer.scrollTop=0; drawer.querySelector(".xbtn")?.focus();
+}
+function closeDrawer(){
+  if(!drawer.classList.contains("open")) return;
+  drawer.classList.remove("open"); overlay.classList.remove("open"); app.inert=false;
+  if(returnTo?.isConnected) returnTo.focus({preventScroll:true});
+  else app.querySelector("nav [aria-current]")?.focus({preventScroll:true});
+}
 function drawerTask(id){
   const p=SNAPSHOT; const t=(p.tasks||[]).find(x=>x.id===id); if(!t) return;
+  drawer.dataset.task=id; delete drawer.dataset.run;
   const stale=t.review&&t.real_tip&&t.review.sha!==t.real_tip;
   const runs=(p.runs||[]).filter(r=>r.task===t.id);
+  const quality=p.quality?.tasks?.[id];
+  const next=p.schedule?.actions?.[id]||[];
   openDrawer('<header><div><span class="faint">TASK</span><h2>'+esc(t.id)+" — "+esc(t.title||"")+"</h2>"+statusChip(t,p)+" "+chip(gateLevel(t.gate),"gate: "+t.gate)+'</div><button class="xbtn" data-close aria-label="Close">✕</button></header>' +
+   ((p.questions||[]).filter(q=>t.blocked_by?.includes(q.id)).map(q=>'<section><h3>'+esc(q.id)+'</h3><p>'+esc(q.text)+'</p></section>').join(""))+
+   (next.length?'<section><h3>Next actions</h3>'+next.map(a=>'<p>'+esc(actionNames[a.kind]||a.kind)+' · '+esc(a.check||a.question||a.waiting_on?.join(", ")||a.failure_class||"See plan")+'</p>').join("")+'</section>':"")+
+   (quality?'<section><h3>Quality</h3><p>'+esc(quality.summary)+'</p><p>'+esc(quality.next)+'</p></section>':"")+
    '<section><h3>Graph and git</h3><dl class="kv"><dt>Blocked by</dt><dd>'+esc((t.blocked_by||[]).join(", ")||"none")+"</dd><dt>Scope</dt><dd class='mono'>"+esc((t.scope||[]).join(", "))+"</dd>" +
    "<dt>Traces to</dt><dd>"+esc((t.traces_to||[]).join(", "))+"</dd><dt>Branch</dt><dd class='mono'>"+esc(t.branch||"—")+"</dd><dt>Base</dt><dd class='mono'>"+esc(t.base_sha||"—")+"</dd>" +
    "<dt>Saved tip</dt><dd class='mono'>"+esc(t.tip_sha||"—")+"</dd><dt>Real tip</dt><dd class='mono'>"+esc(t.real_tip||"unknown")+"</dd>" +
@@ -3061,6 +3325,7 @@ function agySection(r){
 }
 function drawerRun(idx){
   const r=(SNAPSHOT.runs||[])[idx]; if(!r) return;
+  drawer.dataset.run=r.run_id; delete drawer.dataset.task;
   openDrawer('<header><div><span class="faint">AGENT / RUN</span><h2>'+esc(r.role||"unknown")+" — "+esc(r.vendor||"unknown")+'</h2><span class="mono faint">'+esc(r.run_id||"")+'</span><div class="mt6">'+livenessChip(r)+" "+chip("info","status: "+(r.status||"unknown"))+'</div></div><button class="xbtn" data-close aria-label="Close">✕</button></header>' +
    '<section><h3>Run</h3><dl class="kv"><dt>Task</dt><dd>'+esc(r.task||"—")+"</dd><dt>Model requested</dt><dd>"+esc(r.model_requested||"unknown")+"</dd><dt>Model observed</dt><dd>"+esc(r.model_observed||"unknown")+"</dd><dt>Effort</dt><dd>"+esc(r.effort||"unknown")+"</dd>" +
    "<dt>Worktree</dt><dd class='mono'>"+esc(r.worktree||"—")+"</dd><dt>Branch</dt><dd class='mono'>"+esc(r.branch||"—")+"</dd>" +
@@ -3075,6 +3340,20 @@ function drawerRun(idx){
 }
 /* Interaction: detail drawers + the locked lever. The lever never acts. */
 document.addEventListener("click", e=>{
+  const view=e.target.closest("[data-view]"), filter=e.target.closest("[data-filter]");
+  if(view||filter){
+    selectView(view?.dataset.view,filter?.dataset.filter);
+    document.getElementById("view")?.classList.add("enter");
+    return;
+  }
+  if(e.target.closest("[data-motion]")){
+    paused=!paused;
+    app.classList.toggle("moving",!paused&&!snapshotStale);
+    const btn=e.target.closest("[data-motion]");
+    btn.textContent=paused?"Resume motion":"Pause motion";
+    btn.setAttribute("aria-pressed",String(paused));
+    return;
+  }
   const lever=e.target.closest("[data-lever]");
   if(lever){ lever.classList.remove("shake"); void lever.offsetWidth; lever.classList.add("shake");
     toast("The lever is locked. The cockpit never carries out a reserved decision — approve it in your own words in the terminal or the coordinator chat."); return; }
@@ -3084,15 +3363,18 @@ document.addEventListener("click", e=>{
 });
 document.addEventListener("keydown", e=>{
   if(e.key==="Escape") closeDrawer();
+  if(e.key==="Tab"&&drawer.classList.contains("open")){
+    e.preventDefault(); drawer.querySelector(".xbtn")?.focus(); return;
+  }
   if((e.key==="Enter"||e.key===" ") ){ const n=e.target.closest && e.target.closest("[data-task]");
-    if(n && n.tagName==="g"){ e.preventDefault(); drawerTask(n.dataset.task); } }
+    if(n && (n.tagName==="g"||n.tagName==="TR")){ e.preventDefault(); drawerTask(n.dataset.task); } }
 });
 /* Live runtimes tick once per second for live runs only, and only
    while the snapshot is fresh: a stale snapshot must not keep
    counting as if it were live. */
 let snapshotStale = false;
 setInterval(()=>{ if(snapshotStale) return; document.querySelectorAll(".runtime[data-live='true']").forEach(el=>{
-  el.dataset.base=Number(el.dataset.base)+1; el.textContent=fmtRuntime(Number(el.dataset.base)); }); }, 1000);
+  el.textContent=fmtRuntime(Number(el.dataset.base)+Math.floor((Date.now()-lastOkClientMs)/1000)); }); }, 1000);
 /* Tiered polling (R4): the snapshot's poll_seconds is the single
    source of truth for the timer and the displayed interval.
    Paused while hidden; on return, fetch once if stale or due,
@@ -3120,9 +3402,19 @@ async function fetchSnapshot(manual){
       const res = await fetch(SNAPSHOT_URL + (manual? "?refresh=1" : ""), {headers:{"Accept":"application/json"}});
       if(!res.ok) throw new Error("HTTP "+res.status);
       SNAPSHOT = await res.json(); lastOkAt = SNAPSHOT.generated_at; lastOkClientMs = Date.now(); snapshotStale = false;
-      render(); const st=document.getElementById("stale"); if(st) st.classList.remove("show");
+      render();
+      if(drawer.classList.contains("open")){
+        const y=drawer.scrollTop;
+        const index=(SNAPSHOT.runs||[]).findIndex(r=>r.run_id===drawer.dataset.run);
+        if(drawer.dataset.run && index>=0) drawerRun(index);
+        else if((SNAPSHOT.tasks||[]).some(t=>t.id===drawer.dataset.task)) drawerTask(drawer.dataset.task);
+        else closeDrawer();
+        drawer.scrollTop=y;
+      }
+      const st=document.getElementById("stale"); if(st) st.classList.remove("show");
     }catch(err){
       snapshotStale = true;
+      app.classList.remove("moving");
       const st=document.getElementById("stale"); if(st){ st.classList.add("show"); }
     } finally { fetchInFlight = null; }
     if(manualQueued){ manualQueued = false; return fetchSnapshot(true); }
@@ -3189,7 +3481,7 @@ def render_html(snapshot, static=False, nonce=None,
         "<title>%s</title>\n<style%s>%s</style>\n</head>\n<body>\n"
         '<div id="app"></div>\n'
         '<div class="overlay" id="overlay"></div>\n'
-        '<aside class="drawer" id="drawer" aria-label="Detail panel"></aside>\n'
+        '<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="Detail panel"></aside>\n'
         '<div class="toast" id="toast" role="status"></div>\n'
         "<script%s>%s</script>\n</body>\n</html>\n"
         % (html.escape(name), nonce_attr, _PAGE_CSS, nonce_attr, js))
