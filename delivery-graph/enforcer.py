@@ -1,0 +1,160 @@
+"""Generic support for external enforcer tools in policy command checks.
+
+A command check may carry an optional ``result`` block:
+
+    "result": {"exit_codes": {"0": "pass", "2": "missing", "3": "invalid"},
+               "format": "json",
+               "require": ["R-1", "R-2"]}
+
+``exit_codes`` maps exit codes to pass|fail|missing|invalid (default:
+0 pass, anything else fail). With ``format: "json"`` the tool's stdout
+must be a list of assessments ``{"rule", "status": pass|fail|missing,
+"evidence"?}`` (or ``{"assessments": [...]}``). ``require`` lists rule
+ids the check must cover; the check passes only if the exit code maps
+to pass AND every required rule has exactly one assessment with status
+pass. Everything else fails closed. No domain knowledge lives here.
+Standard library only.
+"""
+
+import hashlib
+import json
+
+OUTCOMES = ("pass", "fail", "missing", "invalid")
+STATUSES = ("pass", "fail", "missing")
+RESULT_FIELDS = ("exit_codes", "format", "require")
+MAX_OUTPUT_BYTES = 1024 * 1024
+
+
+def validate_result(result, prefix="check.result"):
+    """Errors for a ``result`` block; [] when valid."""
+    if not isinstance(result, dict):
+        return ["%s must be an object" % prefix]
+    errors = []
+    unknown = sorted(set(result) - set(RESULT_FIELDS))
+    if unknown:
+        errors.append("%s: unknown field(s) %s (want %s)"
+                      % (prefix, ", ".join(unknown), ", ".join(RESULT_FIELDS)))
+    codes = result.get("exit_codes")
+    if codes is not None:
+        if not isinstance(codes, dict) or not codes:
+            errors.append("%s.exit_codes must be a non-empty object" % prefix)
+        else:
+            for key, value in codes.items():
+                if not (isinstance(key, str) and key.lstrip("-").isdigit()):
+                    errors.append("%s.exit_codes key %r must be an integer string" % (prefix, key))
+                if value not in OUTCOMES:
+                    errors.append("%s.exit_codes[%s] must be one of %s"
+                                  % (prefix, key, ", ".join(OUTCOMES)))
+    fmt = result.get("format")
+    if fmt is not None and fmt != "json":
+        errors.append("%s.format must be \"json\"" % prefix)
+    require = result.get("require")
+    if require is not None:
+        if not isinstance(require, list) or not require \
+                or not all(isinstance(r, str) and r.strip() for r in require):
+            errors.append("%s.require must be a non-empty list of rule ids" % prefix)
+        elif len(set(require)) != len(require):
+            errors.append("%s.require must not repeat a rule id" % prefix)
+        if fmt != "json":
+            errors.append("%s.require needs format \"json\"" % prefix)
+    return errors
+
+
+def map_exit(result, exit_code):
+    """Outcome for an exit code under the (optional) mapping."""
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        return "fail"
+    codes = (result or {}).get("exit_codes")
+    if codes is None:
+        return "pass" if exit_code == 0 else "fail"
+    return codes.get(str(exit_code), "fail")
+
+
+def _assessments(data):
+    if isinstance(data, dict):
+        data = data.get("assessments")
+    if not isinstance(data, list):
+        return None, "output is not a list of assessments"
+    seen = {}
+    problems = []
+    for item in data:
+        if not isinstance(item, dict) or not isinstance(item.get("rule"), str) \
+                or not item["rule"].strip():
+            return None, "assessment without a rule id"
+        if item.get("status") not in STATUSES:
+            return None, "assessment %s has invalid status %r" % (item["rule"], item.get("status"))
+        seen.setdefault(item["rule"], []).append(item["status"])
+    return seen, problems
+
+
+def evaluate(result, exit_code, stdout, truncated=False):
+    """Evaluate one run. ``stdout`` is bytes (at most MAX_OUTPUT_BYTES kept).
+
+    Returns {outcome, exit_outcome, rules: {rule: status|duplicate},
+    problems: [...], output_sha256, required}. Never raises.
+    """
+    result = result or {}
+    stdout = stdout or b""
+    exit_outcome = map_exit(result, exit_code)
+    required = list(result.get("require") or [])
+    out = {"outcome": exit_outcome, "exit_outcome": exit_outcome, "rules": {},
+           "problems": [], "required": required,
+           "output_sha256": hashlib.sha256(stdout).hexdigest()}
+    if result.get("format") != "json":
+        return out
+    if truncated or len(stdout) > MAX_OUTPUT_BYTES:
+        out["problems"].append("output exceeds %d bytes" % MAX_OUTPUT_BYTES)
+        out["outcome"] = "invalid"
+        return out
+    try:
+        data = json.loads(stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        out["problems"].append("output is not valid JSON")
+        out["outcome"] = "invalid"
+        return out
+    seen, problem = _assessments(data)
+    if seen is None:
+        out["problems"].append(problem)
+        out["outcome"] = "invalid"
+        return out
+    for rule, statuses in seen.items():
+        out["rules"][rule] = statuses[0] if len(statuses) == 1 else "duplicate"
+    if exit_outcome != "pass":
+        return out
+    bad = []
+    for rule in required:
+        status = out["rules"].get(rule)
+        if status is None:
+            bad.append("required rule %s has no assessment" % rule)
+        elif status == "duplicate":
+            bad.append("required rule %s has duplicate/contradictory assessments" % rule)
+        elif status != "pass":
+            bad.append("required rule %s is %s" % (rule, status))
+    for rule, status in out["rules"].items():
+        if rule not in required and status != "pass":
+            bad.append("rule %s is %s" % (rule, status))
+    if bad:
+        out["problems"].extend(bad)
+        out["outcome"] = "fail"
+    return out
+
+
+def enforcer_problem(check, record):
+    """Reason string when a cli-run record does not satisfy a check's
+    ``result`` block, else None. Checks the stored evaluation against the
+    policy's own (base) block, never against what the record claims."""
+    result = check.get("result")
+    if not result:
+        return None
+    ev = record.get("enforcer")
+    if not isinstance(ev, dict):
+        return "no enforcer evaluation recorded"
+    if ev.get("outcome") != "pass":
+        return "enforcer outcome is %s" % ev.get("outcome")
+    if sorted(ev.get("required") or []) != sorted(result.get("require") or []):
+        return "recorded required rules differ from the policy"
+    rules = ev.get("rules") or {}
+    for rule in result.get("require") or []:
+        if rules.get(rule) != "pass":
+            return "required rule %s is not recorded as pass" % rule
+    return None

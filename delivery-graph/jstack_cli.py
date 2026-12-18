@@ -1471,6 +1471,18 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
     hasher = hashlib.sha256()
     tail_bytes = bytearray()
     total = [0]
+    check_id = getattr(args, "check_id", None)
+    resolved = None
+    result_cfg = None
+    if check_id and _quality is not None:
+        resolved = _quality.resolve_policy(worktree)
+        for chk in ((resolved.get("policy") or {}).get("checks") or []):
+            if isinstance(chk, dict) and chk.get("id") == check_id:
+                result_cfg = chk.get("result") or None
+    # An enforcer check parses stdout alone (stderr goes to a temp file
+    # and only feeds the output tail), capped so memory stays bounded.
+    stdout_buf = bytearray()
+    err_file = tempfile.TemporaryFile() if result_cfg else None
 
     def drain(stream):
         while True:
@@ -1479,13 +1491,18 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
                 break
             hasher.update(chunk)
             total[0] += len(chunk)
-            tail_bytes.extend(chunk)
-            if len(tail_bytes) > 16384:
-                del tail_bytes[:-16384]
+            if result_cfg:
+                if len(stdout_buf) <= _quality.enforcer.MAX_OUTPUT_BYTES:
+                    stdout_buf.extend(chunk)
+            else:
+                tail_bytes.extend(chunk)
+                if len(tail_bytes) > 16384:
+                    del tail_bytes[:-16384]
 
     proc = subprocess.Popen(
         argv, cwd=worktree, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False)
+        stdout=subprocess.PIPE, stderr=err_file if result_cfg else subprocess.STDOUT,
+        shell=False)
     reader = threading.Thread(target=drain, args=(proc.stdout,),
                               daemon=True)
     reader.start()
@@ -1516,12 +1533,27 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
         except (OSError, ValueError):
             pass
     ended = datetime.datetime.now(datetime.timezone.utc)
+    evaluation = None
+    if result_cfg:
+        if timed_out:
+            evaluation = {"outcome": "fail", "exit_outcome": "fail", "rules": {},
+                          "problems": ["timed out"], "required": list(result_cfg.get("require") or []),
+                          "output_sha256": hasher.hexdigest()}
+        else:
+            evaluation = _quality.enforcer.evaluate(
+                result_cfg, exit_code, bytes(stdout_buf[:_quality.enforcer.MAX_OUTPUT_BYTES]),
+                truncated=len(stdout_buf) > _quality.enforcer.MAX_OUTPUT_BYTES)
+        err_file.seek(0)
+        tail_bytes.extend(err_file.read()[-16384:])
+        err_file.close()
+        tail_bytes.extend(bytes(stdout_buf[-8192:]))
     text = bytes(tail_bytes).decode("utf-8", errors="replace")
     tail = _scrub_secrets(text[-OUTPUT_TAIL_LIMIT:], secrets)
     record = {
         "command": shlex.join(argv),
         "argv": argv,
-        "result": "pass" if exit_code == 0 else "fail",
+        "result": ("pass" if evaluation["outcome"] == "pass" else "fail") if evaluation
+                  else ("pass" if exit_code == 0 else "fail"),
         "revision": head,
         "environment": (args.environment.strip() if args.environment
                         and args.environment.strip() else "cli-run"),
@@ -1537,11 +1569,11 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
         "output_bytes": total[0],
         "output_tail": tail,
     }
-    check_id = getattr(args, "check_id", None)
+    if evaluation is not None:
+        record["enforcer"] = evaluation
     if check_id:
         record["check_id"] = check_id
         if _quality is not None:
-            resolved = _quality.resolve_policy(worktree)
             record["policy_sha256"] = resolved.get("hash")
             record["policy_version"] = resolved.get("version")
             record["sources"] = _quality.source_hashes(worktree, resolved.get("policy"),

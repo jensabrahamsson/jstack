@@ -24,6 +24,8 @@ import os
 import re
 import subprocess
 
+import enforcer
+
 POLICY_VERSION = 1
 POLICY_REL_PATH = ".jstack/quality.json"
 PROPOSALS_REL_PATH = ".jstack/quality.proposed.json"
@@ -44,7 +46,7 @@ _POLICY_FIELDS = ("version", "required", "sources", "authorization", "protected_
 _SOURCES_FIELDS = ("requirements", "plan", "decisions")
 _AUTH_FIELDS = ("default_scope", "tasks", "planning_paths")
 _CHECK_FIELDS = ("id", "kind", "mandatory", "stage", "criteria", "applies_to",
-                 "command", "skill", "runner", "runners", "timeout_seconds")
+                 "command", "skill", "runner", "runners", "timeout_seconds", "result")
 _APPLIES_FIELDS = ("tasks", "globs")
 _SKILL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -264,7 +266,11 @@ def validate_check(check, prefix="check"):
             errors.append("%s.command must be a non-empty argv list for a command check" % prefix)
         if "skill" in check:
             errors.append("%s.skill is only valid for a review check" % prefix)
+        if "result" in check:
+            errors.extend(enforcer.validate_result(check["result"], prefix + ".result"))
     if kind == "review":
+        if "result" in check:
+            errors.append("%s.result is only valid for a command check" % prefix)
         skill = check.get("skill")
         if not isinstance(skill, str) or not _SKILL_RE.match(skill or ""):
             errors.append("%s.skill must be 'name@version' for a review check" % prefix)
@@ -555,6 +561,8 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
                 continue
             if sources_now is not None and record.get("sources") != sources_now:
                 sources_stale = True
+                continue
+            if enforcer.enforcer_problem(check, record):
                 continue
             ok, missing_crit = _criteria_covered(check.get("criteria"), record.get("criteria"))
             if ok:
@@ -1157,7 +1165,7 @@ def weakening_blockers(base_policy, head_policy):
             continue
         if not head.get("mandatory"):
             weak(cid, "mandatory check %s downgraded to advisory" % cid)
-        for field in ("kind", "stage", "command", "skill", "runner", "runners", "applies_to"):
+        for field in ("kind", "stage", "command", "skill", "runner", "runners", "applies_to", "result"):
             if head.get(field) != check.get(field):
                 weak(cid, "mandatory check %s changed its %s" % (cid, field))
         if not set(check.get("criteria") or []).issubset(set(head.get("criteria") or [])):
@@ -1200,9 +1208,15 @@ def rerun_commands(repo, checks, timeout_default=600):
         timeout = check.get("timeout_seconds") or timeout_default
         try:
             proc = subprocess.run(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, timeout=float(timeout))
-            results.append({"check": check.get("id"), "result": "pass" if proc.returncode == 0 else "fail",
-                            "exit_code": proc.returncode, "timed_out": False})
+                                  capture_output=True, timeout=float(timeout))
+            entry = {"check": check.get("id"), "result": "pass" if proc.returncode == 0 else "fail",
+                     "exit_code": proc.returncode, "timed_out": False}
+            if check.get("result"):
+                ev = enforcer.evaluate(check["result"], proc.returncode,
+                                       proc.stdout[:enforcer.MAX_OUTPUT_BYTES + 1])
+                entry["enforcer"] = ev
+                entry["result"] = "pass" if ev["outcome"] == "pass" else "fail"
+            results.append(entry)
         except subprocess.TimeoutExpired:
             results.append({"check": check.get("id"), "result": "fail",
                             "exit_code": None, "timed_out": True})

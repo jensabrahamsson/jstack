@@ -1,0 +1,13 @@
+{
+  "id": "requirements-enforcer",
+  "kind": "command",
+  "mandatory": true,
+  "stage": "candidate",
+  "criteria": ["AC1"],
+  "command": ["python3", "-I", "tools/report.py", "--format", "json", "--require", "R-1,R-2,R-3"],
+  "result": {
+    "exit_codes": {"0": "pass", "1": "fail", "2": "missing", "3": "invalid"},
+    "format": "json",
+    "require": ["R-1", "R-2", "R-3"]
+  }
+}
