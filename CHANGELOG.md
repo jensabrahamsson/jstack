@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- **`jstack init` is discoverable.** The delegated-autonomy skill description now triggers on setting up jstack in a repository, and section 2 opens with a "Start here" step (dry run, init, ignore `ops/`, fill the mandate, confirm), so an agent finds `init` without first loading the delivery-graph skill.
 - **Heartbeat re-pin.** `heartbeat install` with the same configuration now compares the pinned `jstack_cli.py`/`heartbeat.py` with the current jstack and re-pins them in place when they differ ("pinned code updated"), instead of reporting "nothing changed" while ticks keep running old code.
 - **Machine lock release by a live pid.** `jstack lock release --pid N` without `--pid-start` now probes the live pid's start time and releases when it matches the recorded holder, so a holder that let `acquire` probe its start (no `--pid-start` given) can release itself. A dead or reused pid still refuses, now with a hint (pass `--pid-start`, or let the next acquire reclaim a dead holder).
 - **Plan without a graph.** The `no ```jstack-graph block found` error now points at `delegated-autonomy/templates/PLAN.md` and `jstack validate`, so `heartbeat install` on a plan without a graph says what to add.
