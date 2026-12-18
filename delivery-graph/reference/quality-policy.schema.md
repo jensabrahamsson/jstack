@@ -67,6 +67,22 @@ applies to every task), optional `timeout_seconds`.
   hashes. A record whose `argv` differs from the policy command does not
   count. Attested records never satisfy a mandatory command check; CI
   always reruns commands itself (`quality gate --ci`).
+- Command checks may carry an optional `result` block for external
+  enforcer tools (see `examples/enforcer-policy-snippet.json`):
+  `exit_codes` maps exit codes (as strings) to `pass`|`fail`|`missing`|
+  `invalid` (default: 0 pass, anything else fail); `format: "json"`
+  makes stdout (stderr is excluded, capped at 1 MiB) a list of
+  assessments `{"rule", "status": "pass"|"fail"|"missing", "evidence"?}`
+  (or `{"assessments": [...]}`); `require` lists rule ids (needs
+  `format`). The check passes only if the exit code maps to `pass` and
+  every required rule has exactly one `pass` assessment and no other
+  assessment is not `pass`. Missing, duplicate or contradictory
+  assessments fail; malformed JSON, an unknown status or oversized
+  output is `invalid` (fail). The record stores `enforcer`: mapped
+  `outcome`, per-rule `rules`, `required` and `output_sha256`. The
+  required rules are read from the policy at base, and changing
+  `result` on a mandatory check is policy weakening in CI. Only a
+  command check may carry `result`.
 - Review checks carry `skill`: `name@version`, and optional `runner` /
   `runners` allowlist. Evidence is a structured result recorded with
   `quality record-review` (see below). A declared skill (`run register

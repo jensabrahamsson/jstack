@@ -342,3 +342,18 @@ Required repository setup (otherwise the gate is advisory):
 Core stays provider-independent: reviewers are reached only through the
 existing `agents.py` profiles; the deterministic fake reviewer in the
 example/tests needs no provider at all.
+
+## External enforcer tools
+
+A command check may declare how to read an external tool's result
+(`result`: `exit_codes`, `format: "json"`, `require`; schema in
+`quality-policy.schema.md`). Parsing and evaluation live in
+`enforcer.py` (stdlib, no domain rules). A successful exit alone proves
+nothing: the check passes only if the exit code maps to `pass` and each
+required rule has exactly one `pass` assessment. `run-verification
+--check-id` evaluates stdout (stderr kept apart, 1 MiB cap) and records
+the mapped outcome, per-rule results and output hash; the evidence
+check re-validates the stored evaluation against the policy's own
+`require` list, and CI reruns evaluate the same way. The required rule
+list is policy data reviewed at base; a change that edits it is
+reported as weakening. Everything unparseable fails closed.
