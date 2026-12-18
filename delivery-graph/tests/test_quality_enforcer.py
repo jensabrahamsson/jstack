@@ -22,7 +22,7 @@ def run_fake(assess, mode=None, require="R-1,R-2"):
     argv = [sys.executable, FAKE, "--format", "json", "--require", require, "--assess", assess]
     if mode:
         argv += ["--mode", mode]
-    proc = subprocess.run(argv, capture_output=True)
+    proc = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL)
     return proc.returncode, proc.stdout
 
 

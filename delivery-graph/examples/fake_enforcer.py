@@ -15,9 +15,10 @@ def main(argv):
     opts = dict(zip(argv[::2], argv[1::2]))
     required = [r for r in opts.get("--require", "").split(",") if r]
     mode = opts.get("--mode", "")
-    data = sys.stdin.read()
     if "--assess" in opts:  # R-1=pass,R-2=fail instead of stdin
         data = json.dumps(dict(p.split("=", 1) for p in opts["--assess"].split(",")))
+    else:
+        data = sys.stdin.read()
     if mode == "raw":
         sys.stdout.write(data)
         return 0
