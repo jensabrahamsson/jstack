@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 - 2026-12-18
 
 ### Fixed
 - **`jstack init` is discoverable.** The delegated-autonomy skill description now triggers on setting up jstack in a repository, and section 2 opens with a "Start here" step (dry run, init, ignore `ops/`, fill the mandate, confirm), so an agent finds `init` without first loading the delivery-graph skill.

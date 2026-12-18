@@ -121,7 +121,7 @@ VIEW_END = "<!-- jstack:status:end -->"
 # `jstack version` print it here. It is distinct from the plan graph
 # schema version (the documented "version": 1 block field) and from
 # each registry record version (runs, projects, messages, lock).
-CORE_VERSION = "1.0.0"
+CORE_VERSION = "1.1.0"
 # Plan graph block schema version (the documented "version": 1 field).
 GRAPH_SCHEMA_VERSION = 1
 
