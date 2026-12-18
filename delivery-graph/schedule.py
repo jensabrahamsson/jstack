@@ -1,0 +1,186 @@
+"""Quality scheduling: the next required action per task (planning only).
+
+`jstack quality next` derives, from the quality policy, the plan graph and
+the recorded evidence, what each task needs next. It reuses
+``quality.evaluate_checks`` and the bounded-repair guards; it never runs a
+command, starts an agent or writes the plan. Callers pass the CLI's own
+helpers in (``satisfied``, ``repair_errors``), so this module has no import
+cycle with ``jstack_cli``.
+
+Action kinds: ``run_check``, ``run_review``, ``repair``, ``escalate``
+(operator: budget exhausted or invalid policy), ``answer_question`` (a
+decision, not a defect), ``candidate_verification``, ``start``,
+``transition`` (nothing left but the move), ``wait`` (an agent or another
+task is working). Every kind except none counts as remaining work.
+"""
+
+import shlex
+
+import quality
+
+KINDS = ("run_check", "run_review", "repair", "escalate", "answer_question",
+         "candidate_verification", "start", "transition", "wait")
+TERMINAL = ("integrated", "verified", "done", "stopped")
+NEXT_STATUS = {"in_progress": "review", "review": "integrated"}
+
+
+def _cmd(plan, *argv):
+    full = ["jstack", "--plan", plan] + [str(a) for a in argv]
+    return full, " ".join(shlex.quote(a) for a in full)
+
+
+def _action(kind, task_id, reason, plan=None, argv=None, commands=None, **extra):
+    act = {"kind": kind, "task": task_id, "reason": reason}
+    if argv:
+        act["argv"], act["command"] = _cmd(plan, *argv)
+    if commands:
+        act["commands"] = [dict(zip(("argv", "command"), _cmd(plan, *c))) if isinstance(c, list)
+                           else {"argv": None, "command": c} for c in commands]
+    act.update(extra)
+    return act
+
+
+def _budget(task, repair_errors, max_rounds):
+    repair = task.get("repair") or {}
+    attempts = len(repair.get("attempts") or [])
+    max_attempts = repair.get("max_attempts")
+    rounds = task.get("review_rounds")
+    rounds = rounds if isinstance(rounds, int) else 0
+    errors = list(repair_errors(task, "repairing")) if repair_errors else []
+    if isinstance(max_rounds, int) and rounds >= max_rounds:
+        errors.append("review rounds exhausted (%d/%d)" % (rounds, max_rounds))
+    return {"attempts_used": attempts, "max_attempts": max_attempts,
+            "attempts_left": (max_attempts - attempts) if isinstance(max_attempts, int) else None,
+            "review_rounds": rounds, "max_review_rounds": max_rounds,
+            "exhausted": bool(errors), "errors": errors}
+
+
+def _blocker_action(plan, task, blocker, budget):
+    tid, check = task["id"], blocker.get("check")
+    state, kind = blocker.get("state"), blocker.get("kind")
+    reason = blocker.get("reason")
+    if kind == "policy":
+        return _action("escalate", tid, reason, to="operator")
+    if kind == "diff" or check is None:
+        return _repair_or_escalate(tid, reason, budget, check)
+    if state == "fail":
+        # A failed command or a review with blocking findings is a correctable defect.
+        return _repair_or_escalate(tid, reason, budget, check)
+    if kind == "command":
+        crit = ",".join(blocker.get("criteria") or []) or "AC1"
+        return _action("run_check", tid, reason, plan,
+                       ["run-verification", tid, "--criteria", crit, "--check-id", check],
+                       check=check, state=state, stage=blocker.get("stage"))
+    skill = blocker.get("skill")
+    head = blocker.get("revision") or "<reviewed-sha>"
+    return _action(
+        "run_review", tid, reason, plan,
+        commands=[["run", "register", "--task", tid, "--role", "reviewer", "--vendor", "<vendor>",
+                   "--model", "<model>", "--skill", skill, "--head", head],
+                  "run the reviewer through an agent profile, then finish its run",
+                  ["quality", "record-review", tid, "--result-file", "<result.json>"]],
+        check=check, state=state, skill=skill, stage=blocker.get("stage"))
+
+
+def _repair_or_escalate(tid, reason, budget, check):
+    if budget["exhausted"]:
+        return _action("escalate", tid,
+                       "%s; repair budget exhausted (%s): new diagnosis or operator decision "
+                       "required" % (reason, "; ".join(budget["errors"])),
+                       to="operator", check=check, budget=budget)
+    return _action("repair", tid, reason, check=check, budget=budget)
+
+
+def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_errors=None,
+              max_review_rounds=None, opted=True):
+    """Ordered actions one task needs next; [] when nothing is required."""
+    tid, status = task["id"], task.get("status")
+    if status in TERMINAL and status != "integrated":
+        return []
+    if status in ("blocked", "ready"):
+        open_questions, open_tasks = [], []
+        questions = {q["id"]: q for q in graph.get("questions") or []
+                     if isinstance(q, dict) and q.get("id")}
+        for dep in task.get("blocked_by") or []:
+            if satisfied(dep, task):
+                continue
+            (open_questions if dep in questions else open_tasks).append(dep)
+        acts = [_action("answer_question", tid,
+                        "blocked on decision %s; this is a question for the operator, not a "
+                        "code defect" % dep, plan, ["quality", "answer", dep, "--text", "<answer>"],
+                        question=dep) for dep in open_questions]
+        if open_tasks and not acts:
+            acts.append(_action("wait", tid, "waiting for task(s) %s" % ", ".join(open_tasks),
+                                waiting_on=open_tasks))
+        if not open_questions and not open_tasks:
+            if status == "blocked":
+                acts.append(_action("transition", tid, "dependencies satisfied", plan,
+                                    ["transition", tid, "ready"]))
+            else:
+                acts.append(_action("start", tid, "ready to start", plan,
+                                    ["transition", tid, "in_progress"]))
+        return acts
+    stage = "candidate" if status == "integrated" else "task"
+    blockers = []
+    if opted:
+        blockers = quality.evaluate_checks(graph, policy, resolved, task, stage=stage,
+                                           repo=repo)["blockers"]
+    if status == "integrated":
+        return [_action("candidate_verification", tid, b.get("reason"), plan,
+                        (["run-verification", tid, "--candidate-worktree", "<clean-checkout>",
+                          "--criteria", ",".join(b.get("criteria") or []) or "AC1",
+                          "--check-id", b["check"]] if b.get("kind") == "command" else None),
+                        check=b.get("check"), state=b.get("state"))
+                for b in blockers if b.get("check")]
+    if status == "repairing":
+        budget = _budget(task, repair_errors, max_review_rounds)
+        if budget["exhausted"]:
+            return [_action("escalate", tid, "repair budget exhausted: " + "; ".join(budget["errors"]),
+                            to="operator", budget=budget)]
+        return [_action("repair", tid, "repair in progress", budget=budget)]
+    if not task.get("tip_sha") and not (task.get("review") or {}).get("sha"):
+        return [_action("wait", tid, "builder has not recorded a tip yet")]
+    budget = _budget(task, repair_errors, max_review_rounds)
+    acts = [_blocker_action(plan, task, b, budget) for b in blockers]
+    if acts:
+        return acts
+    nxt = NEXT_STATUS.get(status)
+    if nxt:
+        return [_action("transition", tid, "all mandatory checks satisfied", plan,
+                        ["transition", tid, nxt])]
+    return []
+
+
+def build(graph, policy, resolved, plan, repo, satisfied, repair_errors=None,
+          max_review_rounds=None, task_id=None):
+    """Read-only schedule: {"tasks": [...], "actionable": [...], "remaining": bool}."""
+    opted = quality.opted_in(graph, resolved)
+    entries = []
+    for task in graph.get("tasks") or []:
+        if not isinstance(task, dict) or (task_id and task.get("id") != task_id):
+            continue
+        acts = plan_task(graph, policy, resolved, task, plan, repo, satisfied,
+                         repair_errors, max_review_rounds, opted)
+        entries.append({"task": task["id"], "status": task.get("status"), "actions": acts})
+    live = [e["task"] for e in entries if any(a["kind"] not in ("wait", "escalate")
+                                              for a in e["actions"])]
+    return {"version": 1, "policy_state": (resolved or {}).get("state"), "tasks": entries,
+            "parallel": live,
+            "operator": [e["task"] for e in entries
+                         if any(a["kind"] in ("escalate", "answer_question") for a in e["actions"])],
+            "remaining": any(e["actions"] for e in entries)}
+
+
+def render(result):
+    lines = []
+    for entry in result["tasks"]:
+        if not entry["actions"]:
+            lines.append("%s (%s): nothing required" % (entry["task"], entry["status"]))
+        for act in entry["actions"]:
+            lines.append("%s (%s): %s: %s" % (entry["task"], entry["status"], act["kind"],
+                                              act["reason"]))
+            if act.get("command"):
+                lines.append("    %s" % act["command"])
+            for sub in act.get("commands") or []:
+                lines.append("    %s" % sub["command"])
+    return "\n".join(lines)

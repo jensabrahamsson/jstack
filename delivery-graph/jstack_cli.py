@@ -3601,6 +3601,9 @@ def main(argv=None):
     q_gate.add_argument("--evidence-dir", default=None, help="CI mode: directory of review results from a trusted job; must be outside the checked-out work tree")
     q_gate.add_argument("--no-rerun", action="store_true", help="CI mode: evaluate evidence and diff but never execute the change's code (pair with a separate --rerun-only job)")
     q_gate.add_argument("--rerun-only", action="store_true", help="CI mode: only rerun mandatory command checks; reads no evidence and needs no --evidence-dir")
+    q_next = quality_sub.add_parser("next", help="read-only planning: the next required action per task (run check, run reviewer, repair, answer question, candidate verification, transition); never executes or writes; exit 0 nothing required, 1 actions remain, 2 error")
+    _quality_common(q_next)
+    q_next.add_argument("--task", default=None, help="limit to one task")
     q_bind = quality_sub.add_parser("bind-evidence", help="trusted reviewer job: bind a reviewer result to base/HEAD/policy/sources and write it to an evidence directory")
     q_bind.add_argument("--result-file", required=True)
     q_bind.add_argument("--base", required=True, help="full 40-hex base SHA whose policy is trusted")
@@ -3923,6 +3926,29 @@ def _bind_answer(graph, qid, answer_text, policy_hash, task_hint=None):
     return entry, bound
 
 
+def _run_quality_next(args, graph, repo):
+    """`quality next`: planning only; exit 0 none required, 1 remain, 2 error."""
+    import schedule
+    if getattr(args, "task", None) and args.task not in tasks_by_id(graph):
+        print("error: unknown task %s" % args.task)
+        return 2
+    errors = validate(graph)
+    if errors:
+        print("error: plan invalid: %s" % "; ".join(errors))
+        return 2
+    resolved = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None),
+                                       base_sha=getattr(args, "policy_base", None))
+    phash = resolved.get("hash") if resolved.get("state") == "ok" else None
+    result = schedule.build(
+        graph, resolved.get("policy"), resolved, args.plan, repo,
+        lambda dep, task: blocker_satisfied(graph, dep, task, phash),
+        repair_errors=repair_errors, max_review_rounds=_limit(graph, "max_review_rounds"),
+        task_id=getattr(args, "task", None))
+    print(json.dumps(result, indent=2, sort_keys=True) if getattr(args, "as_json", False)
+          else schedule.render(result))
+    return 1 if result["remaining"] else 0
+
+
 def _run_quality(args, text, graph, repo):
     """`jstack quality ...`: policy show/preflight (read-only), answer,
     add-run-check and record-review (plan writes, under the plan lock),
@@ -4034,6 +4060,8 @@ def _run_quality(args, text, graph, repo):
               % (task["id"], record.get("check_id"), record.get("verdict"), record.get("sha"),
                  record.get("skill"), record.get("runner") or record.get("reviewer")))
         return 0
+    if sub == "next":
+        return _run_quality_next(args, graph, repo)
     # Read-only subcommands (policy / preflight / gate) below.
     resolved = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None),
                                        base_sha=getattr(args, "policy_base", None))
@@ -4207,7 +4235,8 @@ def _run(args):
             text, graph = "", {"version": 1, "questions": [], "tasks": []}
         else:
             print("error: %s" % exc)
-            return 1
+            return 2 if (args.command == "quality"
+                         and getattr(args, "quality_command", None) == "next") else 1
     repo = git_repo_for(args.plan, args.repo)
 
     if args.command == "quality":
