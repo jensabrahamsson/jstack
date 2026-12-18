@@ -1,0 +1,161 @@
+# Project quality policy schema (v1)
+
+Opt-in file: `.jstack/quality.json` at the repository root. No file means
+the project never opted in and jstack behaves exactly as before. A
+complete example lives at `delivery-graph/examples/md-table/.jstack/quality.json`.
+
+## Resolution and precedence
+
+1. `--policy PATH` on the command.
+2. `JSTACK_QUALITY_POLICY` environment variable (path).
+3. `--policy-base SHA`: the file as committed at that SHA. CI should use
+   the base branch SHA so a pull request cannot weaken its own policy.
+4. Working-tree `.jstack/quality.json`.
+
+Missing file = absent. If the graph sets `quality.require_policy: true`,
+the policy sets `required: true`, or a command passes `--require-policy`,
+absence is a blocker distinct from "never opted in". Invalid JSON or an
+invalid schema fails closed for opted-in projects. Unknown fields are
+refused.
+
+## Fields
+
+Top level: `version` (must be `1`), `required` (bool, optional),
+`sources` (optional), `authorization` (optional), `protected_paths`
+(optional), `checks` (required list).
+
+`sources`: `requirements`, `plan`, `decisions` — a path or list of paths
+naming the versioned sources. Preflight lists them, builder briefs name
+each with the revision and its sha256, and evidence binds to their
+hashes, so a changed source makes earlier evidence stale. Approval is
+never inferred from them.
+
+`authorization`: `default_scope` (`planning`|`tests`|`implementation`),
+`tasks` (map of task id to scope), `planning_paths` (globs a planning-only
+task may change; default `["*.md", "**/*.md", "docs/**"]`). A task's own
+`authorized_scope` can only narrow the policy's scope, never widen it
+(the policy is the ceiling). Planning-only tasks are blocked when
+evidence is evaluated (`integrated` and later, and the gate) if the diff
+leaves planning paths; `start` does not enforce it. Independent tasks
+are unaffected.
+
+`protected_paths`: globs for files whose change alters what a rerun of
+a command check proves, such as the tests themselves and module names
+that can shadow the test runner (`tests/**`, `unittest/**`,
+`unittest.py`, `sitecustomize.py`, `usercustomize.py`, `conftest.py`,
+`*.pth`). A CI rerun executes the change's own code, so in CI a change
+touching a protected path is a blocker unless a mandatory review check
+whose `applies_to` covers that path has a valid passing result. Removing
+a protected path at the head is policy weakening.
+
+`checks[]`: each has `id`, `kind` (`command`|`review`), `mandatory` (bool),
+`stage` (`task`|`candidate`), `criteria` (non-empty list), optional
+`applies_to` (`tasks` list and/or `globs` matched against the actual
+changed paths; in CI a `tasks` selector cannot narrow a check; absent
+applies to every task), optional `timeout_seconds`.
+
+- Command checks carry `command`: an argv list (never a shell string;
+  prefer `python3 -I` so the checkout is not on `sys.path`). Evidence is
+  a `cli-run` verification made by `run-verification --check-id ID`,
+  which runs exactly this argv (omit the argv after `--`; a different
+  argv is refused) and stamps `check_id`, the policy hash and the source
+  hashes. A record whose `argv` differs from the policy command does not
+  count. Attested records never satisfy a mandatory command check; CI
+  always reruns commands itself (`quality gate --ci`).
+- Review checks carry `skill`: `name@version`, and optional `runner` /
+  `runners` allowlist. Evidence is a structured result recorded with
+  `quality record-review` (see below). A declared skill (`run register
+  --skill`), a loaded skill, or an attempted review is not a pass; only
+  a completed result with verdict `pass`, no blocker or major finding,
+  covering criteria, at the reviewed revision, bound to the current
+  policy hash and skill version, and backed by its reviewer run (below)
+  satisfies the check.
+
+## Structured review result
+
+```json
+{
+  "check_id": "compat-review",
+  "verdict": "pass",
+  "status": "completed",
+  "sha": "<full 40-hex reviewed SHA>",
+  "skill": "compat-review@1",
+  "reviewer": "agent-or-person-id",
+  "runner": "runner-id",
+  "run_id": "T2-reviewer-a1-0123abcd",
+  "criteria": ["AC3"],
+  "findings": [{"id": "F1", "criterion": "AC3", "severity": "blocker", "message": "..."}]
+}
+```
+
+`status` is `completed`, `timeout`, or `error`; a non-completed result
+cannot be recorded as `pass`. Finding `severity` is one of a fixed list:
+
+| Severity | Effect |
+|---|---|
+| `blocker`, `major` | Blocks: a `pass` verdict carrying one is a fail |
+| `minor`, `advisory`, `info` | Visible as advisory, never blocking |
+
+Any other severity makes the result malformed: `record-review` refuses
+it and the gates fail closed. Malformed files record nothing. Verdict
+`fail` increments the task's failed `review_rounds`, feeding the bounded
+repair loop (`record-attempt`); affected checks must be re-run after a
+correction.
+
+`record-review` (and every gated transition and the local gate, which
+re-check recorded reviews) requires `run_id` to name a run in the run
+registry that is a `reviewer` run of the same task (never the builder
+run), finished with exit 0, declared the required skill `name@version`
+(`run register --skill compat-review@1`) and reviewed exactly `sha`
+(`run register --head SHA`), and that backs no other review record. This
+is attestation-level: it catches mistakes and hand-edited records, not a
+forged registry. CI never relies on it (see below).
+
+## Answers and proposals
+
+Every answer path (`quality answer`, `preflight --answer`,
+`preflight --interactive`) records `task_context_sha256` (the bound
+task's inputs) and `context_sha256` (task plus policy hash). `ready`,
+`start`, `transition` and preflight treat the answer as stale, and the
+question as open, when either no longer matches.
+
+`quality add-run-check ... --propose-policy` writes the check to
+`.jstack/quality.proposed.json` (`{"version": 1, "proposals": [{"check",
+"task", "status", "proposed_at"}]}`) instead of the run, and never
+changes `.jstack/quality.json`. Preflight lists pending proposals; a
+proposal has no effect until an operator edits the policy.
+
+## Evidence binding and staleness
+
+Every mandatory pass must bind: reviewed/candidate revision, policy
+version and `policy_sha256` (hash of the canonical policy JSON), check or
+skill version, covered criteria, runner/reviewer identity. Evidence at
+an old revision, under an old policy hash, or from an old skill version
+is stale and rejected. Advisory failures are reported, never blocking.
+
+## CI gate and trust boundary
+
+`jstack quality gate --ci --base BASE --evidence-dir DIR [--json]
+[--require-policy]` exits 1 with machine-readable blockers when
+mandatory checks are unmet and 2 on a usage error (no `--base`,
+`--candidate` not HEAD, a dirty work tree including untracked files,
+evidence dir inside the work tree, or a writable evidence dir in the
+combined mode). CI mode is implied by a non-empty `$CI` alone. It
+trusts only the base revision's policy and plan (task-specific
+authorization comes from the plan as committed at `BASE`, else the
+policy's default scope), the real `BASE..HEAD` diff (both sides of a
+rename, unquoted paths; checks are selected from changed paths, never
+from plan tasks), commands it reruns itself, and review results in `DIR`
+that bind reviewed SHA == HEAD, base SHA, base policy hash, skill,
+runner, run id and the hashes of the policy `sources` files (write them
+with `jstack quality bind-evidence`). Everything recorded in the change's
+plan is ignored; a plan-only review is reported "untrusted
+(plan-recorded)". Head-policy weakening versus the base (checks,
+authorization, `required`, `sources`, `protected_paths`) is a blocker.
+A rerun proves only that the change's own command exits 0 with the
+change's own test code; `protected_paths` plus a covering review is the
+guard against a change that edits its tests or shadows the runner. See
+`quality-checks-design.md` for the trust boundary and the required
+repository settings (required status check, CODEOWNERS on
+`.jstack/quality.json` and workflows, jstack and policy run from the
+protected base, trusted evidence job, no secrets to untrusted jobs).

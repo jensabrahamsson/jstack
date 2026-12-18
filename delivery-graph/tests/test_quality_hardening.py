@@ -1,0 +1,483 @@
+"""Regression tests for the quality-checks hardening round.
+
+Each test reproduces one way to get past a mandatory quality check (or
+one documented gap) and fails without the fix. All data is synthetic
+and generic: public jstack concepts plus the fictional Markdown table
+formatter example. Run:
+python3 -m unittest discover -s delivery-graph/tests -p 'test_quality*.py'
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import test_quality as tq
+from test_quality import (EXAMPLE, SHA_A, ci_policy, cli_run, git, graph, jc, make_run, q,
+                          resolved_ok, review_rec, run_cli, task, with_sources, write_plan)
+
+
+def write(path, body, mode="w"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, mode) as handle:
+        handle.write(body)
+
+
+# ----------------------------------------------------------------------
+# B1: renames and quoted paths in every diff listing
+# ----------------------------------------------------------------------
+
+class DiffListing(tq.CiBase):
+    def test_rename_out_of_src_still_selects_src_checks_in_ci(self):
+        os.makedirs(os.path.join(self.repo, "lib"))
+        git(self.repo, "mv", "src/ok.py", "lib/ok.py")
+        write(os.path.join(self.repo, "lib", "ok.py"), "x = 1\ny = 2\n")
+        self.commit_all("move formatter out of src")
+        self.assertIn("src/ok.py", q.diff_files(self.repo, self.base, "HEAD"))
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("rev", {b["check"] for b in json.loads(out)["blockers"]})
+
+    def test_non_ascii_path_matches_globs(self):
+        name = "src/tabell_ö.py"
+        self.change(name)
+        self.assertIn(name, q.diff_files(self.repo, self.base, "HEAD"))
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("rev", {b["check"] for b in json.loads(out)["blockers"]})
+
+
+class PlanningRename(tq.TempRepo):
+    def test_rename_src_file_into_docs_blocks_planning_task(self):
+        pol = ci_policy(authorization={"default_scope": "planning"}, checks=[])
+        self.write_policy_file(pol)
+        write(os.path.join(self.repo, "src", "table_parser.py"),
+              "def split_cells(line):\n    return line.split('|')\n")
+        base = self.commit_all("base")
+        os.makedirs(os.path.join(self.repo, "docs"))
+        git(self.repo, "mv", "src/table_parser.py", "docs/table_parser.md")
+        head = self.commit_all("move the parser into docs")
+        t = task("T1", base_sha=base, tip_sha=head, review={"sha": head})
+        res = q.evaluate_checks(graph(t), pol, resolved_ok(pol), t, revision=head,
+                                repo=self.repo)
+        self.assertTrue(any("planning-only" in b["reason"] and "src/table_parser.py" in b["reason"]
+                            for b in res["blockers"]), res)
+
+
+class CandidateSelection(tq.TempRepo):
+    def test_candidate_without_the_task_still_selects_its_checks(self):
+        pol = ci_policy()
+        pol["checks"][0]["stage"] = "candidate"
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        head = self.commit_all("task change")
+        t = task("T2", base_sha=base, tip_sha=head, review={"sha": head})
+        # The candidate is the base: it does not contain the task yet.
+        res = q.evaluate_checks(graph(t), pol, resolved_ok(pol), t, revision=base,
+                                stage="candidate", repo=self.repo)
+        self.assertIn("t", {b["check"] for b in res["blockers"]}, res)
+
+
+class FakeReviewerDiffs(tq.TempRepo):
+    def test_binary_file_in_diff_does_not_crash_the_reviewer(self):
+        shutil.copytree(EXAMPLE, self.repo, dirs_exist_ok=True)
+        base = self.commit_all("example base")
+        write(os.path.join(self.repo, "src", "logo.bin"), b"\xff\xfe\x00\x80binary", mode="wb")
+        head = self.commit_all("binary asset")
+        out = os.path.join(self.dir, "r.json")
+        proc = subprocess.run([sys.executable, os.path.join(self.repo, "fake_reviewer.py"),
+                               "--repo", self.repo, "--base", base, "--head", head,
+                               "--run-id", "x", "--out", out], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.load(open(out))["verdict"], "pass")
+
+
+# ----------------------------------------------------------------------
+# B2: local evidence must not be trivially wrong
+# ----------------------------------------------------------------------
+
+UNIT_ARGV = ["python3", "-m", "unittest", "discover", "-s", "tests"]
+
+
+def local_policy():
+    pol = tq.policy()
+    pol["checks"][0]["command"] = list(UNIT_ARGV)
+    return pol
+
+
+class LocalBase(tq.TempRepo):
+    def setUp(self):
+        super().setUp()
+        self.pol = local_policy()
+        self.write_policy_file(self.pol)
+        write(os.path.join(self.repo, ".gitignore"), "__pycache__/\n*.pyc\n")
+        write(os.path.join(self.repo, "tests", "test_ok.py"),
+              "import unittest\n\nclass T(unittest.TestCase):\n"
+              "    def test_ok(self):\n        self.assertTrue(True)\n")
+        self.base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        self.head = self.commit_all("work")
+        t2 = task("T2", status="in_progress", base_sha=self.base, tip_sha=self.head,
+                  review={"sha": self.head, "verdict": "pass"}, worktree=self.repo)
+        t3 = task("T3", status="ready")
+        # The plan lives outside the worktree so its lock file cannot dirty it.
+        self.plan = write_plan(self.dir, graph(t2, t3))
+
+    def cli(self, *argv):
+        return run_cli("--plan", self.plan, "--repo", self.repo, *argv)
+
+    def runv(self, *cmd, check="unit"):
+        argv = ["run-verification", "T2", "--criteria", "AC1,AC2",
+                "--lock-dir", os.path.join(self.dir, "lock"), "--check-id", check]
+        if cmd:
+            argv += ["--"] + list(cmd)
+        return self.cli(*argv)
+
+    def t2(self):
+        _, g = jc.load_plan(self.plan)
+        return g, g["tasks"][0]
+
+
+class RunVerificationArgv(LocalBase):
+    def test_argv_differing_from_policy_is_refused(self):
+        before = open(self.plan).read()
+        code, out = self.runv("python3", "-c", "pass")
+        self.assertEqual(code, 1, out)
+        self.assertIn("policy", out)
+        self.assertEqual(open(self.plan).read(), before)
+
+    def test_omitted_argv_runs_the_policy_argv(self):
+        code, out = self.runv()
+        self.assertEqual(code, 0, out)
+        _, t2 = self.t2()
+        self.assertEqual(t2["verifications"][-1]["argv"], UNIT_ARGV)
+
+    def test_recorded_argv_must_equal_policy_argv(self):
+        rec = with_sources(cli_run("unit", self.head, self.pol, argv=["python3", "-c", "pass"]),
+                           self.repo, self.pol)
+        t = task("T2", tip_sha=self.head, base_sha=self.base, verifications=[rec])
+        state, reason = q._command_evidence(t, self.pol["checks"][0], self.head,
+                                            q.policy_hash(self.pol), rec["sources"])
+        self.assertNotEqual(state, "pass", reason)
+        self.assertIn("argv", reason)
+
+
+class RecordReviewBinding(LocalBase):
+    def result_file(self, run_id, sha=None, name="r.json", **over):
+        rec = review_rec("rev", sha or self.head, self.pol, run_id=run_id, **over)
+        rec.pop("policy_sha256")
+        rec.pop("policy_version")
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as handle:
+            json.dump(rec, handle)
+        return path
+
+    def record(self, run_id, **kw):
+        return self.cli("quality", "record-review", "T2", "--result-file",
+                        self.result_file(run_id, **kw))
+
+    def test_valid_reviewer_run_is_recorded(self):
+        code, out = self.record(make_run(self.repo, head=self.head))
+        self.assertEqual(code, 0, out)
+
+    def test_builder_run_is_refused(self):
+        code, out = self.record(make_run(self.repo, head=self.head, role="builder"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("reviewer", out)
+
+    def test_run_of_another_task_is_refused(self):
+        code, out = self.record(make_run(self.repo, task_id="T3", head=self.head))
+        self.assertEqual(code, 1, out)
+        self.assertIn("T3", out)
+
+    def test_run_without_the_required_skill_version_is_refused(self):
+        code, out = self.record(make_run(self.repo, head=self.head, skill="compat-review"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("compat-review@1", out)
+
+    def test_run_at_another_head_is_refused(self):
+        code, out = self.record(make_run(self.repo, head=self.base))
+        self.assertEqual(code, 1, out)
+        self.assertIn("head", out)
+
+    def test_unfinished_run_is_refused(self):
+        code, out = self.record(make_run(self.repo, head=self.head, finish=False))
+        self.assertEqual(code, 1, out)
+
+    def test_run_id_cannot_back_two_reviews(self):
+        rid = make_run(self.repo, head=self.head)
+        code, out = self.record(rid, verdict="fail")
+        self.assertEqual(code, 0, out)
+        code, out = self.record(rid)
+        self.assertEqual(code, 1, out)
+        self.assertIn("already", out)
+
+    def _hand_edited(self, reviews):
+        g, t2 = self.t2()
+        t2["verifications"] = [with_sources(cli_run("unit", self.head, self.pol, argv=UNIT_ARGV),
+                                            self.repo, self.pol)]
+        t2["quality_reviews"] = [with_sources(r, self.repo, self.pol) for r in reviews]
+        return g, t2
+
+    def test_hand_edited_review_fails_every_gated_transition(self):
+        forged = review_rec("rev", self.head, self.pol, run_id="T2-reviewer-a1-0badc0de")
+        g, t2 = self._hand_edited([forged])
+        errors = jc.quality_transition_errors(g, t2, self.repo, self.head, "task")
+        self.assertTrue(any("rev" in e and "run" in e for e in errors), errors)
+        write_plan(self.dir, g)
+        code, out = self.cli("quality", "gate", "--task", "T2", "--json")
+        self.assertEqual(code, 1, out)
+        self.assertIn("rev", {b["check"] for b in json.loads(out)["blockers"]})
+
+    def test_hand_edited_verdict_reusing_a_run_id_fails(self):
+        rid = make_run(self.repo, head=self.head)
+        g, t2 = self._hand_edited([review_rec("rev", self.head, self.pol, run_id=rid,
+                                              verdict="fail"),
+                                   review_rec("rev", self.head, self.pol, run_id=rid)])
+        errors = jc.quality_transition_errors(g, t2, self.repo, self.head, "task")
+        self.assertTrue(any("rev" in e for e in errors), errors)
+
+
+# ----------------------------------------------------------------------
+# B3: reruns run PR-controlled code; protected paths need a review
+# ----------------------------------------------------------------------
+
+class ProtectedPaths(tq.CiBase):
+    def _base_policy(self, review_globs):
+        pol = ci_policy(protected_paths=["tests/**", "unittest/**"])
+        pol["checks"][1]["applies_to"] = {"globs": review_globs}
+        self.write_policy_file(pol)
+        self.pol = pol
+        self.base = self.commit_all("protected paths")
+
+    def test_protected_path_change_without_covering_review_blocks(self):
+        self._base_policy(["src/**"])
+        self.change("tests/test_x.py", "import unittest\n")
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("touches protected path tests/test_x.py", self.reasons(out))
+
+    def test_protected_path_change_with_covering_passing_review_passes(self):
+        self._base_policy(["src/**", "tests/**"])
+        head = self.change("tests/test_x.py", "import unittest\n")
+        code, out = self.bind(head)
+        self.assertEqual(code, 0, out)
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 0, out)
+
+    def test_dropping_a_protected_path_is_weakening(self):
+        base = ci_policy(protected_paths=["tests/**", "unittest/**"])
+        head = ci_policy(protected_paths=["tests/**"])
+        reasons = " ".join(b["reason"] for b in q.weakening_blockers(base, head))
+        self.assertIn("protected_paths", reasons)
+
+
+class ExampleCi(tq.TempRepo):
+    """The example policy under the CI gate (review rounds' repros)."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(EXAMPLE, self.repo, dirs_exist_ok=True)
+        for junk in ("src/__pycache__", "tests/__pycache__"):
+            shutil.rmtree(os.path.join(self.repo, junk), ignore_errors=True)
+        self.base = self.commit_all("example base")
+        self.evidence = os.path.join(self.dir, "evidence")
+        os.makedirs(self.evidence)
+        self.plan = os.path.join(self.repo, "PLAN.md")
+
+    def gate(self, *extra):
+        return run_cli("--plan", self.plan, "quality", "gate", "--ci", "--json",
+                       "--base", self.base, "--evidence-dir", self.evidence, *extra)
+
+    def test_shadowed_unittest_module_cannot_pass_the_rerun(self):
+        write(os.path.join(self.repo, "unittest", "__init__.py"), "")
+        write(os.path.join(self.repo, "unittest", "__main__.py"), "import sys\nsys.exit(0)\n")
+        path = os.path.join(self.repo, "src", "mdtable.py")
+        body = open(path).read()
+        self.assertIn("if in_fence or \"|\" not in line:", body)
+        write(path, body.replace("if in_fence or \"|\" not in line:", "if \"|\" not in line:"))
+        head = self.commit_all("break AC1 behind a shadowed unittest")
+        result = os.path.join(self.dir, "r.json")
+        subprocess.run([sys.executable, os.path.join(self.repo, "fake_reviewer.py"),
+                        "--repo", self.repo, "--base", self.base, "--head", head,
+                        "--run-id", "ci-review-1", "--out", result],
+                       capture_output=True, text=True, check=True)
+        code, out = run_cli("--plan", self.plan, "quality", "bind-evidence", "--result-file",
+                            result, "--base", self.base, "--out-dir", self.evidence)
+        self.assertEqual(code, 0, out)
+        os.chmod(self.evidence, 0o555)
+        self.addCleanup(os.chmod, self.evidence, 0o755)
+        if os.access(self.evidence, os.W_OK):
+            self.skipTest("cannot make the evidence dir read-only here (root?)")
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        failed = {b["check"] for b in json.loads(out)["blockers"] if b["kind"] == "command"}
+        self.assertIn("parser-tests", failed, out)
+
+    def test_docs_only_change_proceeds(self):
+        write(os.path.join(self.repo, "docs", "usage.md"), "Run the formatter on a file.\n")
+        self.commit_all("document the command")
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 0, out)
+
+    def test_policy_sources_exist_in_the_example(self):
+        pol = json.load(open(os.path.join(EXAMPLE, ".jstack", "quality.json")))
+        for path in q.source_paths(pol):
+            self.assertTrue(os.path.isfile(os.path.join(EXAMPLE, path)), path)
+
+    def test_brief_names_sources_with_revision_and_hash(self):
+        res = q.resolve_policy(self.repo)
+        _, g = jc.load_plan(self.plan)
+        t2 = next(t for t in g["tasks"] if t["id"] == "T2")
+        text = "\n".join(q.brief_lines(g, res["policy"], t2, repo=self.repo))
+        hashes = q.source_hashes(self.repo, res["policy"], self.base)
+        for path in ("REQUIREMENTS.md", "docs/architecture.md"):
+            self.assertIn("%s @ %s sha256 %s" % (path, self.base, hashes[path]), text)
+
+
+# ----------------------------------------------------------------------
+# Minor items 4, 5, 6, 8
+# ----------------------------------------------------------------------
+
+class CiTrust(tq.CiBase):
+    def test_authorization_ignores_tasks_added_by_the_pr_plan(self):
+        pol = ci_policy(authorization={"default_scope": "planning",
+                                       "tasks": {"T9": "implementation"}}, checks=[])
+        self.write_policy_file(pol)
+        self.base = self.commit_all("planning by default")
+        _, g = jc.load_plan(self.plan)
+        g["tasks"] = [task("T9")]
+        write_plan(self.repo, g)
+        self.change("src/new.py")
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("planning-only authorization", self.reasons(out))
+
+    def test_combined_mode_refuses_a_writable_evidence_dir(self):
+        self.change("src/new.py")
+        code, out = self.gate(readonly=False)
+        self.assertEqual(code, 2, out)
+        self.assertIn("writable", json.loads(out)["error"])
+
+    def test_dirty_work_tree_is_refused_before_anything_runs(self):
+        marker = os.path.join(self.dir, "ran.txt")
+        self._policy_with_command([sys.executable, "-c", "open(%r, 'w').write('x')" % marker])
+        self.change("src/new.py")
+        write(os.path.join(self.repo, "src", "untracked.py"), "z = 1\n")
+        code, out = self.gate("--rerun-only", evidence=False)
+        self.assertEqual(code, 2, out)
+        self.assertIn("dirty", json.loads(out)["error"])
+        self.assertFalse(os.path.exists(marker))
+
+    def _bind_with_findings(self, verdict, findings):
+        head = self.change("src/new.py")
+        code, out = self.bind(head, verdict=verdict, findings=findings)
+        return code, out
+
+    def test_major_finding_with_pass_verdict_fails(self):
+        self._bind_with_findings("pass", [{"id": "F1", "criterion": "AC1", "severity": "major",
+                                           "message": "second parser"}])
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("rev", {b["check"] for b in json.loads(out)["blockers"]})
+
+    def test_unknown_severity_in_evidence_fails_closed(self):
+        finding = {"id": "F1", "criterion": "AC1", "severity": "catastrophic", "message": "x"}
+        self.assertTrue(any("severity" in e for e in q.validate_review_result(
+            review_rec("rev", SHA_A, self.pol, findings=[finding]))))
+        head = self.change("src/new.py")
+        rec = review_rec("rev", head, self.pol, findings=[finding])
+        rec.update(base_sha=self.base, head_sha=head, sources=q.source_hashes(self.repo, self.pol, head))
+        with open(os.path.join(self.evidence, "hand.json"), "w") as handle:
+            json.dump(rec, handle)
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("rev", {b["check"] for b in json.loads(out)["blockers"]})
+
+
+# ----------------------------------------------------------------------
+# Item 7: every answer path binds task and policy context
+# ----------------------------------------------------------------------
+
+class AnswerBinding(tq.TempRepo):
+    def setUp(self):
+        super().setUp()
+        self.pol = tq.policy()
+        self.write_policy_file(self.pol)
+        self.base = self.commit_all("base")
+        t2 = task("T2", blocked_by=["Q1"], status="blocked")
+        self.plan = write_plan(self.repo, graph(t2, questions=[
+            {"id": "Q1", "answered": False, "required": True, "text": "Preserve cell spaces?"}]))
+
+    def cli(self, *argv):
+        return run_cli("--plan", self.plan, *argv)
+
+    def question(self):
+        _, g = jc.load_plan(self.plan)
+        return g["questions"][0]
+
+    def test_preflight_answer_binds_task_and_policy_context(self):
+        code, out = self.cli("quality", "preflight", "--answer", "Q1=preserve them")
+        self.assertEqual(code, 0, out)
+        entry = self.question()
+        self.assertEqual(entry.get("task"), "T2")
+        self.assertTrue(entry.get("task_context_sha256"))
+        self.assertTrue(entry.get("context_sha256"))
+
+    def test_policy_change_reopens_the_answer_for_ready_and_transition(self):
+        code, out = self.cli("quality", "answer", "Q1", "--text", "preserve them")
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("ready")
+        self.assertIn("T2", out.split())
+        pol = tq.policy()
+        pol["checks"][0]["criteria"] = ["AC1", "AC2", "AC3"]
+        self.write_policy_file(pol)
+        code, out = self.cli("ready")
+        self.assertNotIn("T2", out.split(), out)
+        code, out = self.cli("transition", "T2", "ready")
+        self.assertEqual(code, 1, out)
+        self.assertIn("Q1", out)
+
+
+# ----------------------------------------------------------------------
+# Spec item 2: a check added for a run can be proposed as policy
+# ----------------------------------------------------------------------
+
+class ProposePolicy(tq.TempRepo):
+    def setUp(self):
+        super().setUp()
+        self.pol = tq.policy()
+        self.policy_path = self.write_policy_file(self.pol)
+        self.base = self.commit_all("base")
+        self.plan = write_plan(self.repo, graph(task("T2")))
+
+    def cli(self, *argv):
+        try:
+            return run_cli("--plan", self.plan, *argv)
+        except SystemExit as exc:  # argparse refusal
+            return exc.code, ""
+
+    def test_propose_policy_writes_a_proposal_and_never_the_policy(self):
+        before = open(self.policy_path).read()
+        code, out = self.cli("quality", "add-run-check", "T2", "--id", "lint", "--kind",
+                             "command", "--mandatory", "--criteria", "AC1", "--command",
+                             "python3 -m compileall -q src", "--propose-policy")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(open(self.policy_path).read(), before)
+        proposal = json.load(open(os.path.join(self.repo, ".jstack", "quality.proposed.json")))
+        self.assertEqual([p["check"]["id"] for p in proposal["proposals"]], ["lint"])
+        _, g = jc.load_plan(self.plan)
+        self.assertFalse(g["tasks"][0].get("run_checks"))
+        self.assertNotIn("lint", [c["id"] for c in q.resolve_policy(self.repo)["policy"]["checks"]])
+        code, out = self.cli("quality", "preflight")
+        self.assertIn("proposal lint", out)
+        code, out = self.cli("quality", "preflight", "--json")
+        self.assertEqual([p["check"]["id"] for p in json.loads(out)["proposals"]], ["lint"])
+
+
+if __name__ == "__main__":
+    unittest.main()

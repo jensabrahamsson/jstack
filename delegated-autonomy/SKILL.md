@@ -465,6 +465,30 @@ You coordinate. Builders and reviewers do focused work.
   agent or change a plan merely to display the cockpit. Stop it with
   `cockpit --stop`. Detached mode is POSIX-only. For a static file instead of
   a server, `cockpit --html FILE`. Details: delivery-graph, Cockpit.
+- **Quality policy and preflight (when the project opts in).** If the
+  repo has `.jstack/quality.json`, run `jstack quality preflight` before
+  the first dispatch and show the operator the resolved goal, applicable
+  checks, authorized vs blocked work and open questions. Ask only
+  unresolved questions, with a recommendation; bind answers with
+  `jstack quality answer` so resume never re-asks. Required questions
+  block only their dependent tasks — keep independent tasks moving.
+  Optional suggestions never stall an authorized unattended run, and
+  non-interactive/CI runs never wait for input. A run-scoped check added
+  at the operator's request goes through `jstack quality add-run-check`
+  (plan only); ask whether it should instead become a proposed policy
+  change (`--propose-policy`, written to `.jstack/quality.proposed.json`
+  for the operator to review), and never persist that silently. For
+  mandatory review skills, register a fresh reviewer run for the exact
+  head (`jstack run register --role reviewer --skill name@version
+  --head SHA`, never the builder's run), invoke the reviewer through the
+  existing agent profiles, finish the run and record its structured
+  result with `jstack quality record-review`; a skill merely declared on
+  a run record, or a reviewer that merely exited, is not a pass. Run
+  command checks with `jstack run-verification T --check-id ID` without
+  an argv so the policy command runs. Treat all of this as local
+  attestation; the CI gate is what protects the branch. Feed blocking findings into the bounded repair loop and
+  re-run affected checks after corrections. Before landing, `jstack
+  quality gate` must pass at the combined candidate.
 - **Assume other sessions share the machine and the repository.** Do
   multi-step work in your own worktree, not the main checkout. Run
   `git branch --show-current` right before every commit, stage explicit

@@ -44,11 +44,15 @@ FIELDS = (
     "status", "last_seen_at", "brief", "report", "skills_declared",
     "context_files_declared", "argv0", "parent_run",
 )
+# Optional fields: absent in older records, validated when present.
+# `head_sha` is the commit a reviewer run reviewed (`run register
+# --head`); quality record-review requires it to equal the result's SHA.
+OPTIONAL_FIELDS = ("head_sha",)
 
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-_SAFE_SKILL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+_SAFE_SKILL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]*$")  # name or name@version
 
 # Names and places whose contents are never hashed into the registry.
 _SECRET_DIR_NAMES = {
@@ -253,7 +257,7 @@ def validate_run(record, graph):
         return ["record must be a JSON object"]
     errors = []
     for key in record:
-        if key not in FIELDS:
+        if key not in FIELDS and key not in OPTIONAL_FIELDS:
             errors.append("unknown field %r (the registry stores claims only)" % key)
     for field in FIELDS:
         if field not in record:
@@ -289,6 +293,9 @@ def validate_run(record, graph):
     base = record.get("base_sha")
     if not (isinstance(base, str) and _SHA_RE.match(base)):
         errors.append("base_sha %r is not a full 40-hex SHA" % (base,))
+    if "head_sha" in record and not (isinstance(record["head_sha"], str)
+                                     and _SHA_RE.match(record["head_sha"])):
+        errors.append("head_sha %r is not a full 40-hex SHA" % (record["head_sha"],))
     for label in ("started_at", "last_seen_at"):
         if not _has_tz(record.get(label)):
             errors.append("%s %r is not an ISO timestamp with timezone"
@@ -731,6 +738,8 @@ def _register(args, graph, repo, directory):
         "argv0": args.argv0,
         "parent_run": args.parent_run,
     }
+    if getattr(args, "head", None):
+        record["head_sha"] = args.head
     errors.extend(validate_run(record, graph))
     if errors:
         for error in errors:
@@ -776,7 +785,7 @@ def _show(args, directory):
     if getattr(args, "json", False):
         print(json.dumps(record, indent=2))
         return 0
-    for field in FIELDS:
+    for field in FIELDS + tuple(f for f in OPTIONAL_FIELDS if f in record):
         print("%s: %s" % (field, json.dumps(record.get(field))))
     print("liveness: %s (%s)" % (record["liveness"], record["liveness_reason"]))
     return 0

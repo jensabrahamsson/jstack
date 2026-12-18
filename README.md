@@ -397,6 +397,7 @@ its own version, and whether it is core or a vendor adapter.
 | message queue | messages.py | 1 | core |
 | machine lock | machinelock.py | 1 | core |
 | cockpit | cockpit.py | 1.1.0 | core |
+| quality policy | quality.py | 1 | core |
 | mcp server | mcp_server.py | 1.1.0 | core |
 | mcp protocol | mcp_server.py | 2024-11-05 | core |
 | agent profiles | agents.py | unversioned | adapter |
@@ -420,6 +421,27 @@ them. Adding a host means adding or reusing an adapter row here, not
 changing a core row.
 
 ---
+
+### Project quality checks (optional)
+
+Projects can opt in with a version-controlled `.jstack/quality.json`
+policy (schema: `delivery-graph/reference/quality-policy.schema.md`;
+complete fictional example: `delivery-graph/examples/md-table/`).
+jstack then shows a preflight summary and open questions before the
+first dispatch, runs mandatory deterministic checks through
+`run-verification --check-id` (exactly the policy's argv), requires
+completed structured results from independent reviewer runs (`quality
+record-review` — a declared skill is never a pass), and enforces bound
+evidence (revision, policy hash, skill version, criteria, reviewer run)
+at review, integration, candidate and landing transitions. That local
+evidence is attestation-level. `jstack quality gate --ci --base B
+--evidence-dir D` is the CI form and the trust boundary: it trusts only
+the base policy and plan, the real diff, commands it reruns and review
+evidence from a store the PR cannot write, and changes to
+`protected_paths` (such as tests) need a covering passing review. Projects
+without a policy behave exactly as before. Repository settings must
+require the gate and protect the policy and workflows; see the design
+note for the trust boundary and required settings.
 
 ## Works well with
 
