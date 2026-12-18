@@ -17,8 +17,11 @@ its declared context files, and the heartbeat log contributes only
 whitelisted tick fields (time, outcome, exit, sha, mode).
 
 Refresh is tiered (R4), not a fixed poll of heavy sources: the browser
-polls ``/api/snapshot.json`` about every 10 seconds and pauses while
-the tab is hidden; the server caches the plan, registry and heartbeat
+polls ``/api/snapshot.json`` every ``POLL_SECONDS`` (120 by default,
+``--poll-seconds`` on the CLI) and pauses while the tab is hidden; the
+snapshot's ``poll_seconds`` is the single source of truth the page
+timer and the displayed interval both read. The server caches the
+plan, registry and heartbeat
 files by signature (mtime and size), git per collection at most every
 ``GIT_TTL_SECONDS`` (or on manual refresh), and quota every
 ``QUOTA_TTL_SECONDS``. Every subprocess runs with a timeout at low
@@ -62,7 +65,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 DEFAULT_PORT = 7654
-POLL_SECONDS = 10
+POLL_SECONDS = 120
+POLL_SECONDS_MIN = 1
+POLL_SECONDS_MAX = 86400
+
+
+def validate_poll_seconds(value):
+    """Return `value` as a valid browser poll interval in seconds.
+
+    The poll interval is a page-refresh cadence only: it is kept
+    separate from the git and quota cache lifetimes and never forces
+    them. Refuses non-integers and out-of-range values.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("poll seconds must be an integer number of seconds")
+    if not POLL_SECONDS_MIN <= value <= POLL_SECONDS_MAX:
+        raise ValueError(
+            "poll seconds must be between %d and %d"
+            % (POLL_SECONDS_MIN, POLL_SECONDS_MAX))
+    return value
 GIT_TTL_SECONDS = 45
 QUOTA_TTL_SECONDS = 300
 GIT_TIMEOUT_SECONDS = 10
@@ -1662,7 +1683,8 @@ class Collector:
                  runner=None, now=None, git_ttl=GIT_TTL_SECONDS,
                  quota_ttl=QUOTA_TTL_SECONDS, pid_alive=None,
                  quota_cache=None, quota_lock=None, git_lock=None,
-                 agy_dir=None):
+                 agy_dir=None, poll_seconds=POLL_SECONDS):
+        self.poll_seconds = validate_poll_seconds(poll_seconds)
         self.plan_path = os.path.abspath(plan) if plan else None
         # Resolve the repo and the runs directory exactly once, here,
         # through the injectable runner (nice + timeout in the default
@@ -2080,7 +2102,9 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
         "v": 1,
         "generated_at": _iso(moment),
         "read_only": True,
-        "poll_seconds": POLL_SECONDS,
+        "poll_seconds": (collector.poll_seconds if collector is not None
+                         and getattr(collector, "poll_seconds", None) is not None
+                         else POLL_SECONDS),
         "git_ttl_seconds": collector.git_ttl if collector else GIT_TTL_SECONDS,
         "quota_ttl_seconds": collector.quota_ttl if collector else QUOTA_TTL_SECONDS,
         "refreshed": bool(refresh),
@@ -2125,7 +2149,7 @@ def _build_snapshot(plan_path, repo, graph, plan_error, records, corrupt,
 
 def collect_snapshot(plan, repo=None, runs_dir=None, runner=None, now=None,
                      home=None, pid_alive=None, refresh=False, collector=None,
-                     agy_dir=None):
+                     agy_dir=None, poll_seconds=POLL_SECONDS):
     """Build a full snapshot without writing anything.
 
     With no existing collector, a fresh one is used (so every source
@@ -2135,7 +2159,7 @@ def collect_snapshot(plan, repo=None, runs_dir=None, runner=None, now=None,
     if collector is None:
         collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
                               runner=runner, now=now, pid_alive=pid_alive,
-                              agy_dir=agy_dir)
+                              agy_dir=agy_dir, poll_seconds=poll_seconds)
     return collector.snapshot(refresh=refresh)
 
 
@@ -2164,14 +2188,14 @@ def worst_lamp(lamps):
     return worst, _LEVEL_WORD.get(worst, "UNKNOWN")
 
 
-def _broken_project_snapshot(entry, quota, moment):
+def _broken_project_snapshot(entry, quota, moment, poll_seconds=POLL_SECONDS):
     """Minimal project snapshot for a malformed registry entry, so
     clicking its UNKNOWN card shows an honest unknown page."""
     snapshot = {
         "v": 1,
         "generated_at": _iso(moment),
         "read_only": True,
-        "poll_seconds": POLL_SECONDS,
+        "poll_seconds": validate_poll_seconds(poll_seconds),
         "git_ttl_seconds": GIT_TTL_SECONDS,
         "quota_ttl_seconds": QUOTA_TTL_SECONDS,
         "refreshed": False,
@@ -2259,7 +2283,9 @@ class MultiCollector:
 
     def __init__(self, registry=None, home=None, runner=None, now=None,
                  pid_alive=None, git_ttl=GIT_TTL_SECONDS,
-                 quota_ttl=QUOTA_TTL_SECONDS, agy_dir=None):
+                 quota_ttl=QUOTA_TTL_SECONDS, agy_dir=None,
+                 poll_seconds=POLL_SECONDS):
+        self.poll_seconds = validate_poll_seconds(poll_seconds)
         import projects as projects_mod
         self._projects_mod = projects_mod
         self.registry_file = projects_mod.registry_path(home=home, path=registry)
@@ -2306,7 +2332,7 @@ class MultiCollector:
                     pid_alive=self.pid_alive, git_ttl=self.git_ttl,
                     quota_ttl=self.quota_ttl, quota_cache=self._quota_cache,
                     quota_lock=self._quota_lock, git_lock=self._git_lock,
-                    agy_dir=self.agy_dir)
+                    agy_dir=self.agy_dir, poll_seconds=self.poll_seconds)
             self._collectors = collectors
             self._entries = entries
             self._reg_sig = sig
@@ -2344,7 +2370,8 @@ class MultiCollector:
             return None
         moment = _resolve_now(self.now)
         if entry.get("broken"):
-            snap = _broken_project_snapshot(entry, self._shared_quota(moment), moment)
+            snap = _broken_project_snapshot(entry, self._shared_quota(moment), moment,
+                                            poll_seconds=self.poll_seconds)
             snap["project_switcher"] = [
                 {"id": e.get("id"), "name": e.get("name")} for e in self._entries]
             return snap
@@ -2399,7 +2426,7 @@ class MultiCollector:
             "mode": "overview",
             "generated_at": _iso(moment),
             "read_only": True,
-            "poll_seconds": POLL_SECONDS,
+            "poll_seconds": self.poll_seconds,
             "git_ttl_seconds": self.git_ttl,
             "quota_ttl_seconds": self.quota_ttl,
             "refreshed": bool(refresh),
@@ -2792,7 +2819,7 @@ function renderOverview(p){
     '<span class="crumbs">Flygledning — alla projekt</span>' +
     '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
     '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
-    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||10)+' s</span>') +
+    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||120)+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
     "</span></div></div>" +
     '<main class="wrap">' +
     '<div class="pagehead"><h1>Flygledning — alla jstack-projekt på maskinen</h1></div>' +
@@ -2820,7 +2847,7 @@ function render(){
     '<span class="brand"><span class="mark" aria-hidden="true">✈</span>JSTACK COCKPIT</span>' + crumbs +
     '<span class="top-meta"><span class="pill readonly">LÄSSKYDDAD — planen är sanningskällan</span>' +
     '<span class="pill">Ögonblicksbild '+fmtTime(p.generated_at)+"</span>" +
-    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||10)+' s</span>') +
+    (STATIC_EXPORT? '<span class="pill">statisk export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Uppdatera nu</button><span class="pill">pollning '+(p.poll_seconds||120)+' s · senast lyckad '+fmtTime(lastOkAt)+'</span>') +
     "</span></div></div>" +
     '<main class="wrap">' +
     '<div class="pagehead"><h1>'+esc(proj.name||"projekt")+"</h1>" +
@@ -2922,22 +2949,50 @@ document.addEventListener("keydown", e=>{
 let snapshotStale = false;
 setInterval(()=>{ if(snapshotStale) return; document.querySelectorAll(".runtime[data-live='true']").forEach(el=>{
   el.dataset.base=Number(el.dataset.base)+1; el.textContent=fmtRuntime(Number(el.dataset.base)); }); }, 1000);
-/* Tiered polling (R4): about every 10 s, paused while the tab is hidden. */
-async function fetchSnapshot(manual){
-  try{
-    const res = await fetch(SNAPSHOT_URL + (manual? "?refresh=1" : ""), {headers:{"Accept":"application/json"}});
-    if(!res.ok) throw new Error("HTTP "+res.status);
-    SNAPSHOT = await res.json(); lastOkAt = SNAPSHOT.generated_at; snapshotStale = false;
-    render(); const st=document.getElementById("stale"); if(st) st.classList.remove("show");
-  }catch(err){
-    snapshotStale = true;
-    const st=document.getElementById("stale"); if(st){ st.classList.add("show"); }
-  }
+/* Tiered polling (R4): the snapshot's poll_seconds is the single
+   source of truth for the timer and the displayed interval.
+   Paused while hidden; on return, fetch once if stale or due,
+   otherwise wait the remaining time. One request in flight at
+   most; the next auto-poll is scheduled only after the previous
+   one settles, so slow or failing responses never overlap or
+   storm. A successful (manual or auto) refresh restarts the
+   countdown. Static exports never poll. */
+let pollTimer = null;
+let fetchInFlight = null;
+let lastOkClientMs = Date.now();
+function pollMs(){ const s = SNAPSHOT && Number(SNAPSHOT.poll_seconds); return (Number.isFinite(s) && s > 0 ? s : 120) * 1000; }
+function schedulePoll(delay){
+  if(STATIC_EXPORT) return;
+  if(pollTimer !== null) clearTimeout(pollTimer);
+  const d = Math.max(0, delay == null ? pollMs() : delay);
+  pollTimer = setTimeout(()=>{ pollTimer = null; if(STATIC_EXPORT || document.hidden) return; fetchSnapshot(false); }, d);
 }
-const POLL_MS = 10000;
-setInterval(()=>{ if(document.hidden) return; if(STATIC_EXPORT) return; fetchSnapshot(false); }, POLL_MS);
-document.addEventListener("visibilitychange", ()=>{ if(!document.hidden && !STATIC_EXPORT) fetchSnapshot(false); });
+async function fetchSnapshot(manual){
+  if(STATIC_EXPORT) return;
+  if(fetchInFlight) return fetchInFlight;
+  fetchInFlight = (async ()=>{
+    try{
+      const res = await fetch(SNAPSHOT_URL + (manual? "?refresh=1" : ""), {headers:{"Accept":"application/json"}});
+      if(!res.ok) throw new Error("HTTP "+res.status);
+      SNAPSHOT = await res.json(); lastOkAt = SNAPSHOT.generated_at; lastOkClientMs = Date.now(); snapshotStale = false;
+      render(); const st=document.getElementById("stale"); if(st) st.classList.remove("show");
+    }catch(err){
+      snapshotStale = true;
+      const st=document.getElementById("stale"); if(st){ st.classList.add("show"); }
+    } finally { fetchInFlight = null; }
+    schedulePoll(pollMs());
+  })();
+  return fetchInFlight;
+}
+document.addEventListener("visibilitychange", ()=>{
+  if(STATIC_EXPORT) return;
+  if(document.hidden){ if(pollTimer !== null){ clearTimeout(pollTimer); pollTimer = null; } return; }
+  if(fetchInFlight) return;
+  const elapsed = Date.now() - lastOkClientMs;
+  if(elapsed >= pollMs()) fetchSnapshot(false); else schedulePoll(pollMs() - elapsed);
+});
 render();
+if(!STATIC_EXPORT) schedulePoll(pollMs());
 """
 
 
@@ -2956,8 +3011,9 @@ def render_html(snapshot, static=False, nonce=None,
     embedding (``<`` escaped, so no value can close the script
     element) or through the client-side ``esc`` when rendered. With
     ``static=True`` the page never polls (the ``--html`` export);
-    otherwise it polls ``/api/snapshot.json`` every 10 seconds and
-    pauses while hidden.
+    otherwise it polls ``/api/snapshot.json`` every
+    ``snapshot["poll_seconds"]`` seconds (the single source of truth)
+    and pauses while hidden.
 
     The inline style and script carry a CSP ``nonce``: the HTTP
     handler generates a fresh nonce per response and sends the
@@ -3186,7 +3242,8 @@ def make_handler(snapshot_fn, overview_fn=None, project_fn=None):
 
 
 def make_server(plan, repo=None, runs_dir=None, port=0, runner=None,
-                home=None, now=None, pid_alive=None, agy_dir=None):
+                home=None, now=None, pid_alive=None, agy_dir=None,
+                poll_seconds=POLL_SECONDS):
     """Build (server, collector) bound to 127.0.0.1 without serving.
 
     ``port=0`` asks the OS for an ephemeral port (tests). The real
@@ -3194,7 +3251,7 @@ def make_server(plan, repo=None, runs_dir=None, port=0, runner=None,
     """
     collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
                           runner=runner, now=now, pid_alive=pid_alive,
-                          agy_dir=agy_dir)
+                          agy_dir=agy_dir, poll_seconds=poll_seconds)
     server = ThreadingHTTPServer(("127.0.0.1", port),
                                  make_handler(collector.snapshot))
     server.daemon_threads = True
@@ -3202,7 +3259,8 @@ def make_server(plan, repo=None, runs_dir=None, port=0, runner=None,
 
 
 def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
-          home=None, now=None, pid_alive=None, collector=None, agy_dir=None):
+          home=None, now=None, pid_alive=None, collector=None, agy_dir=None,
+          poll_seconds=POLL_SECONDS):
     """Serve the cockpit in the foreground until interrupted.
 
     Binds ``ThreadingHTTPServer`` to the literal ``127.0.0.1`` and
@@ -3211,7 +3269,7 @@ def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
     if collector is None:
         collector = Collector(plan, repo=repo, runs_dir=runs_dir, home=home,
                               runner=runner, now=now, pid_alive=pid_alive,
-                              agy_dir=agy_dir)
+                              agy_dir=agy_dir, poll_seconds=poll_seconds)
     server = ThreadingHTTPServer(("127.0.0.1", port),
                                  make_handler(collector.snapshot))
     server.daemon_threads = True
@@ -3227,11 +3285,13 @@ def serve(plan, repo=None, runs_dir=None, port=DEFAULT_PORT, runner=None,
 
 
 def make_server_multi(registry=None, home=None, port=0, runner=None,
-                      now=None, pid_alive=None, agy_dir=None):
+                      now=None, pid_alive=None, agy_dir=None,
+                      poll_seconds=POLL_SECONDS):
     """Build (server, multi_collector) for the machine-wide cockpit,
     bound to 127.0.0.1 without serving (``port=0`` is ephemeral)."""
     multi = MultiCollector(registry=registry, home=home, runner=runner,
-                           now=now, pid_alive=pid_alive, agy_dir=agy_dir)
+                           now=now, pid_alive=pid_alive, agy_dir=agy_dir,
+                           poll_seconds=poll_seconds)
     server = ThreadingHTTPServer(
         ("127.0.0.1", port),
         make_handler(multi.snapshot, overview_fn=multi.overview,
@@ -3241,13 +3301,15 @@ def make_server_multi(registry=None, home=None, port=0, runner=None,
 
 
 def serve_multi(registry=None, home=None, port=DEFAULT_PORT, runner=None,
-                now=None, pid_alive=None, multi=None, agy_dir=None):
+                now=None, pid_alive=None, multi=None, agy_dir=None,
+                poll_seconds=POLL_SECONDS):
     """Serve the machine-wide cockpit until interrupted: overview at
     ``/``, one cockpit per registered project at ``/p/<id>/``, all on
     the one loopback port."""
     if multi is None:
         multi = MultiCollector(registry=registry, home=home, runner=runner,
-                               now=now, pid_alive=pid_alive, agy_dir=agy_dir)
+                               now=now, pid_alive=pid_alive, agy_dir=agy_dir,
+                               poll_seconds=poll_seconds)
     server = ThreadingHTTPServer(
         ("127.0.0.1", port),
         make_handler(multi.snapshot, overview_fn=multi.overview,
