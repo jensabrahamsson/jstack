@@ -91,7 +91,7 @@ is stale and rejected. Advisory failures are reported, never blocking.
 [--require-policy]` exits 1 with machine-readable blockers when
 mandatory checks are unmet and 2 on a usage error (no `--base`,
 `--candidate` not HEAD, evidence dir inside the work tree). CI mode is
-implied by `--json` when `$CI` is set. It trusts only the base revision's
+implied by `$CI` alone. It trusts only the base revision's
 policy, the real `BASE..HEAD` diff (checks are selected from changed
 paths, never from plan tasks), commands it reruns itself, and review
 results in `DIR` that bind reviewed SHA == HEAD, base SHA, base policy

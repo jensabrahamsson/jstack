@@ -44,5 +44,7 @@ Walkthrough (run in a copy of this directory inside a git repository;
    `jstack quality bind-evidence --result-file R.json --base BASE --out-dir /ci/evidence`
    then
    `jstack quality gate --ci --base BASE --evidence-dir /ci/evidence --json`
+   (better: two required jobs, `--rerun-only` for the change's code and
+   `--no-rerun --evidence-dir` for the evidence; see the design note)
    (exit 0 with `rerun` results for `parser-tests` and `candidate-tests`;
    exit 2 without `--base`; exit 1 if the evidence is missing or stale).

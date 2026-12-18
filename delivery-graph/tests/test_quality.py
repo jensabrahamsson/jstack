@@ -17,6 +17,7 @@ import tempfile
 import unittest
 import unittest.mock
 
+os.environ.pop("CI", None)  # a CI host must not flip local-mode tests into CI mode
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
 sys.path.insert(0, SKILL)
@@ -696,7 +697,7 @@ def ci_policy(**kw):
              "criteria": ["AC1"], "command": CI_CMD,
              "applies_to": {"globs": ["src/**"]}},
             {"id": "rev", "kind": "review", "mandatory": True, "stage": "task",
-             "criteria": ["AC1"], "skill": "compat-review@1",
+             "criteria": ["AC1"], "skill": "compat-review@1", "runners": ["runner-a"],
              "applies_to": {"globs": ["src/**"]}},
         ],
     }
@@ -762,10 +763,72 @@ class CiGate(TempRepo):
         self.assertFalse(payload["ok"])
         self.assertIn("--base", payload["error"])
 
-    def test_ci_env_with_json_implies_ci_mode(self):
+    def test_ci_env_alone_implies_ci_mode(self):
         os.environ["CI"] = "true"
-        code, out = run_cli("--plan", self.plan, "quality", "gate", "--json")
+        code, out = run_cli("--plan", self.plan, "quality", "gate")
         self.assertEqual(code, 2, out)
+        self.assertIn("--base", out)
+
+    def test_missing_plan_file_in_ci_is_an_empty_graph(self):
+        self.change("README.md", "docs\n")
+        code, out = run_cli("--plan", os.path.join(self.repo, "NOPLAN.md"), "quality", "gate",
+                            "--ci", "--json", "--base", self.base, "--evidence-dir", self.evidence)
+        self.assertEqual(code, 0, out)
+
+    def _policy_with_command(self, argv, mandatory=True):
+        pol = ci_policy()
+        pol["checks"][0] = dict(pol["checks"][0], command=argv)
+        self.write_policy_file(pol)
+        self.base = self.commit_all("policy with tamper command")
+        self.pol = pol
+        return pol
+
+    def test_evidence_planted_during_rerun_is_rejected(self):
+        planted = os.path.join(self.evidence, "planted.json")
+        self._policy_with_command([sys.executable, "-c",
+                                   "open(%r, 'w').write('{}')" % planted])
+        self.change("src/new.py")
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("changed during rerun", self.reasons(out))
+
+    def test_ref_change_during_rerun_is_rejected(self):
+        self._policy_with_command([sys.executable, "-c",
+                                   "import subprocess; subprocess.run(['git', 'tag', 'evil'])"])
+        self.change("src/new.py")
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("changed during rerun", self.reasons(out))
+
+    def test_no_rerun_never_executes_the_change_code(self):
+        marker = os.path.join(self.dir, "ran.txt")
+        self._policy_with_command([sys.executable, "-c", "open(%r, 'w').write('x')" % marker])
+        head = self.change("src/new.py")
+        self.bind(head)
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(json.loads(out)["rerun"], [])
+
+    def test_rerun_only_needs_no_evidence_dir(self):
+        marker = os.path.join(self.dir, "ran.txt")
+        self._policy_with_command([sys.executable, "-c", "open(%r, 'w').write('x')" % marker])
+        self.change("src/new.py")
+        code, out = self.gate("--rerun-only", evidence=False)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(marker))
+
+    def test_mandatory_review_without_runner_allowlist_is_a_policy_error(self):
+        pol = ci_policy()
+        del pol["checks"][1]["runners"]
+        self.write_policy_file(pol)
+        self.base = self.commit_all("no runners")
+        self.pol = pol
+        head = self.change("src/new.py")
+        self.bind(head)
+        code, out = self.gate()
+        self.assertEqual(code, 1, out)
+        self.assertIn("allowlist", self.reasons(out))
 
     def test_candidate_differing_from_head_is_refused(self):
         self.change("src/new.py")

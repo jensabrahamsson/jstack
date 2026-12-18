@@ -743,6 +743,22 @@ def ci_check_applies(check, changed):
                for path in changed for pattern in (applies.get("globs") or []))
 
 
+def evidence_listing(directory):
+    """Sorted (name, sha256-of-content-or-'dir'/'unreadable') for every entry."""
+    out = []
+    for name in sorted(os.listdir(directory)):
+        full = os.path.join(directory, name)
+        try:
+            if os.path.isdir(full):
+                out.append((name, "dir"))
+            else:
+                with open(full, "rb") as handle:
+                    out.append((name, hashlib.sha256(handle.read()).hexdigest()))
+        except OSError:
+            out.append((name, "unreadable"))
+    return out
+
+
 def load_evidence_dir(directory):
     """(records, errors) from every *.json result in the evidence store."""
     records, errors = [], []
@@ -761,6 +777,15 @@ def load_evidence_dir(directory):
             else:
                 errors.append("%s: evidence must be an object" % name)
     return records, errors
+
+
+def workspace_snapshot(repo, base, evidence_dir=None):
+    """Everything a rerun of the change's code could tamper with, read now:
+    HEAD, the diff, all refs (incl. refs/replace) and the evidence store."""
+    return {"head": git_head(repo),
+            "diff": diff_files(repo, base, git_head(repo)),
+            "refs": _git_text(repo, ["for-each-ref", "--format=%(refname) %(objectname)"]),
+            "evidence": evidence_listing(evidence_dir) if evidence_dir else None}
 
 
 def bind_review_evidence(result, repo, base, head, policy, policy_sha):
@@ -816,10 +841,15 @@ def _ci_review_state(check, records, ctx):
 
 
 def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=None,
-                     require_flag=False, task_id=None, rerun_fn=None):
+                     require_flag=False, task_id=None, rerun_fn=None, rerun_mode="both"):
     """CI gate. Trusts only the base policy, the real diff base..head, commands it
     reruns itself and review evidence from a store the change cannot write.
-    The plan (tasks, recorded evidence, authorized_scope) is never trusted."""
+    The plan (tasks, recorded evidence, authorized_scope) is never trusted.
+
+    ``rerun_mode``: ``both`` (reruns, weaker: the change's code runs in the
+    same process that reads evidence), ``none`` (never executes the change's
+    code; command checks are left to a rerun-only job) or ``only`` (only
+    reruns commands; reads no evidence)."""
     blockers, advisory, satisfied, rerun_results = [], [], [], []
     policy = base_res.get("policy") if base_res else None
     gate = {"mode": "ci", "candidate_sha": head, "base_sha": base,
@@ -827,6 +857,13 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
                        "hash": base_res.get("hash") if base_res else None,
                        "version": base_res.get("version") if base_res else None,
                        "source": base_res.get("source") if base_res else None}}
+
+    use_evidence = rerun_mode != "only"
+    snap = workspace_snapshot(repo, base, evidence_dir if use_evidence else None)
+    records, ev_errors = [], []
+    if use_evidence and evidence_dir:
+        records, ev_errors = load_evidence_dir(evidence_dir)
+    policy_sources = source_hashes(repo, policy, head) if policy else None
 
     def block(kind, reason, check=None, **extra):
         entry = {"task": None, "check": check, "kind": kind, "reason": reason}
@@ -848,7 +885,9 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
     if policy is None:
         gate.update(ok=not blockers, blockers=blockers, advisory=advisory, satisfied=[], rerun=[])
         return gate
-    changed = diff_files(repo, base, head)
+    changed = snap["diff"]
+    if snap["head"] != head:
+        block("diff", "HEAD %s is not the gate's HEAD %s" % (snap["head"], head))
     if changed is None:
         block("diff", "diff %s..%s cannot be read (fail closed)" % (base, head))
         changed = []
@@ -864,13 +903,31 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
         if outside:
             block("diff", "planning-only authorization: changed implementation files: %s"
                   % ", ".join(outside))
+    for check in selected:
+        if check.get("kind") == "review" and check.get("mandatory") \
+                and not (check.get("runner") or check.get("runners")):
+            block("policy", "mandatory review %s names no runner/runners allowlist; CI cannot "
+                  "tell which reviewer identity is trusted" % check.get("id"), check=check.get("id"))
     commands = [c for c in selected if c.get("kind") == "command"]
     for check in commands:
         if not check.get("mandatory"):
             advisory.append({"task": None, "check": check.get("id"), "kind": "command",
                              "state": "not-run", "reason": "advisory command not rerun by CI"})
-    run = rerun_fn or rerun_commands
-    rerun_results = run(repo, commands)
+    if rerun_mode == "none":
+        for check in commands:
+            if check.get("mandatory"):
+                advisory.append({"task": None, "check": check.get("id"), "kind": "command",
+                                 "state": "delegated",
+                                 "reason": "not rerun here (--no-rerun); the --rerun-only job must pass"})
+        rerun_results = []
+    else:
+        run = rerun_fn or rerun_commands
+        rerun_results = run(repo, commands)
+        after = workspace_snapshot(repo, base, evidence_dir if use_evidence else None)
+        if after != snap:
+            changed_parts = [k for k in snap if snap[k] != after[k]]
+            block("tamper", "workspace or evidence changed during rerun (%s); the change's code "
+                  "must not run where evidence can be written" % ", ".join(changed_parts))
     for rr in rerun_results:
         if rr["result"] == "pass":
             satisfied.append(rr["check"])
@@ -878,14 +935,17 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
             block("command", "rerun %s failed (exit %s, timed_out %s)"
                   % (rr["check"], rr.get("exit_code"), rr.get("timed_out")), check=rr["check"])
     reviews = [c for c in selected if c.get("kind") == "review"]
-    records, ev_errors = [], []
-    if evidence_dir:
-        records, ev_errors = load_evidence_dir(evidence_dir)
+    if rerun_mode == "only":
+        for check in reviews:
+            advisory.append({"task": None, "check": check.get("id"), "kind": "review",
+                             "state": "delegated",
+                             "reason": "not evaluated here (--rerun-only); the evidence job must pass"})
+        reviews = []
     for err in ev_errors:
         advisory.append({"task": None, "check": None, "kind": "evidence", "state": "ignored",
                          "reason": err})
     ctx = {"head": head, "base": base, "policy_sha": policy_sha,
-           "sources": source_hashes(repo, policy, head)}
+           "sources": policy_sources}
     for check in reviews:
         state, reason, findings = _ci_review_state(check, records, ctx)
         if state == "missing":

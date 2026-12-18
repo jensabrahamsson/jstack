@@ -163,8 +163,8 @@ pull request controls `PLAN.md`, every verification and review recorded
 in it, `.jstack/quality.json` at HEAD and any result file in the checkout.
 
 `jstack quality gate --ci --base BASE --evidence-dir DIR [--json]
-[--require-policy]` (CI mode is also implied by `--json` when `$CI` is
-set) trusts only:
+[--require-policy] [--no-rerun | --rerun-only]` (CI mode is also implied
+by the `$CI` environment variable alone) trusts only:
 
 - the **base revision's policy** (`--base` is mandatory; without it the
   gate exits 2 with a machine-readable error). The head policy is only
@@ -180,16 +180,44 @@ set) trusts only:
 - **commands CI reruns itself**: every applicable mandatory command check
   is rerun at the checked-out HEAD; plan-recorded command evidence is
   ignored. `--candidate` must equal HEAD or the gate exits 2;
-- **review results from `--evidence-dir`**, a directory the PR cannot
-  write (it must resolve outside the checked-out work tree, otherwise
-  exit 2), filled by a trusted reviewer job through `jstack quality
-  bind-evidence --result-file F --base BASE --out-dir DIR`. Each result
-  must bind the reviewed SHA == HEAD, the base SHA, the base policy
-  sha256, the skill name+version, the covered criteria, a runner
-  identity (within the check's `runner`/`runners`), a `run_id`, and the
-  sha256 of every policy `sources` file at HEAD. Any mismatch is stale
-  and a blocker. A review recorded only in the plan is reported as
-  "untrusted (plan-recorded)" and never satisfies a mandatory review.
+- **review results from `--evidence-dir`**, filled by a trusted reviewer
+  job through `jstack quality bind-evidence --result-file F --base BASE
+  --out-dir DIR`. Each result must bind the reviewed SHA == HEAD, the
+  base SHA, the base policy sha256, the skill name+version, the covered
+  criteria, a runner identity inside the check's `runner`/`runners`
+  allowlist (a mandatory review without an allowlist is a policy
+  blocker in CI), a `run_id`, and the sha256 of every policy `sources`
+  file at HEAD. Any mismatch is stale and a blocker. A review recorded
+  only in the plan is "untrusted (plan-recorded)" and never counts.
+
+**Evidence is unsigned.** Being outside the work tree is not the same as
+being unwritable: whoever can write the evidence dir can pass the gate.
+`bind-evidence` binds a result to revisions and hashes but does not
+authenticate its author. The store must be writable only by the trusted
+reviewer job, and that job must never execute the change's code. `--base`
+must be the protected branch tip (not an old merge-base), or an older,
+weaker policy is trusted. CI must rerun every mandatory command check
+the base policy selects; nothing recorded in the plan substitutes.
+
+**Recommended layout: two required jobs.**
+
+1. `quality gate --ci --rerun-only --base BASE`: runs the change's code
+   (reruns the mandatory commands). It has no access to the evidence
+   store, no secrets and a disposable checkout.
+2. `quality gate --ci --no-rerun --base BASE --evidence-dir DIR`:
+   evaluates the diff, policy and evidence and **never executes the
+   change's code**.
+
+Both are required status checks. The combined mode (neither flag) reruns
+commands and reads evidence in one process. It snapshots HEAD, the diff,
+all refs (including `refs/replace`) and the evidence listing before the
+reruns and blocks with "workspace or evidence changed during rerun" if
+any differ afterwards. That is defence in depth only; it is weaker than
+the split, because code that runs next to the evidence store can still
+read it, or forge it where the snapshot cannot see.
+
+In CI mode a missing plan file is an empty graph, so repositories
+without jstack can use the gate (the policy still comes from `--base`).
 
 The gate also validates the plan graph and blocks on errors. Non-CI
 `gate` keeps the plan-based flow for local use (candidate defaults to
@@ -210,7 +238,8 @@ Required repository setup (otherwise the gate is advisory):
    from the PR checkout, with the PR checked out only as the tree under
    test at HEAD (use `--base` for the policy).
 4. The **evidence dir** is produced by a trusted job (for example a CI
-   artifact from the reviewer job) and mounted outside the work tree.
+   artifact from the reviewer job), writable only by it, and mounted
+   outside the work tree.
 5. **No secrets** reach PR-triggered jobs that run untrusted code;
    reviewer/verification identities are separate from merge credentials.
 

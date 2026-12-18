@@ -28,6 +28,7 @@
       "stage": "task",
       "criteria": ["AC3"],
       "skill": "compat-review@1",
+      "runners": ["fake-runner"],
       "applies_to": {"tasks": ["T2"]},
       "timeout_seconds": 600
     },
@@ -38,6 +39,7 @@
       "stage": "task",
       "criteria": ["AC4"],
       "skill": "docs-review@1",
+      "runners": ["fake-runner"],
       "applies_to": {"tasks": ["T3"]}
     },
     {

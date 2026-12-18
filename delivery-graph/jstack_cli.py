@@ -3448,6 +3448,8 @@ def main(argv=None):
     q_gate.add_argument("--rerun-commands", action="store_true", help="local mode: also rerun mandatory command checks now (always on in CI mode)")
     q_gate.add_argument("--ci", action="store_true", help="CI mode: trust only the base policy, the real BASE..HEAD diff, commands the gate reruns and review evidence from --evidence-dir; plan-recorded evidence is ignored (implied by --json when $CI is set)")
     q_gate.add_argument("--evidence-dir", default=None, help="CI mode: directory of review results from a trusted job; must be outside the checked-out work tree")
+    q_gate.add_argument("--no-rerun", action="store_true", help="CI mode: evaluate evidence and diff but never execute the change's code (pair with a separate --rerun-only job)")
+    q_gate.add_argument("--rerun-only", action="store_true", help="CI mode: only rerun mandatory command checks; reads no evidence and needs no --evidence-dir")
     q_bind = quality_sub.add_parser("bind-evidence", help="trusted reviewer job: bind a reviewer result to base/HEAD/policy/sources and write it to an evidence directory")
     q_bind.add_argument("--result-file", required=True)
     q_bind.add_argument("--base", required=True, help="full 40-hex base SHA whose policy is trusted")
@@ -3563,6 +3565,11 @@ def main(argv=None):
     return _run(args)
 
 
+def _gate_ci_mode(args):
+    """CI mode: --ci, or the CI environment variable alone."""
+    return bool(getattr(args, "ci", False) or os.environ.get("CI"))
+
+
 def _gate_emit(args, gate, rerun_results):
     if getattr(args, "as_json", False):
         print(json.dumps(gate, indent=2, sort_keys=True))
@@ -3593,8 +3600,11 @@ def _gate_usage_error(args, message):
 
 
 def _run_quality_gate(args, graph, repo, resolved, require_flag):
-    ci = bool(getattr(args, "ci", False)
-              or (getattr(args, "as_json", False) and os.environ.get("CI")))
+    ci = _gate_ci_mode(args)
+    if getattr(args, "no_rerun", False) and getattr(args, "rerun_only", False):
+        return _gate_usage_error(args, "--no-rerun and --rerun-only are mutually exclusive")
+    if (getattr(args, "no_rerun", False) or getattr(args, "rerun_only", False)) and not ci:
+        return _gate_usage_error(args, "--no-rerun/--rerun-only are CI-mode options (add --ci)")
     base_sha = getattr(args, "base", None) or getattr(args, "policy_base", None)
     head = _quality.git_head(repo)
     graph_errors = [{"task": None, "check": None, "kind": "graph", "reason": e}
@@ -3610,6 +3620,10 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
             return _gate_usage_error(args, "CI mode checks the checked-out HEAD %s; --candidate "
                                            "%s differs" % (head, candidate))
         evidence_dir = getattr(args, "evidence_dir", None)
+        rerun_mode = ("none" if getattr(args, "no_rerun", False)
+                      else "only" if getattr(args, "rerun_only", False) else "both")
+        if rerun_mode == "only":
+            evidence_dir = None
         if evidence_dir:
             err = _quality.evidence_dir_error(repo, evidence_dir)
             if err:
@@ -3618,7 +3632,8 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
         head_res = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None))
         gate = _quality.evaluate_ci_gate(graph, base_res, head_res, repo, base_sha, head,
                                          evidence_dir=evidence_dir, require_flag=require_flag,
-                                         task_id=getattr(args, "task", None))
+                                         task_id=getattr(args, "task", None),
+                                         rerun_mode=rerun_mode)
         gate["blockers"] = graph_errors + gate["blockers"]
         gate["ok"] = not gate["blockers"]
         return _gate_emit(args, gate, gate.get("rerun") or [])
@@ -3987,8 +4002,13 @@ def _run(args):
     try:
         text, graph = load_plan(args.plan)
     except PlanError as exc:
-        print("error: %s" % exc)
-        return 1
+        # CI gate on a repository without jstack: no plan file means no tasks.
+        if args.command == "quality" and getattr(args, "quality_command", None) == "gate" \
+                and _gate_ci_mode(args) and not os.path.exists(args.plan):
+            text, graph = "", {"version": 1, "questions": [], "tasks": []}
+        else:
+            print("error: %s" % exc)
+            return 1
     repo = git_repo_for(args.plan, args.repo)
 
     if args.command == "quality":
