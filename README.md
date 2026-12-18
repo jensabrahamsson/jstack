@@ -347,8 +347,11 @@ below coexist without contradicting each other:
   temporary HOME and a PATH that contains no host binary). Its only
   machine-wide state is the vendor-neutral `~/.local/share/jstack/`
   directory (projects registry, machine lock, heartbeat records) and
-  `<git-common-dir>/jstack/` for runs and messages; it never reads or
-  writes a host's own configuration directory. Vendor names appear in
+  `<git-common-dir>/jstack/` for runs and messages. jstack itself never
+  reads or writes a host's own configuration directory. One indirect case:
+  the cockpit's quota probes run `muse usage --json` and `agy usage --json`
+  when those binaries exist, and the vendor tool may keep its own state
+  (agy created `~/.gemini` on its first run). Vendor names appear in
   core modules only as data (a run record's `vendor` label), never as
   a path or a behavioural assumption.
 - **A host plugin** (later tasks) is a thin per-host package that
