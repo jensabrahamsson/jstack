@@ -21,10 +21,17 @@ import fnmatch
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
+import sys
 
 POLICY_VERSION = 1
+# Shared candidate verification context (DESIGN-SHARED-CANDIDATE section 2).
+CONTEXT_VERSION = 1
+# Child-env variables that change how a command behaves (locale, time
+# zone). PATH/HOME/TMPDIR vary per shell, so they are left out.
+CONTEXT_ENV_FINGERPRINT = ("LANG", "LC_ALL", "TZ")
 POLICY_REL_PATH = ".jstack/quality.json"
 PROPOSALS_REL_PATH = ".jstack/quality.proposed.json"
 POLICY_ENV = "JSTACK_QUALITY_POLICY"
@@ -56,6 +63,60 @@ def policy_hash(policy):
         return None
     canonical = json.dumps(policy, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def canonical_json(value):
+    """Canonical JSON text: sorted keys, no whitespace, ASCII only."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def check_sha256(check):
+    """SHA-256 of the canonical JSON of one effective check object (origin included)."""
+    return _sha256_text(canonical_json(check))
+
+
+def platform_id():
+    """Where a run happened: OS and CPU architecture. Evidence never carries across it."""
+    return "%s/%s" % (sys.platform, platform.machine())
+
+
+def verification_context(candidate_sha, check, argv, timeout_seconds, policy_sha256,
+                         sources, env, runner, expected, covers):
+    """The verification context a shared candidate run is bound to, as a dict.
+
+    ``check`` is the effective check object (None for a free argv run).
+    ``env`` is the cleaned child environment: only its key names and the
+    locale/time-zone values are recorded, never other values. ``expected``
+    is an iterable of (task_id, tip_sha, review_sha or None) and
+    ``covers`` maps task id to criteria. Pure: no git, no I/O.
+    """
+    env = env or {}
+    fingerprint = [[key, env[key]] for key in CONTEXT_ENV_FINGERPRINT if key in env]
+    return {
+        "v": CONTEXT_VERSION,
+        "candidate_sha": candidate_sha,
+        "check_id": check.get("id") if check else None,
+        "check_sha256": check_sha256(check) if check else None,
+        "argv": list(argv),
+        "timeout_seconds": timeout_seconds,
+        "policy_sha256": policy_sha256,
+        "sources": sources,
+        "env_keys": sorted(env),
+        "env_sha256": _sha256_text(canonical_json(fingerprint)),
+        "platform": platform_id(),
+        "runner": runner,
+        "expected": sorted([list(row) for row in expected]),
+        "covers": {tid: sorted(set(criteria)) for tid, criteria in sorted(covers.items())},
+    }
+
+
+def context_key(context):
+    """Identity of a verification context: "sha256:" + digest of its canonical JSON."""
+    return "sha256:" + _sha256_text(canonical_json(context))
 
 
 def _git_text(repo, args, timeout=30):
