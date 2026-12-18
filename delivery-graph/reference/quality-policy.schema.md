@@ -6,6 +6,10 @@ complete example lives at `delivery-graph/examples/md-table/.jstack/quality.json
 
 ## Resolution and precedence
 
+For local commands the order is as follows. The CI gate always reads the
+committed policies from the protected base and the candidate. Local
+overrides have no effect on that comparison.
+
 1. `--policy PATH` on the command.
 2. `JSTACK_QUALITY_POLICY` environment variable (path).
 3. `--policy-base SHA`: the file as committed at that SHA. CI should use
@@ -38,6 +42,45 @@ task may change; default `["*.md", "**/*.md", "docs/**"]`). A task's own
 evidence is evaluated (`integrated` and later, and the gate) if the diff
 leaves planning paths; `start` does not enforce it. Independent tasks
 are unaffected.
+
+### Tests-only changes
+
+Policies granting `tests` must include `authorization.test_paths`. Existing
+tests-only policies need this list before upgrading. Projects with no
+tests-only authorization can keep their existing configuration.
+
+```json
+{
+  "version": 1,
+  "authorization": {
+    "default_scope": "tests",
+    "test_paths": ["tests/test_parser.py", "tests/test_render.py"]
+  },
+  "checks": []
+}
+```
+
+These are exact Git paths relative to the repository root. Any subset is
+allowed. This example restricts files only. Add mandatory commands to
+check behavior. A trusted maintainer chooses the paths and confirms
+that each is a test. Use `--require-policy` in CI. An optional missing
+policy produces a warning and can still return success.
+
+Local gates inspect committed task and candidate changes. CI checks the
+entire base-to-head diff if the base policy grants tests-only work anywhere.
+This also applies to mixed task policies. Split implementation and tests
+into separately authorized changes when necessary. CI cannot infer which
+task wrote a file. A scope declared solely in a candidate plan has no
+authority in CI.
+
+The check accepts additions of regular non-executable files and content
+changes preserving an existing regular file's mode. It rejects deletions,
+renames, mode changes, symlinks, submodules and unreadable diffs before
+CI command execution. Removing or widening a trusted list requires a
+separate policy review. A file allowlist cannot ensure that tests are
+meaningful or safe to execute.
+
+### Protected paths and checks
 
 `protected_paths`: globs for files whose change alters what a rerun of
 a command check proves, such as the tests themselves and module names
@@ -91,6 +134,30 @@ applies to every task), optional `timeout_seconds`.
   covering criteria, at the reviewed revision, bound to the current
   policy hash and skill version, and backed by its reviewer run (below)
   satisfies the check.
+
+### Reports with an explicit overall verdict
+
+When a successful exit only indicates that a report was produced, add
+`"result": {"format": "json", "require_pass": true, "require": ["C1"]}`
+to the command check. A successful report looks like this.
+
+```json
+{"verdict":"PASS","blockers":[],"assessments":[{"rule":"C1","status":"pass"}]}
+```
+
+The exact verdict, empty blockers array, passing exit mapping and all
+required rule assessments must agree. Duplicate JSON keys are invalid.
+Without this option an exit-only command still uses its exit code. The
+existing JSON assessment format remains available.
+
+For strict checks a later failed CLI run at the same revision blocks a
+previous task pass. If shared and individual evidence both exist, resolve
+failures in each. Plan evidence is local. CI reruns mandatory commands.
+
+The trusted verifier must bind its input to the expected base, candidate,
+approved scope, decision digests, run identity and expiry before emitting
+this result. A report that says PASS cannot authenticate itself. Keep
+the verifier and approval source outside the change's control.
 
 ## Structured review result
 

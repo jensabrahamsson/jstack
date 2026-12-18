@@ -4043,6 +4043,9 @@ def _gate_ci_mode(args):
 
 
 def _gate_emit(args, gate, rerun_results):
+    if gate["ok"] and gate["policy"]["state"] == "absent":
+        gate["advisory"].append({"task": None, "check": "policy", "state": "absent",
+                                 "reason": "No project policy applied. Use --require-policy to block this."})
     if getattr(args, "as_json", False):
         print(json.dumps(gate, indent=2, sort_keys=True))
     else:
@@ -4133,8 +4136,9 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
                           "evidence, so the evidence dir %s must be read-only for this "
                           "process, but it is writable; mount it read-only or use the two-job "
                           "split (--rerun-only and --no-rerun --evidence-dir)" % evidence_dir)
-        base_res = _quality.resolve_policy(repo, base_sha=base_sha)
-        head_res = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None))
+        # CI compares the two committed policies, independent of local overrides.
+        base_res = _quality.resolve_policy(repo, base_sha=base_sha, environ={})
+        head_res = _quality.resolve_policy(repo, base_sha=head, environ={})
         gate = _quality.evaluate_ci_gate(graph, base_res, head_res, repo, base_sha, head,
                                          evidence_dir=evidence_dir, require_flag=require_flag,
                                          task_id=getattr(args, "task", None),
@@ -4447,6 +4451,9 @@ def _run_quality(args, text, graph, repo):
         return _advance(args, repo)
     if sub == "next":
         return _run_quality_next(args, graph, repo)
+    # Never open a local policy override in CI, even during initial resolution.
+    if sub == "gate" and _gate_ci_mode(args):
+        return _run_quality_gate(args, graph, repo, None, require_flag)
     # Read-only subcommands (policy / preflight / gate) below.
     resolved = _quality.resolve_policy(repo, policy_arg=getattr(args, "policy", None),
                                        base_sha=getattr(args, "policy_base", None))

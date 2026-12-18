@@ -21,7 +21,7 @@ import json
 
 OUTCOMES = ("pass", "fail", "missing", "invalid")
 STATUSES = ("pass", "fail", "missing")
-RESULT_FIELDS = ("exit_codes", "format", "require")
+RESULT_FIELDS = ("exit_codes", "format", "require", "require_pass")
 MAX_OUTPUT_BYTES = 1024 * 1024
 
 
@@ -49,6 +49,10 @@ def validate_result(result, prefix="check.result"):
     if fmt is not None and fmt != "json":
         errors.append("%s.format must be \"json\"" % prefix)
     require = result.get("require")
+    if "require_pass" in result and not isinstance(result["require_pass"], bool):
+        errors.append("%s.require_pass must be a boolean" % prefix)
+    if result.get("require_pass") and (fmt != "json" or not require):
+        errors.append("%s.require_pass needs JSON and at least one required rule" % prefix)
     if require is not None:
         if not isinstance(require, list) or not require \
                 or not all(isinstance(r, str) and r.strip() for r in require):
@@ -87,6 +91,17 @@ def _assessments(data):
     return seen, problems
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("ambiguous JSON")
+    return obj
+
+
+def _invalid_constant(value):
+    raise ValueError("non-JSON constant")
+
+
 def evaluate(result, exit_code, stdout, truncated=False):
     """Evaluate one run. ``stdout`` is bytes (at most MAX_OUTPUT_BYTES kept).
 
@@ -107,11 +122,22 @@ def evaluate(result, exit_code, stdout, truncated=False):
         out["outcome"] = "invalid"
         return out
     try:
-        data = json.loads(stdout.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        data = json.loads(stdout.decode("utf-8"), object_pairs_hook=_unique_object,
+                          parse_constant=_invalid_constant)
+    except (ValueError, RecursionError):
         out["problems"].append("output is not valid JSON")
         out["outcome"] = "invalid"
         return out
+    if result.get("require_pass"):
+        if not isinstance(data, dict):
+            out["problems"].append("strict report must be a JSON object")
+            out["outcome"] = "invalid"
+            return out
+        if data.get("verdict") != "PASS" or data.get("blockers") != []:
+            out["problems"].append("expected explicit PASS with an empty blockers list")
+            out["outcome"] = "fail"
+            return out
+        out.update(verdict="PASS", blockers=[])
     seen, problem = _assessments(data)
     if seen is None:
         out["problems"].append(problem)
@@ -153,9 +179,15 @@ def enforcer_problem(check, record):
         return "recorded exit code does not map to pass"
     if ev.get("outcome") != "pass":
         return "enforcer outcome is %s" % ev.get("outcome")
-    if sorted(ev.get("required") or []) != sorted(result.get("require") or []):
+    if result.get("require_pass") and (ev.get("verdict") != "PASS" or ev.get("blockers") != []):
+        return "missing explicit PASS with empty blockers"
+    required = ev.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(r, str) for r in required) \
+            or sorted(required) != sorted(result.get("require") or []):
         return "recorded required rules differ from the policy"
     rules = ev.get("rules") or {}
+    if not isinstance(rules, dict) or any(status != "pass" for status in rules.values()):
+        return "invalid or non-passing assessment"
     for rule in result.get("require") or []:
         if rules.get(rule) != "pass":
             return "required rule %s is not recorded as pass" % rule

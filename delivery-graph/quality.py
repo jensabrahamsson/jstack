@@ -52,7 +52,7 @@ UNSET = object()  # "argument not given", distinct from None
 _POLICY_FIELDS = ("version", "required", "sources", "authorization", "protected_paths",
                   "checks", "readiness")
 _SOURCES_FIELDS = ("requirements", "plan", "decisions")
-_AUTH_FIELDS = ("default_scope", "tasks", "planning_paths")
+_AUTH_FIELDS = ("default_scope", "tasks", "planning_paths", "test_paths")
 _CHECK_FIELDS = ("id", "kind", "mandatory", "stage", "criteria", "applies_to",
                  "command", "skill", "runner", "runners", "timeout_seconds", "result")
 _APPLIES_FIELDS = ("tasks", "globs")
@@ -398,6 +398,11 @@ def validate_policy(policy):
                                           % (tid, ", ".join(SCOPES)))
             if "planning_paths" in auth and not _str_list(auth.get("planning_paths")):
                 errors.append("policy.authorization.planning_paths must be a list of globs")
+            if "test_paths" in auth and not _valid_test_paths(auth["test_paths"]):
+                errors.append("authorization.test_paths needs unique literal, repo-relative file paths")
+            if "test_paths" not in auth and (auth.get("default_scope") == "tests" or
+                    (isinstance(tasks, dict) and "tests" in tasks.values())):
+                errors.append("tests-only authorization requires authorization.test_paths")
     if "protected_paths" in policy and not _str_list(policy.get("protected_paths")):
         errors.append("policy.protected_paths must be a list of globs")
     if "readiness" in policy:
@@ -480,7 +485,8 @@ def opted_in(graph, resolved):
     if isinstance(graph, dict) and graph.get("quality"):
         return True
     for task in (graph.get("tasks") or []) if isinstance(graph, dict) else []:
-        if isinstance(task, dict) and (task.get("quality_reviews") or task.get("run_checks")):
+        if isinstance(task, dict) and (task.get("quality_reviews") or task.get("run_checks")
+                                       or task.get("authorized_scope") == "tests"):
             return True
         if isinstance(task, dict):
             for ver in task.get("verifications") or []:
@@ -580,6 +586,40 @@ def task_authorized_scope(policy, task):
     return ceiling
 
 
+def _valid_test_paths(paths):
+    return bool(_str_list(paths) and paths and len(set(paths)) == len(paths)
+                and all(not re.search(r"[\\:*?\[\]\x00-\x1f]", path)
+                        and not {"", ".", ".."}.intersection(path.split("/")) for path in paths))
+
+
+def test_path_problem(repo, policy, base, head):
+    """Check committed file names and modes, including both halves of renames."""
+    paths = ((policy or {}).get("authorization") or {}).get("test_paths")
+    if not _valid_test_paths(paths):
+        return "tests-only authorization requires authorization.test_paths"
+    unreadable = "tests-only diff needs two readable commit IDs"
+    if not repo or not all(isinstance(s, str) and _SHA_RE.fullmatch(s) for s in (base, head)):
+        return unreadable
+    try:
+        proc = subprocess.run(["git", "-C", repo, "diff", "--raw", "-z", "--no-renames",
+                               "--no-ext-diff", "--ignore-submodules=none", base, head, "--"],
+                              capture_output=True, timeout=30)
+        entries = proc.stdout.split(b"\0")
+        if proc.returncode or entries.pop() or len(entries) % 2:
+            return unreadable
+        allowed = set(paths)
+        for meta, raw in zip(entries[::2], entries[1::2]):
+            old, new, _, _, status = meta.split()
+            path = raw.decode("utf-8")
+            if path not in allowed or (old, new, status) not in (
+                    (b":000000", b"100644", b"A"), (b":100644", b"100644", b"M"),
+                    (b":100755", b"100755", b"M")):
+                return "tests-only authorization rejects path or mode: %r" % path
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return unreadable
+    return None
+
+
 def planning_paths(policy):
     auth = (policy or {}).get("authorization") or {}
     paths = auth.get("planning_paths")
@@ -613,6 +653,16 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
         return "stale", ("evidence for %s is at old revision(s) %s, not %s"
                          % (check.get("id"),
                             ", ".join(sorted({str(v.get("revision")) for v in records})), revision))
+    # A later strict run at this revision supersedes an earlier pass. Shared
+    # candidate views are already reduced to the latest usable run by the caller.
+    if (check.get("result") or {}).get("require_pass"):
+        runs = [v for v in usable if v.get("kind") == "cli-run"]
+        if runs:
+            usable = runs[-1:]
+            if runs[0].get("shared_id") and len(runs) > 1:
+                usable.insert(0, runs[0])
+            if any(v.get("result") != "pass" or v.get("timed_out") for v in usable):
+                return "fail", "latest verification for %s did not pass" % check.get("id")
     sources_stale = False
     argv_mismatch = False
     usable_pass_missing = None
@@ -627,7 +677,10 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
             if sources_now is not None and record.get("sources") != sources_now:
                 sources_stale = True
                 continue
-            if enforcer.enforcer_problem(check, record):
+            problem = enforcer.enforcer_problem(check, record)
+            if problem:
+                if (check.get("result") or {}).get("require_pass"):
+                    return "fail", problem
                 continue
             ok, missing_crit = _criteria_covered(check.get("criteria"), record.get("criteria"))
             if ok:
@@ -990,10 +1043,15 @@ def _advisory_findings(findings):
 
 
 def readiness_blockers(policy, task, repo, ci=False):
-    if not (policy or {}).get("readiness"):
-        return []
-    import readiness
-    return readiness.blockers(policy, task, repo, ci)
+    problems = []
+    if not ci and task_authorized_scope(policy, task) == "tests" and not (
+            ((policy or {}).get("authorization") or {}).get("test_paths")):
+        problems.append({"task": task.get("id"), "check": None, "kind": "policy",
+                         "reason": "tests-only authorization requires authorization.test_paths"})
+    if (policy or {}).get("readiness"):
+        import readiness
+        problems.extend(readiness.blockers(policy, task, repo, ci))
+    return problems
 
 
 def _failure_class(check, task, revision, views):
@@ -1138,6 +1196,11 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
             blockers.append(entry)
         else:
             advisory.append(entry)
+    if task_authorized_scope(policy, task) == "tests" and head:
+        problem = test_path_problem(repo, policy, task.get("base_sha"), head)
+        if problem:
+            blockers.append({"task": task.get("id"), "check": None, "kind": "diff",
+                             "reason": problem})
     # Planning-only authorization: implementation files in the diff block.
     if repo and task_authorized_scope(policy, task) == "planning" \
             and (task.get("tip_sha") or (task.get("review") or {}).get("sha")):  # not started: no diff yet
@@ -1407,6 +1470,15 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
             blockers.extend(readiness_blockers(policy, trusted.get(tid, {"id": tid}), repo, ci=True))
     scopes = [policy_authorized_scope(policy, t) for t in base_tasks] \
         or [policy_authorized_scope(policy, {})]
+    auth = policy.get("authorization") or {}
+    if auth.get("default_scope") == "tests" or "tests" in (auth.get("tasks") or {}).values():
+        # A combined diff cannot attribute production edits to individual tasks.
+        # Neither an incomplete base plan nor a changed plan can narrow the guard.
+        problem = test_path_problem(repo, policy, base, head)
+        if problem:
+            block("diff", problem)
+            gate.update(ok=False, blockers=blockers, advisory=advisory, satisfied=[], rerun=[])
+            return gate
     if max(scopes, key=_scope_rank) == "planning":
         outside = [p for p in changed if not _path_matches(p, planning_paths(policy))]
         if outside:
@@ -1539,10 +1611,14 @@ def weakening_blockers(base_policy, head_policy):
             > _scope_rank(base_auth.get("default_scope", "implementation")):
         weak(None, "authorization.default_scope was widened")
     base_tasks, head_tasks = base_auth.get("tasks") or {}, head_auth.get("tasks") or {}
-    for tid, scope in base_tasks.items():
+    for tid in sorted(set(base_tasks) | set(head_tasks)):
+        scope = base_tasks.get(tid, base_auth.get("default_scope", "implementation"))
         if _scope_rank(head_tasks.get(tid, head_auth.get("default_scope", "implementation"))) \
                 > _scope_rank(scope):
             weak(None, "authorization for task %s was widened" % tid)
+    if base_auth.get("test_paths") and (not head_auth.get("test_paths") or
+            not set(head_auth["test_paths"]).issubset(base_auth["test_paths"])):
+        weak(None, "authorization.test_paths was removed or widened")
     if planning_paths(head_policy) != planning_paths(base_policy):
         weak(None, "authorization.planning_paths was changed")
     dropped = sorted(set(protected_paths(base_policy)) - set(protected_paths(head_policy)))
