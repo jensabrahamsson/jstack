@@ -2768,7 +2768,7 @@ function panelAgents(p){
     "<dt>Senast sedd</dt><dd>"+fmtTime(r.last_seen_at)+"</dd>" +
     (r.quiet_minutes!=null && r.liveness==="live" ? "<dt>Tystnad</dt><dd>"+r.quiet_minutes+" min (heuristik)</dd>" : "") + "</dl>" +
     '<span class="skills">'+(r.skills_declared||[]).map(s=>'<span class="tag decl">deklarerad skill: '+esc(s)+"</span>").join("") +
-    '<span class="tag">'+((r.context_declared||[]).length)+' deklarerade kontextfiler</span><span class="tag obs">observerad kontext: '+(r.context_observed==null?"okänt":r.context_observed.length+" filer")+"</span>"+(r.agy?'<span class="tag obs">agy laddade skills: '+(r.agy.skills_loaded==null?"okänt":r.agy.skills_loaded.length)+"</span>":"")</span></button>").join("");
+    '<span class="tag">'+((r.context_declared||[]).length)+' deklarerade kontextfiler</span><span class="tag obs">observerad kontext: '+(r.context_observed==null?"okänt":r.context_observed.length+" filer")+"</span>"+(r.agy?'<span class="tag obs">agy laddade skills: '+(r.agy.skills_loaded==null?"okänt":r.agy.skills_loaded.length)+"</span>":"")+"</span></button>").join("");
   return '<section class="panel span12"><header><h2>Agenter</h2><span class="src">&lt;git-common-dir&gt;/jstack/runs/*.json'+(p.runs_corrupt? " · "+p.runs_corrupt+" skadad(a) fil(er) hoppades över":"")+'</span></header>' +
     '<p class="faint mt0">Klicka på en agent för deklarerad och observerad kontext. Ingen agent påstås vara sandlådd eller isolerad utan bevis — sandlådeläget är okänt i v1.</p>' +
     '<div class="agents">'+cards+"</div></section>";

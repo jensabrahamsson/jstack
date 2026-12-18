@@ -134,7 +134,10 @@ from the repo root).
 | `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
 | `jstack msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
 | `jstack agent argv\|profiles` | Agent profiles (below): compile one profile+vendor pair to its exact argv, or refuse it with exit 1. Writes nothing, never touches the plan, starts no agent |
-| `jstack cockpit [--port 7654] [--runs-dir DIR]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and writes nothing |
+| `jstack cockpit [--port 7654] [--runs-dir DIR] [--poll-seconds 120\|300]` | Read-only loopback cockpit for this one project (below): binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and writes nothing |
+| `jstack cockpit --open [--poll-seconds 300]` | Single action (below): reuse a verified running cockpit for this project or start a detached loopback server, open the browser once it responds, print the URL and exit. Serves this project's plan only; registers nothing, starts no agent, writes no plan |
+| `jstack cockpit --all --open` | Same single action for the machine-wide overview of every registered project |
+| `jstack cockpit --stop` | Stop cockpit servers recorded in `~/.local/share/jstack/cockpit.json` (only identity-proven pids are signalled) and exit |
 | `jstack cockpit --all [--registry FILE] [--port 7654]` | Machine-wide cockpit: one server on the one port for every project in the registry — air-traffic-control overview at `/` (worst lamp per project), one cockpit per project at `/p/<registry-id>/` with a project switcher, shared account quota fetched once, git serialised across projects. `--html FILE` with `--all` exports the overview page. `--registry FILE` alone also enters machine-wide mode (it implies `--all`) |
 | `jstack project register [PLAN] [--name NAME]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
 | `jstack project list [--json]` | List registered projects; broken entries are flagged and counted, never fatal |
@@ -339,8 +342,45 @@ nothing. Declared context is not observed context: the page shows
 declared skills and declared files (path, bytes, first 12 hash
 characters) from the registry, marks observed context unknown in v1,
 and never shows brief, report, log or `last-run.out` contents.
-Refresh is tiered: the browser polls about every 10 seconds and
-pauses in a hidden tab; the server caches the plan, registry and
+**"Show Cockpit" in one action.** When the operator says "Show
+Cockpit" (or "Show all projects"), run exactly one command with the
+real jstack executable — `<skill dir>/delivery-graph/jstack` (the
+macOS `jstack` on `PATH` is an unrelated Java tool; never rely on
+bare `jstack` resolution): `cockpit --open` for the current project
+(the plan `--plan` discovery already selects, default `PLAN.md` in
+the working directory), `cockpit --all --open` for the overview,
+`cockpit --open --poll-seconds 300` for occasional monitoring.
+`--open` reuses a running cockpit only after its `/healthz` identity
+proves it serves the requested project or overview (a listening
+port alone is never enough; recorded servers are also found via
+`~/.local/share/jstack/cockpit.json`), otherwise it starts a
+detached loopback server (port 7654 preferred; when occupied by any
+other service it is left alone and the OS allocates a free port),
+opens the browser only after the server answers, prints the
+clickable URL (also when browser launch fails), and exits — you stay
+available for conversation, no background shell job of yours is
+needed. If the project is ambiguous (more than one plausible plan),
+ask one short question instead of guessing. Never register a
+project, start an agent, dispatch work or modify a delivery graph
+merely to display it: `--open` does none of those. Stop the server
+with `<skill dir>/delivery-graph/jstack cockpit --stop` (only
+identity-proven pids are signalled). Without `--open`, `jstack
+cockpit` keeps its foreground behavior unchanged.
+
+Refresh is tiered: the browser polls every 120 seconds by default
+(`--poll-seconds`, validated; 300 for occasional monitoring) and
+pauses in a hidden tab — on return it fetches once when the snapshot
+is stale or the interval has elapsed, otherwise it waits the
+remaining time; manual refresh is immediate and restarts the
+countdown; only one request is in flight at a time, scheduled again
+only after the previous one settles; failures keep the last good
+data, show the stale banner and the last successful update time
+(the page also shows the effective interval). The snapshot's
+`poll_seconds` is the single source of truth for the displayed
+interval and the browser timer in both views; the page cadence
+never forces the git (45 s) or quota (5 min) cache lifetimes, and
+ordinary polls are not forced refreshes. Elapsed-time counters
+tick locally in the browser, never by fetching. The server caches the plan, registry and
 heartbeat files by mtime signature, git at most every 45 seconds (or
 on the manual refresh button), and quota every 5 minutes, with each
 source's age shown on the page. Every subprocess has a timeout and
