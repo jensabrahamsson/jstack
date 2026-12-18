@@ -124,6 +124,224 @@ class Validate(unittest.TestCase):
         self.assertTrue(any("verifications[0] missing revision" in e for e in errs), errs)
 
 
+CV_CAND = "c" * 40
+CV_TIP = "d" * 40
+
+
+def shared_cv(cv_id="cv-1", revision=CV_CAND, covers=None, expected=None, check=None,
+              policy=None, **over):
+    """A structurally valid candidate_verifications record, built with the
+    same pure helpers the CLI uses. ``check`` (an effective check object)
+    binds it to a candidate check of ``policy``; without it the record is a
+    free-argv run. ``over`` edits the record afterwards."""
+    covers = {"T1": ["AC1"]} if covers is None else covers
+    expected = [("T1", CV_TIP, None)] if expected is None else expected
+    argv = ["true"] if check is None else list(check["command"])
+    ctx = jc._quality.verification_context(
+        revision, check, argv, 60.0, jc._quality.policy_hash(policy), None, {},
+        "cli-run", expected, covers)
+    rec = {"id": cv_id, "kind": "cli-run", "attested": False, "result": "pass",
+           "revision": revision, "command": " ".join(argv), "argv": argv,
+           "environment": "cli-run", "criteria": ["AC1"], "exit_code": 0,
+           "started_at": "2026-12-11T09:00:00+00:00",
+           "ended_at": "2026-12-11T09:00:01+00:00", "timeout_seconds": 60.0,
+           "timed_out": False, "output_sha256": "0" * 64, "output_bytes": 0,
+           "output_tail": "", "context": ctx,
+           "context_key": jc._quality.context_key(ctx)}
+    if check is not None:
+        rec["check_id"] = check["id"]
+        rec["policy_sha256"] = jc._quality.policy_hash(policy)
+    rec.update(over)
+    return rec
+
+
+class CandidateVerificationValidation(unittest.TestCase):
+    def valid_graph(self, *records):
+        return graph(task("T1", status="integrated", tip_sha=CV_TIP),
+                     task("T2", status="ready"), candidate_sha=CV_CAND,
+                     candidate_verifications=list(records))
+
+    def test_absent_empty_and_null_fields_are_valid(self):
+        self.assertEqual(jc.validate(graph(task("T1"))), [])
+        self.assertEqual(jc.validate(self.valid_graph()), [])
+        g = graph(task("T1"))
+        g["candidate_verifications"] = None
+        self.assertEqual(jc.validate(g), [])
+
+    def test_well_formed_record_is_valid(self):
+        g = self.valid_graph(shared_cv(covers={"T1": ["AC1"]}))
+        self.assertEqual(jc.validate(g), [])
+
+    def test_duplicate_id_errors(self):
+        errs = jc.validate(self.valid_graph(shared_cv("cv-1"), shared_cv("cv-1")))
+        self.assertIn("duplicate candidate verification id: cv-1", errs)
+
+    def test_id_must_be_cv_n(self):
+        for bad in ("cv-0", "cv-x", "run-1", "", None):
+            with self.subTest(bad=bad):
+                errs = jc.validate(self.valid_graph(shared_cv(bad)))
+                self.assertTrue(any("must be cv-<n>" in e for e in errs), errs)
+
+    def test_unknown_task_in_covers_errors(self):
+        rec = shared_cv(covers={"T1": ["AC1"], "T9": ["AC1"]},
+                        expected=[("T1", CV_TIP, None), ("T9", CV_TIP, None)])
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("unknown task T9" in e for e in errs), errs)
+        covers_only = shared_cv(covers={"T2": ["AC1"]}, expected=[("T1", CV_TIP, None)])
+        errs = jc.validate(self.valid_graph(covers_only))
+        self.assertTrue(any("covers names task T2" in e and "expected set" in e
+                            for e in errs), errs)
+
+    def test_tampered_context_key_errors(self):
+        rec = shared_cv()
+        rec["context"]["argv"] = ["false"]  # edited without recomputing the key
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("context_key does not match" in e for e in errs), errs)
+
+    def test_revision_must_equal_context_candidate(self):
+        other = "e" * 40
+        rec = shared_cv(revision=other)
+        rec["revision"] = CV_CAND  # the context names another candidate
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("is not context.candidate_sha" in e for e in errs), errs)
+
+    def test_cli_run_shape_and_result_are_checked(self):
+        errs = jc.validate(self.valid_graph(shared_cv(kind="attested")))
+        self.assertTrue(any("kind must be cli-run" in e for e in errs), errs)
+        errs = jc.validate(self.valid_graph(shared_cv(exit_code=1)))
+        self.assertTrue(any("cli-run pass requires exit_code 0" in e for e in errs), errs)
+        rec = shared_cv()
+        del rec["argv"]
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("missing argv" in e for e in errs), errs)
+
+    def test_non_list_and_non_object_entries_error(self):
+        g = self.valid_graph()
+        g["candidate_verifications"] = {"cv-1": shared_cv()}
+        self.assertIn("candidate_verifications must be a list", jc.validate(g))
+        errs = jc.validate(self.valid_graph("not-an-object"))
+        self.assertTrue(any("must be an object" in e for e in errs), errs)
+
+    def test_expected_and_covers_shape_errors(self):
+        rec = shared_cv(expected=[("T1", "not-a-sha", None)])
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("tip for T1 must be a full 40-hex" in e for e in errs), errs)
+        rec = shared_cv()
+        rec["context"]["covers"]["T1"] = "AC1"  # the builder would normalise this; a file need not
+        rec["context_key"] = jc._quality.context_key(rec["context"])
+        errs = jc.validate(self.valid_graph(rec))
+        self.assertTrue(any("covers[T1] must be a list" in e for e in errs), errs)
+
+
+class SharedCandidateCoverage(TempDir):
+    """`verified` coverage from one shared run (DESIGN test 3): three tasks
+    merged into main, the candidate is main's HEAD, and no task records."""
+
+    with_policy = False
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.make_repo()
+        if self.with_policy:
+            os.makedirs(os.path.join(self.repo, ".jstack"))
+            with open(os.path.join(self.repo, ".jstack", "quality.json"), "w") as handle:
+                json.dump(self.policy_dict(), handle)
+            git(self.repo, "add", ".")
+            git(self.repo, "commit", "-q", "-m", "policy")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.tips = {}
+        for n in (1, 2, 3):
+            tid = "T%d" % n
+            wt = os.path.join(self.dir, "wt-%s" % tid.lower())
+            git(self.repo, "worktree", "add", "-q", "-b", "feat/%s" % tid.lower(), "--",
+                wt, "main")
+            os.makedirs(os.path.join(wt, "src", tid.lower()))
+            with open(os.path.join(wt, "src", tid.lower(), "f.txt"), "w") as handle:
+                handle.write(tid)
+            git(wt, "add", "-A")
+            git(wt, "commit", "-q", "-m", tid)
+            self.tips[tid] = git(wt, "rev-parse", "HEAD")
+        for n in (1, 2, 3):
+            git(self.repo, "merge", "--no-ff", "-q", "-m", "merge T%d" % n,
+                "feat/t%d" % n)
+        self.candidate = git(self.repo, "rev-parse", "HEAD")
+        # The candidate checkout sits at a relative path outside the repo.
+        git(self.repo, "worktree", "add", "-q", "--detach", "../cand-wt", self.candidate)
+
+    def policy_dict(self):
+        return {"version": 1, "checks": [{
+            "id": "cand", "kind": "command", "mandatory": True, "stage": "candidate",
+            "criteria": ["AC1"], "command": ["true"]}]}
+
+    def tasks(self):
+        return [task("T%d" % n, status="integrated", base_sha=self.base,
+                     tip_sha=self.tips["T%d" % n], branch="feat/t%d" % n,
+                     review={"sha": self.tips["T%d" % n], "verdict": "pass",
+                             "reviewer": "reviewer"})
+                for n in (1, 2, 3)]
+
+    def expected(self):
+        return [("T%d" % n, self.tips["T%d" % n], self.tips["T%d" % n]) for n in (1, 2, 3)]
+
+    def verified_errors(self, records):
+        g = graph(*self.tasks(), candidate_sha=self.candidate)
+        if records is not None:
+            g["candidate_verifications"] = records
+        return {t["id"]: jc.transition_errors(g, t, "verified", self.repo) for t in g["tasks"]}
+
+
+class SharedCandidateCoverageFreeArgv(SharedCandidateCoverage):
+    def test_one_free_argv_shared_run_covers_all_three_tasks(self):
+        covers = {"T1": ["AC1"], "T2": ["AC1"], "T3": ["AC1"]}
+        rec = shared_cv("cv-1", revision=self.candidate, covers=covers,
+                        expected=self.expected())
+        self.assertEqual(jc.validate(graph(*self.tasks(), candidate_sha=self.candidate,
+                                           candidate_verifications=[rec])), [])
+        self.assertEqual(self.verified_errors([rec]),
+                         {"T1": [], "T2": [], "T3": []})
+
+    def test_without_the_shared_run_each_task_lacks_coverage(self):
+        errors = self.verified_errors(None)
+        for tid in ("T1", "T2", "T3"):
+            self.assertTrue(any("does not cover criteria AC1" in e for e in errors[tid]),
+                            errors)
+
+    def test_shared_run_for_another_candidate_does_not_cover(self):
+        covers = {"T1": ["AC1"], "T2": ["AC1"], "T3": ["AC1"]}
+        old = shared_cv("cv-1", revision=self.base, covers=covers,
+                        expected=self.expected())
+        errors = self.verified_errors([old])
+        self.assertTrue(all(errors[tid] for tid in ("T1", "T2", "T3")), errors)
+
+
+class SharedCandidateCoveragePolicy(SharedCandidateCoverage):
+    with_policy = True
+
+    def check_record(self, covers, cv_id="cv-1"):
+        check = dict(self.policy_dict()["checks"][0], origin="policy")
+        return shared_cv(cv_id, revision=self.candidate, covers=covers,
+                         expected=self.expected(), check=check, policy=self.policy_dict())
+
+    def test_check_record_covers_and_satisfies_the_quality_gate(self):
+        covers = {"T1": ["AC1"], "T2": ["AC1"], "T3": ["AC1"]}
+        rec = self.check_record(covers)
+        self.assertEqual(self.verified_errors([rec]), {"T1": [], "T2": [], "T3": []})
+
+    def test_missing_check_evidence_still_blocks_verified(self):
+        errors = self.verified_errors(None)
+        for tid in ("T1", "T2", "T3"):
+            self.assertTrue(any("quality gate (candidate)" in e for e in errors[tid]), errors)
+
+    def test_free_argv_run_covers_but_does_not_satisfy_the_check(self):
+        covers = {"T1": ["AC1"]}
+        free = shared_cv("cv-2", revision=self.candidate, covers=covers,
+                         expected=self.expected(), policy=self.policy_dict())
+        errors = self.verified_errors([free])
+        self.assertFalse(any("does not cover" in e for e in errors["T1"]), errors)
+        self.assertTrue(any("quality gate (candidate)" in e for e in errors["T1"]), errors)
+        self.assertTrue(all(errors[tid] for tid in ("T2", "T3")), errors)
+
+
 class Ready(unittest.TestCase):
     def test_ready_computation(self):
         g = graph(task("T1"),

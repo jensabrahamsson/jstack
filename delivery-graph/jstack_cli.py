@@ -1025,6 +1025,7 @@ def validate(graph):
                     if att.get(field) and _parse_iso(att[field]) is None:
                         errors.append("%s: repair.attempts[%d] %s is not an ISO timestamp"
                                       % (tid, i, field))
+    errors.extend(candidate_verifications_errors(graph))
     cycle = find_cycle(graph)
     if cycle:
         errors.append("dependency cycle: %s" % " -> ".join(cycle))
@@ -1382,6 +1383,100 @@ def _verification_kind_errors(tid, i, ver):
     return errors
 
 
+CANDIDATE_VERIFICATION_ID_RE = re.compile(r"^cv-[1-9][0-9]*$")
+
+
+def candidate_verifications_errors(graph):
+    """Errors for the optional graph-level `candidate_verifications` list
+    (DESIGN-SHARED-CANDIDATE section 3); [] when absent or valid.
+
+    Structural only: each record is a cli-run record, names one candidate
+    (revision == context.candidate_sha), recomputes its context_key, and
+    its expected and covers rows name tasks of this graph. Whether a
+    record still applies is decided at read time by the gate.
+    """
+    entries = graph.get("candidate_verifications")
+    if entries is None or entries == []:
+        return []
+    if not isinstance(entries, list):
+        return ["candidate_verifications must be a list"]
+    if _quality is None:
+        return ["candidate_verifications need quality.py to check their context_key, "
+                "which this copy lacks"]
+    errors = []
+    task_ids = {t.get("id") for t in graph.get("tasks") or [] if isinstance(t, dict)}
+    seen_ids = set()
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            errors.append("candidate_verifications[%d] must be an object" % i)
+            continue
+        cv_id = entry.get("id")
+        if isinstance(cv_id, str) and CANDIDATE_VERIFICATION_ID_RE.match(cv_id):
+            if cv_id in seen_ids:
+                errors.append("duplicate candidate verification id: %s" % cv_id)
+            seen_ids.add(cv_id)
+            label = cv_id
+        else:
+            errors.append("candidate_verifications[%d]: id must be cv-<n> with n a positive "
+                          "integer, not %r" % (i, cv_id))
+            label = "candidate_verifications[%d]" % i
+        if entry.get("kind") != "cli-run":
+            errors.append("%s: kind must be cli-run" % label)
+        if entry.get("result") not in ("pass", "fail"):
+            errors.append("%s: result must be pass or fail" % label)
+        errors.extend(_verification_kind_errors(label, 0, entry))
+        context = entry.get("context")
+        if not isinstance(context, dict):
+            errors.append("%s: context must be an object" % label)
+            continue
+        revision = entry.get("revision")
+        if not _valid_sha(revision):
+            errors.append("%s: revision must be a full 40-hex SHA" % label)
+        elif context.get("candidate_sha") != revision:
+            errors.append("%s: revision %s is not context.candidate_sha %r"
+                          % (label, revision, context.get("candidate_sha")))
+        if context.get("v") != _quality.CONTEXT_VERSION:
+            errors.append("%s: context.v must be %d" % (label, _quality.CONTEXT_VERSION))
+        if entry.get("context_key") != _quality.context_key(context):
+            errors.append("%s: context_key does not match its context (edited after the run?)"
+                          % label)
+        expected_ids = set()
+        expected = context.get("expected")
+        if not isinstance(expected, list):
+            errors.append("%s: context.expected must be a list" % label)
+        else:
+            for row in expected:
+                if not (isinstance(row, list) and len(row) == 3 and isinstance(row[0], str)):
+                    errors.append("%s: context.expected rows must be [task_id, tip_sha, "
+                                  "review_sha or null], not %r" % (label, row))
+                    continue
+                tid, tip, review = row
+                if tid not in task_ids:
+                    errors.append("%s: context.expected names unknown task %s" % (label, tid))
+                if tid in expected_ids:
+                    errors.append("%s: context.expected lists task %s twice" % (label, tid))
+                expected_ids.add(tid)
+                if not _valid_sha(tip):
+                    errors.append("%s: context.expected tip for %s must be a full 40-hex SHA"
+                                  % (label, tid))
+                if review is not None and not _valid_sha(review):
+                    errors.append("%s: context.expected review for %s must be a full 40-hex "
+                                  "SHA or null" % (label, tid))
+        covers = context.get("covers")
+        if not isinstance(covers, dict):
+            errors.append("%s: context.covers must be an object (task id -> criteria)" % label)
+            continue
+        for tid, criteria in covers.items():
+            if tid not in expected_ids:
+                errors.append("%s: covers names task %s, which is not in its expected set"
+                              % (label, tid))
+            if not (isinstance(criteria, list)
+                    and all(isinstance(c, str) and c for c in criteria)):
+                errors.append("%s: covers[%s] must be a list of criterion ids"
+                              % (label, tid))
+    return errors
+
+
 def _clean_run_env(extra_entries):
     """(env, secret_values, errors): the cleaned child environment.
 
@@ -1590,20 +1685,25 @@ def _same_revision(left, right):
                 and left.lower() == right.lower())
 
 
-def covered_criteria(task, revision):
+def covered_criteria(task, revision, graph=None, repo=None):
+    """Criteria covered at ``revision``: passing task records, and with a
+    graph and repo also the usable shared candidate passes that cover the
+    task (DESIGN section 7). Shared evidence is only ever at a candidate."""
     covered = set()
     for ver in task.get("verifications") or []:
         if ver.get("result") == "pass" and _same_revision(ver.get("revision"), revision):
             covered.update(ver.get("criteria") or [])
+    if graph is not None and repo and _quality is not None:
+        covered.update(_quality.shared_pass_criteria(graph, task, revision, repo))
     return covered
 
 
-def verification_errors(task, revision, what):
+def verification_errors(task, revision, what, graph=None, repo=None):
     errors = []
     needed = set(task.get("acceptance_criteria") or [])
     if revision is None:
         return ["%s: no %s revision recorded" % (task["id"], what)]
-    covered = covered_criteria(task, revision)
+    covered = covered_criteria(task, revision, graph, repo)
     missing = sorted(needed - covered)
     if missing:
         errors.append("%s: verification at %s revision %s does not cover "
@@ -2247,7 +2347,7 @@ def transition_errors(graph, task, new_status, repo):
             if not anc or anc[0] != 0:
                 errors.append("%s: candidate %s does not contain reviewed SHA %s"
                               % (tid, candidate, rsha))
-        errors.extend(verification_errors(task, candidate, "candidate"))
+        errors.extend(verification_errors(task, candidate, "candidate", graph, repo))
         errors.extend(quality_transition_errors(graph, task, repo, candidate, "candidate"))
     if new_status == "done":
         landed = task.get("landed") or {}

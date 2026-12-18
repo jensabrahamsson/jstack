@@ -21,12 +21,19 @@ import fnmatch
 import hashlib
 import json
 import os
+import platform
 import re
 import subprocess
+import sys
 
 import enforcer
 
 POLICY_VERSION = 1
+# Shared candidate verification context (DESIGN-SHARED-CANDIDATE section 2).
+CONTEXT_VERSION = 1
+# Child-env variables that change how a command behaves (locale, time
+# zone). PATH/HOME/TMPDIR vary per shell, so they are left out.
+CONTEXT_ENV_FINGERPRINT = ("LANG", "LC_ALL", "TZ")
 POLICY_REL_PATH = ".jstack/quality.json"
 PROPOSALS_REL_PATH = ".jstack/quality.proposed.json"
 POLICY_ENV = "JSTACK_QUALITY_POLICY"
@@ -58,6 +65,60 @@ def policy_hash(policy):
         return None
     canonical = json.dumps(policy, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def canonical_json(value):
+    """Canonical JSON text: sorted keys, no whitespace, ASCII only."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def check_sha256(check):
+    """SHA-256 of the canonical JSON of one effective check object (origin included)."""
+    return _sha256_text(canonical_json(check))
+
+
+def platform_id():
+    """Where a run happened: OS and CPU architecture. Evidence never carries across it."""
+    return "%s/%s" % (sys.platform, platform.machine())
+
+
+def verification_context(candidate_sha, check, argv, timeout_seconds, policy_sha256,
+                         sources, env, runner, expected, covers):
+    """The verification context a shared candidate run is bound to, as a dict.
+
+    ``check`` is the effective check object (None for a free argv run).
+    ``env`` is the cleaned child environment: only its key names and the
+    locale/time-zone values are recorded, never other values. ``expected``
+    is an iterable of (task_id, tip_sha, review_sha or None) and
+    ``covers`` maps task id to criteria. Pure: no git, no I/O.
+    """
+    env = env or {}
+    fingerprint = [[key, env[key]] for key in CONTEXT_ENV_FINGERPRINT if key in env]
+    return {
+        "v": CONTEXT_VERSION,
+        "candidate_sha": candidate_sha,
+        "check_id": check.get("id") if check else None,
+        "check_sha256": check_sha256(check) if check else None,
+        "argv": list(argv),
+        "timeout_seconds": timeout_seconds,
+        "policy_sha256": policy_sha256,
+        "sources": sources,
+        "env_keys": sorted(env),
+        "env_sha256": _sha256_text(canonical_json(fingerprint)),
+        "platform": platform_id(),
+        "runner": runner,
+        "expected": sorted([list(row) for row in expected]),
+        "covers": {tid: sorted(set(criteria)) for tid, criteria in sorted(covers.items())},
+    }
+
+
+def context_key(context):
+    """Identity of a verification context: "sha256:" + digest of its canonical JSON."""
+    return "sha256:" + _sha256_text(canonical_json(context))
 
 
 def _git_text(repo, args, timeout=30):
@@ -717,6 +778,202 @@ def _review_evidence(task, check, revision, current_hash, sources_now=None, run_
     return "pass", ""
 
 
+def _lower(value):
+    return value.lower() if isinstance(value, str) else value
+
+
+def _is_ancestor(repo, older, newer):
+    """True when full SHA ``older`` is an ancestor of (or equal to) full SHA ``newer``."""
+    if not repo or not isinstance(older, str) or not isinstance(newer, str):
+        return False
+    if not (_SHA_RE.match(older) and _SHA_RE.match(newer)):
+        return False
+    return _git_text(repo, ["merge-base", "--is-ancestor", older, newer]) is not None
+
+
+def shared_records(graph):
+    """The graph's object-shaped candidate_verifications entries (others are validation errors)."""
+    entries = graph.get("candidate_verifications") if isinstance(graph, dict) else None
+    if not isinstance(entries, list):
+        return []
+    return [r for r in entries if isinstance(r, dict)]
+
+
+def _record_context(record):
+    context = record.get("context")
+    return context if isinstance(context, dict) else {}
+
+
+def _record_covers(record):
+    covers = _record_context(record).get("covers")
+    return covers if isinstance(covers, dict) else {}
+
+
+def _containment_problems(context, task, repo):
+    """Why the task is no longer the tip the candidate verified (DESIGN section 5.6)."""
+    tid = task.get("id")
+    expected = context.get("expected") if isinstance(context.get("expected"), list) else []
+    row = next((r for r in expected if isinstance(r, list) and len(r) == 3 and r[0] == tid),
+               None)
+    if row is None:
+        return ["task %s is not in the candidate's expected set" % tid]
+    landed = task.get("landed") if isinstance(task.get("landed"), dict) else {}
+    review_record = task.get("review") if isinstance(task.get("review"), dict) else {}
+    tip = landed.get("tip_sha") or task.get("tip_sha")
+    review = review_record.get("sha")
+    if (_lower(tip), _lower(review)) != (_lower(row[1]), _lower(row[2])):
+        return ["task %s changed since the candidate was verified (verified tip %s, review %s; "
+                "now tip %s, review %s)" % (tid, row[1], row[2] or "none", tip or "none",
+                                            review or "none")]
+    candidate = context.get("candidate_sha")
+    if not repo:
+        return ["containment of task %s cannot be checked without a repository" % tid]
+    if not _is_ancestor(repo, tip, candidate):
+        return ["task %s tip %s is not contained in candidate %s" % (tid, tip, candidate)]
+    if review and not _is_ancestor(repo, review, candidate):
+        return ["task %s reviewed SHA %s is not contained in candidate %s"
+                % (tid, review, candidate)]
+    return []
+
+
+def _shared_problems(record, task, check, revision, repo, current_hash, sources_now):
+    """Every reason shared ``record`` cannot serve ``task`` at ``revision``.
+
+    An empty list means usable (DESIGN section 6). ``check`` is the
+    effective check object, or None for a free-argv record (only the
+    check-independent conditions apply then).
+    """
+    context = _record_context(record)
+    tid = task.get("id")
+    problems = []
+    if record.get("kind") != "cli-run":
+        problems.append("is not a cli-run record")
+    if _lower(record.get("revision")) != _lower(revision):
+        problems.append("ran at candidate %s, not %s" % (record.get("revision"), revision))
+    if context.get("policy_sha256") != current_hash:
+        problems.append("policy changed since the run (its hash is not the current policy hash)")
+    if context.get("sources") != sources_now:
+        problems.append("requirement/decision sources changed since the run")
+    if context.get("platform") != platform_id():
+        problems.append("ran on platform %s, not %s" % (context.get("platform"), platform_id()))
+    problems.extend(_containment_problems(context, task, repo))
+    if check is None:
+        return problems
+    if context.get("check_sha256") != check_sha256(check):
+        problems.append("check definition changed since the run")
+    if context.get("argv") != check.get("command"):
+        problems.append("argv differs from the check command")
+    allowed = ([check["runner"]] if check.get("runner") else []) + list(check.get("runners") or [])
+    if allowed and context.get("runner") not in allowed:
+        problems.append("ran with runner %s; the check requires %s"
+                        % (context.get("runner"), ", ".join(allowed)))
+    covered = set(_record_covers(record).get(tid) or [])
+    missing = sorted(set(check.get("criteria") or []) - covered)
+    if missing:
+        problems.append("does not cover criteria %s" % ", ".join(missing))
+    return problems
+
+
+def _shared_view(record, task, revision):
+    """A cli-run-shaped record for one covered task, for _command_evidence."""
+    context = _record_context(record)
+    return {"check_id": record.get("check_id"), "kind": "cli-run",
+            "result": record.get("result"), "revision": revision,
+            "timed_out": bool(record.get("timed_out")), "argv": context.get("argv"),
+            "policy_sha256": context.get("policy_sha256"), "sources": context.get("sources"),
+            "exit_code": record.get("exit_code"),
+            "criteria": list(_record_covers(record).get(task.get("id")) or []),
+            "shared_id": record.get("id")}
+
+
+def _shared_failure(record):
+    covers = ", ".join(sorted(_record_covers(record)))
+    if record.get("timed_out"):
+        what = "timed out at candidate %s" % record.get("revision")
+    else:
+        what = "failed at candidate %s (exit %s)" % (record.get("revision"), record.get("exit_code"))
+    detail = ": %s" % record["failure_reason"] if record.get("failure_reason") else ""
+    return "shared run %s %s%s; covers %s" % (record.get("id"), what, detail, covers)
+
+
+def shared_views(graph, task, check, revision, repo, current_hash, sources_now):
+    """Shared candidate evidence usable by one task for one check at ``revision``.
+
+    Returns ``(views, reasons)``. ``views`` are cli-run-shaped records
+    (``criteria`` = the task's covers, ``shared_id`` = cv-N) that
+    _command_evidence reads like task records. A failed shared run that
+    matches the context is a view too, so every covered task shows it.
+    ``reasons`` has one entry per failed condition of every shared record
+    that names this check and this task but does not apply now, plus the
+    failure line of each matching failed run. Only candidate-stage command
+    checks have shared evidence; task-stage evidence stays per task.
+    """
+    if check.get("kind") != "command" or check.get("stage") != "candidate" or not revision:
+        return [], []
+    tid = task.get("id")
+    views, reasons = [], []
+    for record in shared_records(graph):
+        if record.get("check_id") != check.get("id") or tid not in _record_covers(record):
+            continue
+        problems = _shared_problems(record, task, check, revision, repo, current_hash,
+                                    sources_now)
+        if problems:
+            reasons.extend("shared run %s: %s" % (record.get("id"), problem)
+                           for problem in problems)
+            continue
+        views.append(_shared_view(record, task, revision))
+        if record.get("result") != "pass":
+            reasons.append(_shared_failure(record))
+    return views, reasons
+
+
+def shared_pass_criteria(graph, task, revision, repo):
+    """Criteria ``task`` holds from usable shared passes at ``revision`` (DESIGN section 7).
+
+    A shared record counts when it passed, covers the task and satisfies
+    every condition of section 6 (for a free-argv record, the
+    check-independent ones; for a check record, its candidate-stage
+    command check must still exist). Failed, timed-out or stale records
+    add nothing. Empty when there are no shared records, so graphs
+    without the field keep their coverage exactly.
+    """
+    records = shared_records(graph)
+    tid = task.get("id")
+    if not records or not revision or not repo or not tid:
+        return set()
+    resolved = resolve_policy(repo)
+    policy = resolved.get("policy")
+    current_hash = resolved.get("hash")
+    sources_now = source_hashes(repo, policy, revision) if policy else None
+    checks = {c.get("id"): c for c in effective_checks(graph, policy, task)}
+    covered = set()
+    for record in records:
+        if tid not in _record_covers(record) or record.get("result") != "pass" \
+                or record.get("timed_out"):
+            continue
+        check = None
+        if record.get("check_id") is not None:
+            check = checks.get(record.get("check_id"))
+            if check is None or check.get("kind") != "command" \
+                    or check.get("stage") != "candidate":
+                continue
+        if _shared_problems(record, task, check, revision, repo, current_hash, sources_now):
+            continue
+        covered.update(_record_covers(record).get(tid) or [])
+    return covered
+
+
+def _evidence_label(state, views):
+    """``cv-N`` when a shared run decided the state, else ``task``."""
+    if state == "pass":
+        decider = next((v for v in views if v["result"] == "pass"), None)
+    elif state == "fail":
+        decider = next((v for v in views if v["result"] != "pass"), None)
+    else:
+        decider = None
+    return decider["shared_id"] if decider else "task"
+
+
 def _advisory_findings(findings):
     return [f for f in findings or []
             if isinstance(f, dict) and f.get("severity") in SEVERITIES
@@ -731,8 +988,9 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
     Mandatory non-pass evidence blocks; advisory non-pass stays visible.
     ``revision`` None means: task stage at reviewed/tip SHA, candidate
     stage at the graph candidate (or tip). With a repo, glob selection
-    uses the task's actual diff and evidence is bound to the policy
-    sources at HEAD. Review records are re-verified against the run
+    uses the task's actual diff; command evidence is bound to the policy
+    sources at the revision it tested, review evidence to the sources at
+    HEAD (where record-review binds them). Review records are re-verified against the run
     registry (``run_lookup``, default: the repo's registry) so a
     hand-edited review never passes.
     """
@@ -745,8 +1003,22 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
         blockers.append({"task": task.get("id"), "check": None, "kind": "policy",
                          "reason": "invalid policy: %s" % "; ".join(resolved.get("errors") or [])})
     review_sha = ((task.get("review") or {}).get("sha") or task.get("tip_sha"))
-    if sources_now is None and repo:
-        sources_now = source_hashes(repo, policy, "HEAD")
+    sources_cache = {}
+
+    def sources_at(rev):
+        """Source hashes bound at ``rev``. An explicit ``sources_now`` wins.
+
+        Command evidence (run-verification) binds the sources of the
+        revision it tested; review evidence (record-review) binds HEAD.
+        """
+        if sources_now is not None:
+            return sources_now
+        if not repo:
+            return None
+        key = rev or "HEAD"
+        if key not in sources_cache:
+            sources_cache[key] = source_hashes(repo, policy, key)
+        return sources_cache[key]
     changed = None
     head = check_revision_head(task, revision)
     if repo and task.get("base_sha") and head:
@@ -762,15 +1034,27 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
             check_revision = revision or graph.get("candidate_sha") or review_sha
         else:
             check_revision = revision or review_sha
+        evidence, shared_reasons = "task", []
         if check.get("kind") == "command":
-            state, reason = _command_evidence(task, check, check_revision, current_hash, sources_now)
+            check_sources = sources_at(check_revision)
+            views, shared_reasons = shared_views(graph, task, check, check_revision, repo,
+                                                 current_hash, check_sources)
+            # Shared views go first: a usable pass satisfies at once, so a
+            # task record that passes without covering the criteria cannot
+            # stop the loop before a shared pass is seen.
+            scoped = dict(task, verifications=views + list(task.get("verifications") or []))
+            state, reason = _command_evidence(scoped, check, check_revision, current_hash,
+                                              check_sources)
+            evidence = _evidence_label(state, views)
+            if state != "pass" and shared_reasons:
+                reason = "; ".join([reason] + shared_reasons)
         else:
             state, reason = _review_evidence(
-                task, check, check_revision, current_hash, sources_now,
+                task, check, check_revision, current_hash, sources_at("HEAD"),
                 run_check=_run_checker(task, check, run_lookup, run_uses))
         entry = {"task": task.get("id"), "check": check.get("id"), "kind": check.get("kind"),
                  "stage": check.get("stage"), "origin": check.get("origin"),
-                 "state": state, "reason": reason,
+                 "state": state, "reason": reason, "evidence": evidence,
                  "criteria": check.get("criteria") or [],
                  "skill": check.get("skill"), "revision": check_revision}
         if state == "pass":
