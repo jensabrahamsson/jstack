@@ -1749,64 +1749,282 @@ class RunVerification(TempDir):
         _, g = jc.load_plan(self.plan)
         return g["tasks"][0]["verifications"]
 
-    def test_candidate_worktree_success_and_refusals(self):
-        with open(os.path.join(self.worktree, "task.txt"), "w") as handle:
-            handle.write("task")
-        git(self.worktree, "add", "task.txt")
-        git(self.worktree, "commit", "-qm", "task")
-        tip = git(self.worktree, "rev-parse", "HEAD")
-        git(self.repo, "merge", "--ff-only", "feat/t1")
-        with open(os.path.join(self.repo, "other.txt"), "w") as handle:
-            handle.write("combined")
-        git(self.repo, "add", "other.txt")
-        git(self.repo, "commit", "-qm", "combined")
-        candidate = git(self.repo, "rev-parse", "HEAD")
-        t = task("T1", status="in_progress", branch="feat/t1", base_sha=self.head,
-                 tip_sha=tip, worktree=self.worktree)
-        write_plan(self.dir, graph(t, candidate_sha=candidate))
-        def run(path):
-            return run_cli("--plan", self.plan, "--repo", self.repo, "run-verification", "T1",
-                           "--criteria", "AC1", "--lock-dir", self.lock_dir,
-                           "--candidate-worktree", path, "--", sys.executable, "-c",
-                           "assert open('other.txt').read() == 'combined'")
-        code, out = run(self.repo)
+    # Candidate worktree: run-verification --candidate-worktree PATH runs the
+    # command in an existing clean checkout at the graph candidate_sha. Every
+    # refusal asserts that the plan bytes are unchanged.
+    CHECK_OTHER = "assert open('other.txt').read() == 'combined'"
+    POLICY = {"version": 1, "checks": [
+        {"id": "cand-other", "kind": "command", "mandatory": True, "stage": "candidate",
+         "criteria": ["AC1"], "command": [sys.executable, "-c", CHECK_OTHER]}]}
+
+    def t1(self, **fields):
+        base = {"status": "in_progress", "branch": "feat/t1", "base_sha": self.head,
+                "tip_sha": self.tip, "worktree": self.worktree}
+        base.update(fields)
+        return task("T1", **base)
+
+    def write_plan_with(self, tasks, candidate_sha=None):
+        extra = {} if candidate_sha is None else {"candidate_sha": candidate_sha}
+        write_plan(self.dir, graph(*tasks, **extra))
+        return self.plan_bytes()
+
+    def candidate_run(self, path, *argv, task_id="T1", check_id=None):
+        args = ["--plan", self.plan, "--repo", self.repo, "run-verification", task_id,
+                "--criteria", "AC1", "--lock-dir", self.lock_dir]
+        if path is not None:
+            args.append("--candidate-worktree=%s" % path)
+        if check_id:
+            args += ["--check-id", check_id]
+        if argv:
+            args += ["--"] + list(argv)
+        return run_cli(*args)
+
+    def assert_refused(self, code, out, before, *needles):
+        self.assertNotEqual(code, 0, out)
+        for needle in needles:
+            self.assertIn(needle, out)
+        self.assertEqual(self.plan_bytes(), before, "a refusal must leave the plan unchanged")
+
+    def commit_file(self, path, name, text):
+        with open(os.path.join(path, name), "w") as handle:
+            handle.write(text)
+        git(path, "add", name)
+        git(path, "commit", "-qm", "add %s" % name)
+        return git(path, "rev-parse", "HEAD")
+
+    def commit_task_work(self):
+        self.tip = self.commit_file(self.worktree, "task.txt", "task")
+
+    def integrate(self, path, *branches):
+        """Detached checkout of main at path, with the named branches merged in."""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        git(self.repo, "worktree", "add", "-q", "--detach", path, "main")
+        for branch in branches:
+            git(path, "merge", "-q", "--no-edit", branch)
+        return git(path, "rev-parse", "HEAD")
+
+    def candidate_checkout(self):
+        """Linked worktree at main + T1's work + other.txt (a commit beyond the tip)."""
+        self.candidate_path = os.path.join(self.dir, "linked", "cand")
+        self.integrate(self.candidate_path, "feat/t1")
+        self.candidate = self.commit_file(self.candidate_path, "other.txt", "combined")
+
+    def commit_policy(self, policy):
+        """Quality policy committed on main, so a candidate cut from main carries it."""
+        os.makedirs(os.path.join(self.repo, ".jstack"))
+        with open(os.path.join(self.repo, ".jstack", "quality.json"), "w") as handle:
+            json.dump(policy, handle)
+        git(self.repo, "add", ".jstack/quality.json")
+        git(self.repo, "commit", "-qm", "policy")
+
+    def test_candidate_linked_worktree_success_at_relative_path(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        # "../linked/cand" is relative to the repository root. The cwd below
+        # has no such path, so only root-relative resolution can succeed.
+        deep = os.path.join(self.dir, "elsewhere", "deep")
+        os.makedirs(deep)
+        cwd = os.getcwd()
+        os.chdir(deep)
+        try:
+            code, out = self.candidate_run("../linked/cand", sys.executable, "-c",
+                                           "import os; " + self.CHECK_OTHER
+                                           + "; print(os.getcwd())")
+        finally:
+            os.chdir(cwd)
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.records()[0]["revision"], candidate)
-        self.assertEqual(self.records()[0]["kind"], "cli-run")
-        t["run_checks"] = [{"id": "task-check", "kind": "command", "mandatory": True,
-                            "stage": "task", "criteria": ["AC1"],
-                            "command": [sys.executable, "-c", "pass"]}]
-        write_plan(self.dir, graph(t, candidate_sha=candidate))
-        code, out = run_cli("--plan", self.plan, "--repo", self.repo, "run-verification", "T1",
-                            "--criteria", "AC1", "--lock-dir", self.lock_dir,
-                            "--candidate-worktree", self.repo, "--check-id", "task-check")
-        self.assertNotEqual(code, 0)
-        self.assertIn("candidate-stage", out)
-        # A reviewed base cannot substitute for the recorded task tip.
-        t["review"] = {"sha": self.head, "verdict": "pass", "reviewer": "reviewer"}
-        t["tip_sha"] = "f" * 40
-        write_plan(self.dir, graph(t, candidate_sha=candidate))
-        code, out = run(self.repo)
-        self.assertNotEqual(code, 0)
-        self.assertIn("recorded tip", out)
-        t["tip_sha"] = tip
-        write_plan(self.dir, graph(t, candidate_sha=candidate))
-        before = self.plan_bytes()
-        code, out = run(self.worktree)
-        self.assertNotEqual(code, 0)
-        self.assertIn("does not match", out)
-        self.assertEqual(self.plan_bytes(), before)
-        with open(os.path.join(self.repo, "dirty"), "w") as handle:
+        (rec,) = self.records()
+        self.assertEqual(rec["revision"], self.candidate)
+        self.assertEqual(rec["kind"], "cli-run")
+        self.assertEqual(rec["result"], "pass")
+        self.assertIn(os.path.realpath(self.candidate_path), rec["output_tail"])
+
+    def test_candidate_sha_absent_refused(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        before = self.write_plan_with([self.t1()])
+        code, out = self.candidate_run(self.candidate_path, sys.executable, "-c", "pass")
+        self.assert_refused(code, out, before, "candidate_sha", "candidate worktree")
+
+    def test_candidate_sha_short_or_not_hex_refused(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        for value in (self.candidate[:12], "z" * 40, self.candidate + "0"):
+            before = self.write_plan_with([self.t1()], candidate_sha=value)
+            code, out = self.candidate_run(self.candidate_path, sys.executable, "-c", "pass")
+            self.assert_refused(code, out, before, "candidate_sha", "candidate worktree")
+
+    def test_candidate_head_must_equal_candidate_sha(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        # The candidate checkout is at self.candidate, not at the task tip.
+        before = self.write_plan_with([self.t1()], candidate_sha=self.tip)
+        code, out = self.candidate_run(self.candidate_path, sys.executable, "-c", "pass")
+        self.assert_refused(code, out, before, "candidate worktree", "does not match candidate_sha")
+
+    def test_candidate_missing_task_tip_refused(self):
+        self.commit_task_work()
+        # The repository checkout (main) is the candidate: it is the base and lacks the tip.
+        before = self.write_plan_with([self.t1()], candidate_sha=self.head)
+        code, out = self.candidate_run(self.repo, sys.executable, "-c", "pass")
+        self.assert_refused(code, out, before, "candidate worktree",
+                            "recorded tip %s" % self.tip)
+
+    def test_candidate_reviewed_sha_cannot_replace_recorded_tip(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        review = {"sha": self.head, "verdict": "pass", "reviewer": "reviewer"}
+        before = self.write_plan_with([self.t1(tip_sha="f" * 40, review=review)],
+                                      candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.candidate_path, sys.executable, "-c", "pass")
+        self.assert_refused(code, out, before, "candidate worktree", "recorded tip " + "f" * 40)
+
+    def test_candidate_foreign_repository_refused(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        before = self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.make_other_repo(), sys.executable, "-c", "pass")
+        self.assert_refused(code, out, before, "candidate worktree", "does not belong")
+
+    def test_candidate_separate_clone_sharing_objects_refused(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        clone = os.path.join(self.dir, "clone")
+        git(self.dir, "clone", "-q", "--shared", "--no-checkout", self.repo, clone)
+        git(clone, "checkout", "-q", "--detach", self.candidate)
+        before = self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(clone, sys.executable, "-c", "pass")
+        self.assert_refused(code, out, before, "candidate worktree", "does not belong")
+
+    def test_candidate_symlink_to_linked_worktree_resolves(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        link = os.path.join(self.dir, "candidate-link")
+        os.symlink(self.candidate_path, link)
+        self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(link, sys.executable, "-c", self.CHECK_OTHER)
+        self.assertEqual(code, 0, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["revision"], self.candidate)
+
+    def test_candidate_dirty_checkout_refused(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        with open(os.path.join(self.candidate_path, "dirty.txt"), "w") as handle:
             handle.write("dirty")
-        code, out = run(self.repo)
-        self.assertNotEqual(code, 0)
-        self.assertIn("dirty", out)
-        os.remove(os.path.join(self.repo, "dirty"))
-        other = self.make_other_repo()
-        code, out = run(other)
-        self.assertNotEqual(code, 0)
-        self.assertIn("does not belong", out)
-        self.assertEqual(self.plan_bytes(), before)
+        before = self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.candidate_path, sys.executable, "-c", "pass")
+        self.assert_refused(code, out, before, "candidate worktree", "dirty")
+
+    def test_candidate_task_stage_check_refused_with_check_id(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        task_check = {"id": "task-check", "kind": "command", "mandatory": True,
+                      "stage": "task", "criteria": ["AC1"],
+                      "command": [sys.executable, "-c", "pass"]}
+        before = self.write_plan_with([self.t1(run_checks=[task_check])],
+                                      candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.candidate_path, check_id="task-check")
+        self.assert_refused(code, out, before, "must be a candidate-stage check")
+
+    def test_candidate_empty_or_dash_value_refused_first(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        for value in ("", "   ", "-x"):
+            before = self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+            code, out = self.candidate_run(value, sys.executable, "-c", "pass")
+            self.assert_refused(code, out, before, "candidate worktree path")
+            self.assertNotIn("run `start`", out)
+
+    def test_candidate_failed_command_records_candidate_revision(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.candidate_path, sys.executable, "-c",
+                                       "import sys; print('boom'); sys.exit(3)")
+        self.assertEqual(code, 1, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["result"], "fail")
+        self.assertEqual(rec["exit_code"], 3)
+        self.assertEqual(rec["revision"], self.candidate)
+        self.assertEqual(rec["kind"], "cli-run")
+        self.assertIn("boom", rec["output_tail"])
+
+    def test_candidate_moved_makes_earlier_record_stale(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.candidate_path, sys.executable, "-c", self.CHECK_OTHER)
+        self.assertEqual(code, 0, out)
+        git(self.candidate_path, "commit", "-q", "--allow-empty", "-m", "moved")
+        moved = git(self.candidate_path, "rev-parse", "HEAD")
+        _, g = jc.load_plan(self.plan)
+        g["candidate_sha"] = moved
+        write_plan(self.dir, g)
+        task_now = g["tasks"][0]
+        self.assertEqual(jc.verification_errors(task_now, self.candidate, "candidate"), [])
+        errors = jc.verification_errors(task_now, moved, "candidate")
+        self.assertTrue(errors)
+        self.assertIn("old revision", " ".join(errors))
+        code, out = self.candidate_run(self.candidate_path, sys.executable, "-c", self.CHECK_OTHER)
+        self.assertEqual(code, 0, out)
+        _, g = jc.load_plan(self.plan)
+        self.assertEqual(jc.verification_errors(g["tasks"][0], moved, "candidate"), [])
+
+    def test_candidate_check_passes_only_on_combined_candidate(self):
+        check = {"id": "both", "kind": "command", "mandatory": True, "stage": "candidate",
+                 "criteria": ["AC1"],
+                 "command": [sys.executable, "-c",
+                             "import os; assert os.path.exists('a.txt') and os.path.exists('b.txt')"]}
+        self.tip = tip1 = self.commit_file(self.worktree, "a.txt", "a")
+        t2_path = os.path.join(self.dir, "wt-t2")
+        git(self.repo, "worktree", "add", "-q", "-b", "feat/t2", "--", t2_path, "main")
+        tip2 = self.commit_file(t2_path, "b.txt", "b")
+        cand_path = os.path.join(self.dir, "linked", "cand")
+        candidate = self.integrate(cand_path, "feat/t1", "feat/t2")
+        t2 = task("T2", status="in_progress", branch="feat/t2", base_sha=self.head,
+                  tip_sha=tip2, worktree=t2_path, run_checks=[check])
+        self.write_plan_with([self.t1(tip_sha=tip1, run_checks=[check]), t2],
+                             candidate_sha=candidate)
+        # Neither branch passes alone: each worktree holds only one of the halves.
+        for tid in ("T1", "T2"):
+            code, out = self.candidate_run(None, task_id=tid, check_id="both")
+            self.assertNotEqual(code, 0, out)
+        # The combined checkout passes, so the command ran there.
+        for tid in ("T1", "T2"):
+            code, out = self.candidate_run(cand_path, task_id=tid, check_id="both")
+            self.assertEqual(code, 0, out)
+        _, g = jc.load_plan(self.plan)
+        for t in g["tasks"]:
+            passes = [v["revision"] for v in t["verifications"] if v.get("result") == "pass"]
+            self.assertEqual(passes, [candidate])
+
+    def test_candidate_check_id_uses_policy_when_identical(self):
+        self.commit_policy(self.POLICY)
+        self.commit_task_work()
+        self.candidate_checkout()
+        self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.candidate_path, check_id="cand-other")
+        self.assertEqual(code, 0, out)
+        (rec,) = self.records()
+        self.assertEqual(rec["check_id"], "cand-other")
+        self.assertEqual(rec["revision"], self.candidate)
+        self.assertEqual(rec["policy_sha256"], jc._quality.policy_hash(self.POLICY))
+
+    def test_candidate_policy_mismatch_refused(self):
+        self.commit_policy(self.POLICY)
+        self.commit_task_work()
+        self.candidate_checkout()
+        # The repository working tree now holds a different policy than the candidate.
+        changed = dict(self.POLICY, checks=[dict(self.POLICY["checks"][0],
+                                                 command=[sys.executable, "-c", "pass"])])
+        with open(os.path.join(self.repo, ".jstack", "quality.json"), "w") as handle:
+            json.dump(changed, handle)
+        before = self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        code, out = self.candidate_run(self.candidate_path, check_id="cand-other")
+        self.assert_refused(code, out, before, "candidate worktree",
+                            "policy in candidate worktree differs from the repository policy")
 
     def make_other_repo(self):
         other = os.path.join(self.dir, "other-repo")

@@ -2075,18 +2075,22 @@ def start_guard_errors(graph, task, policy_hash=_UNSET):
     return errors
 
 
-def _candidate_tie_error(repo, task, candidate):
+def _candidate_tie_error(repo, task, candidate, require_tip=False):
     """Why candidate is not tied to this task, or None when it is tied.
 
     A candidate is tied only when it contains the recorded tip or the
     reviewed SHA as an ancestor and builds on the recorded base. An
     untied candidate can never substitute for tip containment or carry
-    verification to the landing.
+    verification to the landing. With require_tip, a recorded tip must
+    itself be a commit the candidate contains; a reviewed SHA cannot
+    stand in for it (run-verification --candidate-worktree needs this).
     """
     landed = task.get("landed") if isinstance(task.get("landed"), dict) else {}
     review = task.get("review") if isinstance(task.get("review"), dict) else {}
     anchors = []
     tip = _norm(landed.get("tip_sha") or task.get("tip_sha"))
+    if require_tip and tip and not (_is_commit(repo, tip) and _ancestor(repo, tip, candidate)):
+        return "candidate does not contain recorded tip %s as an ancestor" % tip
     if tip and _is_commit(repo, tip):
         anchors.append(("recorded tip %s" % tip, tip))
     reviewed = _norm(review.get("sha"))
@@ -2372,6 +2376,11 @@ def _run_verification_errors(args, task, repo, graph=None):
     env, secrets). Any error refuses before the command ever runs.
     """
     tid = task["id"]
+    candidate_worktree = getattr(args, "candidate_worktree", None)
+    if candidate_worktree is not None:
+        arg_error = _candidate_arg_error(candidate_worktree)
+        if arg_error:
+            return ["%s: %s" % (tid, arg_error)], None, None, None, None
     errors = []
     criteria = [p.strip() for p in (args.criteria or "").split(",") if p.strip()]
     if not criteria:
@@ -2402,55 +2411,65 @@ def _run_verification_errors(args, task, repo, graph=None):
         return errors, None, None, env, secrets
     if not repo:
         return ["%s: no git repo to resolve the task worktree against" % tid], None, None, env, secrets
-    candidate_worktree = getattr(args, "candidate_worktree", None)
     raw_worktree = candidate_worktree if candidate_worktree is not None else task.get("worktree")
     if not raw_worktree:
         errors.append("%s: no worktree recorded; run `start` for this task first" % tid)
         return errors, None, None, env, secrets
+    # Wording: candidate refusals always name the candidate worktree; the
+    # task-worktree refusals keep their existing text.
+    if candidate_worktree is not None:
+        recorded_label, plain_label = "candidate worktree", "candidate worktree"
+    else:
+        recorded_label, plain_label = "recorded worktree", "worktree"
     worktree = _resolve_worktree_path(repo, raw_worktree)
     if not worktree or not os.path.isdir(worktree):
-        errors.append("%s: recorded worktree %s does not exist" % (tid, raw_worktree))
+        errors.append("%s: %s %s does not exist" % (tid, recorded_label, raw_worktree))
         return errors, None, None, env, secrets
     top = run_git(worktree, "rev-parse", "--show-toplevel")
     if not top or top[0] != 0 or os.path.realpath(top[1].strip()) != worktree:
-        errors.append("%s: recorded worktree %s is not the top of its git worktree"
-                      % (tid, raw_worktree))
+        errors.append("%s: %s %s is not the top of its git worktree"
+                      % (tid, recorded_label, raw_worktree))
         return errors, None, None, env, secrets
     repo_common = _git_common_dir(repo)
     worktree_common = _git_common_dir(worktree)
     if not repo_common or not worktree_common or repo_common != worktree_common:
-        errors.append("%s: recorded worktree %s does not belong to repo %s "
+        errors.append("%s: %s %s does not belong to repo %s "
                       "(git common directories differ or are unreadable)"
-                      % (tid, raw_worktree, repo))
+                      % (tid, recorded_label, raw_worktree, repo))
         return errors, None, None, env, secrets
     head = _worktree_head(worktree)
     if not head:
-        errors.append("%s: worktree %s has no HEAD commit to verify" % (tid, raw_worktree))
+        errors.append("%s: %s %s has no HEAD commit to verify"
+                      % (tid, plain_label, raw_worktree))
         return errors, None, None, env, secrets
     if candidate_worktree is not None:
         candidate_sha = (graph or {}).get("candidate_sha")
         if not isinstance(candidate_sha, str) or not SHA_RE.fullmatch(candidate_sha):
-            return ["%s: candidate_sha must be a full 40-hex SHA" % tid], None, None, env, secrets
+            return ["%s: candidate worktree needs the graph candidate_sha to be a full "
+                    "40-hex SHA (it is %r)" % (tid, candidate_sha)], None, None, env, secrets
         if candidate_sha.lower() != head.lower():
-            return ["%s: candidate_sha does not match worktree HEAD" % tid], None, None, env, secrets
-        tie_error = _candidate_tie_error(repo, task, head)
+            return ["%s: candidate worktree HEAD %s does not match candidate_sha %s"
+                    % (tid, head, candidate_sha)], None, None, env, secrets
+        tie_error = _candidate_tie_error(repo, task, head, require_tip=True)
         if tie_error:
-            return ["%s: %s" % (tid, tie_error)], None, None, env, secrets
-        tip = _norm(task.get("tip_sha"))
-        if tip and (not _is_commit(repo, tip) or not _ancestor(repo, tip, head)):
-            return ["%s: candidate does not contain recorded tip %s" % (tid, tip)], None, None, env, secrets
+            return ["%s: candidate worktree HEAD %s is not tied to this task: %s"
+                    % (tid, head, tie_error)], None, None, env, secrets
     status = run_git(worktree, "status", "--porcelain")
     if not status or status[0] != 0:
-        errors.append("%s: could not check git status in worktree %s "
+        errors.append("%s: could not check git status in %s %s "
                       "(git status failed); refusing to run"
-                      % (tid, raw_worktree))
+                      % (tid, plain_label, raw_worktree))
         return errors, None, None, env, secrets
     if status[1].strip():
-        errors.append("%s: worktree %s is dirty (uncommitted changes); a verification "
+        errors.append("%s: %s %s is dirty (uncommitted changes); a verification "
                       "recorded at HEAD %s would not describe the code actually run"
-                      % (tid, raw_worktree, head))
+                      % (tid, plain_label, raw_worktree, head))
         return errors, None, None, env, secrets
     if check_id:
+        if candidate_worktree is not None:
+            policy_error = _candidate_policy_error(repo, worktree)
+            if policy_error:
+                return ["%s: %s" % (tid, policy_error)], None, None, env, secrets
         policy_argv, check_error = _check_command_argv(args.check_id, graph, task, worktree,
                                                       candidate_only=candidate_worktree is not None)
         if check_error:
@@ -2490,7 +2509,8 @@ def _check_command_argv(check_id, graph, task, worktree, candidate_only=False):
         return None, ("--check-id %s is not a command check of the quality policy or this "
                       "task's run-scoped checks" % check_id)
     if candidate_only and check.get("stage") != "candidate":
-        return None, "--check-id %s must be a candidate-stage check" % check_id
+        return None, ("in a candidate worktree, --check-id %s must be a candidate-stage check"
+                      % check_id)
     return list(check.get("command") or []), None
 
 
@@ -2593,6 +2613,39 @@ def _branch_ref_error(branch):
         if not part or part.startswith(".") or part.endswith(".lock"):
             return "--branch %r is not a valid branch name" % branch
     return None
+
+
+def _candidate_arg_error(raw):
+    """Refusals for the --candidate-worktree value itself, before anything else.
+
+    An empty value, or one argparse would read as a flag, is never a path.
+    None when the value is usable.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return "candidate worktree path must not be empty"
+    if raw.startswith("-"):
+        return "candidate worktree path must not start with '-'"
+    return None
+
+
+def _candidate_policy_error(repo, worktree):
+    """Refusal when the candidate checkout's quality policy differs from the
+    repository's (compared by policy hash, None when absent).
+
+    A check's evidence records the policy hash of the checkout that ran it,
+    and the gate reads the repository's policy. A differing policy could
+    only ever read as stale, so the run is refused before the command runs.
+    """
+    if _quality is None:
+        return None
+    candidate_hash = _quality.resolve_policy(worktree).get("hash")
+    repo_hash = _quality.resolve_policy(repo).get("hash")
+    if candidate_hash == repo_hash:
+        return None
+    return ("policy in candidate worktree differs from the repository policy "
+            "(candidate %s, repository %s); --check-id refused, nothing was run"
+            % (candidate_hash[:12] if candidate_hash else "absent",
+               repo_hash[:12] if repo_hash else "absent"))
 
 
 def _worktree_path_error(repo, raw):
@@ -3262,7 +3315,11 @@ def main(argv=None):
                                "machine lock and record its exit code, times and output hash")
     runv.add_argument("task")
     runv.add_argument("--candidate-worktree", default=None,
-                      help="existing clean worktree at the graph candidate SHA")
+                      help="run in an existing clean checkout of this repository at the graph "
+                           "candidate_sha instead of the task worktree; a relative PATH resolves "
+                           "from the repository root, not the current directory; with --check-id "
+                           "only candidate-stage checks are accepted, and a free command here is "
+                           "recorded as attestation-level evidence")
     runv.add_argument("--criteria", required=True, help="comma-separated criterion ids, e.g. AC1,AC2")
     runv.add_argument("--timeout", type=float, default=RUN_VERIFICATION_DEFAULT_TIMEOUT,
                       help="finite command timeout in seconds (default 600)")
