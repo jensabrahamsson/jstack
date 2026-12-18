@@ -184,13 +184,21 @@ trace and trust boundary.
 
 **Verify a combined candidate.** Use
 `run-verification TASK --candidate-worktree PATH --criteria AC1 --check-id ID`
-to run a candidate-stage command in an existing clean checkout of this
-repository. Relative paths resolve from the repository root. The checkout
-must be at the graph's full `candidate_sha` and include the task's work.
-Keep the builder's worktree assigned to the task. This option only selects
-the checkout for the verification run. The same locks, clean-tree checks
-and evidence recording apply. Without the option, verification continues
-to use the task worktree. See the [combined candidate example](examples/md-table/README.md#when-the-integration-commit-differs-from-the-task-tip).
+to run a command in an existing clean checkout of this repository. A
+relative PATH resolves from the repository root, as `start --worktree` does,
+not from the current directory. An empty value or one starting with `-` is
+refused. The checkout must be at the graph's full `candidate_sha` and include
+the task's work. Keep the builder's worktree assigned to the task. This option
+only selects the checkout for the verification run. The same locks, clean-tree
+checks and evidence recording apply. Without the option, verification continues
+to use the task worktree.
+
+With `--check-id`, the check must be candidate-stage, and the candidate
+checkout's quality policy must equal the repository's (a different policy is
+refused before anything runs). A free command (argv after `--`) is recorded as
+ordinary `cli-run` evidence at the candidate SHA. It satisfies the `verified`
+gate but is attestation-level, like any local record, and CI does not trust
+it. See the [combined candidate example](examples/md-table/README.md#when-the-integration-commit-differs-from-the-task-tip).
 
 **Review rounds.** `review_rounds` counts failed reviews cumulatively:
 each `record-review` with `fail` adds one, and a passing review does
