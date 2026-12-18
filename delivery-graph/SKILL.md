@@ -132,7 +132,7 @@ from the repo root).
 | `jstack quality answer Q1 --text T [--task T3]` | Record a binding preflight answer in the graph (`answered`, text, context hash, timestamp) under the plan lock. A conversational answer cannot override a mandatory policy rule |
 | `jstack quality add-run-check T3 --id ID --kind command\|review [--mandatory] [--stage task\|candidate] --criteria AC1 [--command 'argv ...' \| --skill name@version]` | Add a run-scoped quality check to the plan only. Never writes the policy file and never silently persists a preference as project policy |
 | `jstack quality record-review T3 --result-file F` | Record a structured review result (check_id, verdict, status, reviewed SHA, skill `name@version`, reviewer/runner, criteria, findings) as completed-review evidence, stamped with the policy hash/version. Malformed files record nothing; `fail` increments `review_rounds`; a declared/loaded/attempted skill is not a pass — only this completed result counts. Invoke the reviewer through the existing agent profiles |
-| `jstack quality gate [--task T] [--candidate SHA] [--base SHA] [--policy-base SHA] [--require-policy] [--rerun-commands] [--json]` | CI gate: exit 1 with machine-readable blockers when mandatory checks lack valid bound evidence (revision, policy hash, skill version, criteria). Works for changes made outside jstack. `--base` flags policy weakening against the trusted base policy; `--rerun-commands` reruns mandatory command checks instead of trusting records. Advisory failures are listed, not blocking |
+| `jstack quality gate [--ci] [--base SHA] [--evidence-dir DIR] [--task T] [--candidate SHA] [--policy-base SHA] [--require-policy] [--rerun-commands] [--json]` | Gate: exit 1 with machine-readable blockers when mandatory checks lack valid bound evidence. `--ci` (implied by `--json` when `$CI` is set) needs `--base`, trusts only the base policy, the real BASE..HEAD diff, commands it reruns itself and review evidence from `--evidence-dir` (outside the work tree; exit 2 otherwise); plan-recorded evidence is ignored. Non-CI mode keeps the plan-based flow and `--rerun-commands`. Works for changes made outside jstack. `jstack quality bind-evidence` writes a reviewer result bound to base/HEAD/policy/sources into the evidence dir Advisory failures are listed, not blocking |
 | `jstack record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
 | `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
 | `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); 1.0 ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. Install refuses (writing nothing, `--dry-run` included) when `--until` is past the graph mandate's end or the mandate object is invalid; the refusal names heartbeat end and mandate end separately. See delegated-autonomy, Heartbeats |
@@ -163,8 +163,9 @@ evidence must be a completed structured result recorded with
 `quality record-review` (declared/loaded/attempted skills never count),
 and `review -> integrated`, `integrated -> verified` and `done` re-check
 that evidence against revision, policy hash, skill version and criteria.
-`quality gate` is the CI form (exit 1, `--json` blockers, `--base`
-weakening detection, optional `--rerun-commands`); a combined candidate
+`quality gate --ci --base B --evidence-dir D` is the CI form (exit 1
+blockers, 2 usage; only base policy, real diff, reruns and a trusted
+evidence dir are trusted); a combined candidate
 can fail there even when each branch passed. Run-scoped additions made
 with `quality add-run-check` live in the plan only, never in the policy
 file. See `reference/quality-checks-design.md` for the existing-path

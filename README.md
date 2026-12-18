@@ -396,12 +396,12 @@ first dispatch, runs mandatory deterministic checks through
 from independent reviewers (`quality record-review` — a declared skill
 is never a pass), and enforces bound evidence (revision, policy hash,
 skill version, criteria) at review, integration, candidate and landing
-transitions. `jstack quality gate` is the CI form: exit 1 with
-machine-readable blockers, `--base` detection of policy weakening, and
-optional `--rerun-commands`. Projects without a policy behave exactly
-as before. CI must rerun deterministic commands itself and repository
-settings must require the gate on the protected branch; see the schema
-doc for the trust boundary.
+transitions. `jstack quality gate --ci --base B --evidence-dir D` is the
+CI form: it trusts only the base policy, the real diff, commands it
+reruns and review evidence from a store the PR cannot write. Projects
+without a policy behave exactly as before. Repository settings must
+require the gate and protect the policy and workflows; see the design
+note for the trust boundary and required settings.
 
 ## Works well with
 

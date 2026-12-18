@@ -16,19 +16,33 @@ deterministic reviewer with no AI provider: it fails with a blocking AC3
 finding when the diff introduces a second parser.
 
 Walkthrough (run in a copy of this directory inside a git repository;
-real output is in the handoff report):
+`BASE` is the commit holding the example, `J` is `jstack --plan PLAN.md`):
 
-1. `jstack --plan PLAN.md quality preflight` — Q1 blocks only T2; T3 can
-   proceed; T1 is planning-only. Answer with
-   `jstack --plan PLAN.md quality answer Q1 --text "change only the column separators"`.
-2. `jstack --plan PLAN.md quality gate` — fails: mandatory evidence is
-   missing. A declared skill alone (`run register --skill compat-review`)
-   still fails the gate; only a completed structured review counts.
-3. Introduce `src/parser2.py`: `parser-tests` still passes, but
-   `python3 fake_reviewer.py ...` returns verdict `fail` (blocking AC3).
-   Record it with `jstack quality record-review T2 --result-file R.json`;
-   the gate stays blocked and the finding feeds `record-attempt`.
-4. Remove the second parser, re-run `run-verification --check-id
-   parser-tests`, record a passing fake review at the new SHA, and the
-   gate passes at the candidate revision.
-5. CI: `jstack quality gate --base <base-sha> --rerun-commands --json`.
+1. `J quality preflight` — Q1 blocks only T2; T3 can proceed; T1 is
+   planning-only. Answer with
+   `J quality answer Q1 --text "change only the column separators"`.
+2. `J quality gate` — fails: mandatory evidence is missing for T2
+   (`parser-tests`, `compat-review`, `candidate-tests`) and an advisory
+   notes the policy is read from the work tree, not a trusted base. A
+   declared skill alone (`run register --skill compat-review`) still
+   fails; only a completed structured review with a finished run counts.
+3. Introduce `src/parser2.py` and commit: `parser-tests` still passes,
+   but a reviewer run (`J run register --task T2 --role reviewer --vendor
+   local --model fake --base BASE --worktree . --branch main --skill
+   compat-review`, then `J run finish RUN_ID --exit-code 0`) of
+   `python3 fake_reviewer.py --repo . --base BASE --head HEAD --run-id
+   RUN_ID --out R.json` returns verdict `fail` (blocking AC3). Record it
+   with `J quality record-review T2 --result-file R.json`; the gate says
+   `review for compat-review failed` and the finding feeds
+   `record-attempt`.
+4. Remove the second parser, commit, record a passing fake review for
+   the new HEAD (new run id), and run `run-verification --check-id
+   parser-tests` for the deterministic evidence.
+5. CI (trusted; nothing recorded in the plan counts). The reviewer job
+   writes bound evidence outside the checkout, then the gate reruns the
+   commands and reads only that directory:
+   `jstack quality bind-evidence --result-file R.json --base BASE --out-dir /ci/evidence`
+   then
+   `jstack quality gate --ci --base BASE --evidence-dir /ci/evidence --json`
+   (exit 0 with `rerun` results for `parser-tests` and `candidate-tests`;
+   exit 2 without `--base`; exit 1 if the evidence is missing or stale).

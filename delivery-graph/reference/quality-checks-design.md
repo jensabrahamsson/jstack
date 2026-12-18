@@ -119,22 +119,32 @@ never re-asks unless the policy/task inputs materially changed.
 ### Enforcement
 
 - `start` guards: unanswered required questions already block via
-  `blocked_by`; quality adds refusals for an invalid `authorized_scope`
-  and, when a policy is in force, a planning-only task whose diff leaves
-  planning paths (see gate). Independent tasks are unaffected.
+  `blocked_by` (an answer whose bound task inputs changed is stale and
+  counts as unanswered); quality adds a refusal for an invalid
+  `authorized_scope`. Planning-only scope is **not** enforced at `start`
+  (there is no diff yet): it is enforced when evidence is evaluated, that
+  is at `integrated` and later transitions and in the gate, where a task
+  or PR whose diff leaves the planning paths is blocked. A plan
+  `authorized_scope` can only narrow the policy's scope, never widen it.
+  Independent tasks are unaffected.
 - Dispatch output lists the applicable checks per task (builder brief
   lines) so requirements and constraints travel with the brief.
 - Deterministic checks run through the existing `run-verification`
   (now stamping `check_id` and the policy hash). Mandatory command
   evidence must be `cli-run`, passing, at the reviewed/candidate
   revision, covering the check's criteria, bound to the current policy
-  hash. Attested records do not satisfy a mandatory check locally; CI
-  reruns the command instead of trusting any record.
+  hash and the sha256 of every `sources` file. Attested records do not
+  satisfy a mandatory check locally; CI reruns the command instead of
+  trusting any record. Which checks apply to a task is decided by
+  matching `applies_to.globs` against the task's actual diff
+  (`base_sha..` reviewed revision), not its declared `scope`.
 - Independent reviews run through existing agent profiles (coordinator
   invokes; jstack compiles and refuses). Results are recorded with
   `jstack quality record-review TASK --result-file F`: a structured JSON
   result (verdict, findings with criterion + severity, reviewed SHA,
-  skill+version, run id, reviewer/runner). Malformed files are refused
+  skill+version, run id, reviewer/runner). The run id must name a
+  completed run in the run registry, and the record is bound to the
+  policy hash and the sources hashes. Malformed files are refused
   (nothing recorded, gate stays blocked); `fail`/`timeout` results are
   recorded as non-pass evidence feeding the bounded repair loop
   (`record-attempt`), and checks re-run after corrections.
@@ -148,25 +158,61 @@ never re-asks unless the policy/task inputs materially changed.
 
 ### CI gate and trust boundary
 
-`jstack quality gate [--candidate SHA] [--task T] [--json]
-[--require-policy] [--policy-base SHA] [--rerun-commands]` exits 1 with
-machine-readable blockers when mandatory checks are unmet, and works on
-changes made outside jstack (missing evidence is a blocker, not a pass).
-Structural weakening is detected: a head policy that drops or downgrades
-a mandatory check present at `--policy-base` is itself a blocker.
+Core principle: in CI nothing the change itself can write is trusted. A
+pull request controls `PLAN.md`, every verification and review recorded
+in it, `.jstack/quality.json` at HEAD and any result file in the checkout.
 
-Trust boundary: CI can verify that a recorded review *claims* a
-revision, skill version, runner and verdict, and that deterministic
-commands pass when CI reruns them. CI cannot prove an AI reviewer
-actually read the diff or was independent/uncompromised. Therefore:
-(1) CI must rerun mandatory deterministic commands itself
-(`--rerun-commands` or its own step) and treat recorded AI reviews as
-evidence-to-inspect, not proof; (2) repository settings must require the
-gate check to pass on the protected branch and forbid bypass/force-push
-so a pull request cannot merge without it; (3) privileged credentials
-must stay out of jobs that execute untrusted code (untrusted diffs run
-with no secrets; review/verification identities are separate). Details
-in the schema doc and README.
+`jstack quality gate --ci --base BASE --evidence-dir DIR [--json]
+[--require-policy]` (CI mode is also implied by `--json` when `$CI` is
+set) trusts only:
+
+- the **base revision's policy** (`--base` is mandatory; without it the
+  gate exits 2 with a machine-readable error). The head policy is only
+  compared against it: dropping, downgrading or changing a mandatory
+  check (kind, stage, command, skill, runner, `applies_to`, covered
+  criteria), widening authorization or `planning_paths`, turning
+  `required` off or dropping a source is itself a blocker;
+- the **real diff** `BASE..HEAD`. Checks are selected from the changed
+  paths, independent of plan tasks; an empty or missing task list never
+  means "nothing applies", and changes made outside jstack are covered.
+  Plan task ids cannot narrow a check. Authorization is the policy
+  ceiling (plan `authorized_scope` is ignored);
+- **commands CI reruns itself**: every applicable mandatory command check
+  is rerun at the checked-out HEAD; plan-recorded command evidence is
+  ignored. `--candidate` must equal HEAD or the gate exits 2;
+- **review results from `--evidence-dir`**, a directory the PR cannot
+  write (it must resolve outside the checked-out work tree, otherwise
+  exit 2), filled by a trusted reviewer job through `jstack quality
+  bind-evidence --result-file F --base BASE --out-dir DIR`. Each result
+  must bind the reviewed SHA == HEAD, the base SHA, the base policy
+  sha256, the skill name+version, the covered criteria, a runner
+  identity (within the check's `runner`/`runners`), a `run_id`, and the
+  sha256 of every policy `sources` file at HEAD. Any mismatch is stale
+  and a blocker. A review recorded only in the plan is reported as
+  "untrusted (plan-recorded)" and never satisfies a mandatory review.
+
+The gate also validates the plan graph and blocks on errors. Non-CI
+`gate` keeps the plan-based flow for local use (candidate defaults to
+HEAD) and warns that a policy read from the work tree is not trusted
+unless `--base` is given.
+
+What cannot be proven: that an AI reviewer actually read the diff or was
+independent. The evidence store narrows this to "a trusted job claimed
+it, bound to this exact revision, policy and requirements".
+
+Required repository setup (otherwise the gate is advisory):
+
+1. The gate job is a **required status check** on the protected branch;
+   no bypass, no force-push.
+2. `.jstack/quality.json`, the workflow files and the jstack copy the job
+   runs are protected by **CODEOWNERS / owner review**.
+3. The job runs the **jstack and policy from the protected base**, not
+   from the PR checkout, with the PR checked out only as the tree under
+   test at HEAD (use `--base` for the policy).
+4. The **evidence dir** is produced by a trusted job (for example a CI
+   artifact from the reviewer job) and mounted outside the work tree.
+5. **No secrets** reach PR-triggered jobs that run untrusted code;
+   reviewer/verification identities are separate from merge credentials.
 
 ## 3. Commands added
 
@@ -177,7 +223,8 @@ in the schema doc and README.
 | `quality answer QID --text T` | Bind an answer to run/task (plan write) |
 | `quality add-run-check TASK ...` | Run-scoped check in the graph only |
 | `quality record-review TASK --result-file F` | Record a structured review result |
-| `quality gate` | CI-compatible pass/fail with JSON option |
+| `quality gate` | Local pass/fail, or `--ci --base B --evidence-dir D` trusted CI gate (exit 1 blockers, 2 usage) |
+| `quality bind-evidence` | Trusted reviewer job: bind a result to base/HEAD/policy/sources into the evidence dir |
 | `run-verification --check-id ID` | Stamp policy check binding on cli-run evidence |
 
 Core stays provider-independent: reviewers are reached only through the

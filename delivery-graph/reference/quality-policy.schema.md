@@ -30,19 +30,22 @@ approval is never inferred from them.
 `authorization`: `default_scope` (`planning`|`tests`|`implementation`),
 `tasks` (map of task id to scope), `planning_paths` (globs a planning-only
 task may change; default `["*.md", "**/*.md", "docs/**"]`). A task's own
-`authorized_scope` field overrides the policy. Planning-only tasks are
-blocked at their review gate when the diff leaves planning paths;
-independent tasks are unaffected.
+`authorized_scope` can only narrow the policy's scope, never widen it
+(the policy is the ceiling). Planning-only tasks are blocked when
+evidence is evaluated (`integrated` and later, and the gate) if the diff
+leaves planning paths; `start` does not enforce it. Independent tasks
+are unaffected.
 
 `checks[]`: each has `id`, `kind` (`command`|`review`), `mandatory` (bool),
 `stage` (`task`|`candidate`), `criteria` (non-empty list), optional
-`applies_to` (`tasks` list and/or `globs` matched against task scope;
-absent applies to every task), optional `timeout_seconds`.
+`applies_to` (`tasks` list and/or `globs` matched against the actual
+changed paths; in CI a `tasks` selector cannot narrow a check; absent
+applies to every task), optional `timeout_seconds`.
 
 - Command checks carry `command`: an argv list (never a shell string).
   Evidence is a `cli-run` verification stamped with `check_id` via
   `run-verification --check-id ID`. Attested records never satisfy a
-  mandatory command check; CI reruns with `quality gate --rerun-commands`.
+  mandatory command check; CI always reruns commands itself (`quality gate --ci`).
 - Review checks carry `skill`: `name@version`, and optional `runner` /
   `runners` allowlist. Evidence is a structured result recorded with
   `quality record-review` (see below). A declared skill (`run register
@@ -84,20 +87,20 @@ is stale and rejected. Advisory failures are reported, never blocking.
 
 ## CI gate and trust boundary
 
-`jstack quality gate [--candidate SHA] [--base SHA] [--policy-base SHA]
-[--require-policy] [--rerun-commands] [--json]` exits 1 with
-machine-readable blockers when mandatory checks are unmet, including for
-changes made outside jstack (missing evidence is a blocker).
-`--base` compares the head policy against the trusted base policy:
-removing, downgrading, or changing a mandatory check is itself a blocker.
-
-What CI can verify: evidence claims (revision, skill/policy versions,
-criteria, runner) and, with `--rerun-commands`, that deterministic
-commands pass now. What CI cannot verify about an AI review: that the
-reviewer actually read the diff, was independent, or was not compromised.
-Therefore CI must rerun mandatory deterministic commands itself, and
-repository settings must: require the gate check on the protected
-branch, block merge without a passing result, and forbid bypasses and
-force-pushes that skip it. Keep privileged credentials out of jobs that
-execute untrusted diffs; verification/review identities stay separate
-from merge credentials.
+`jstack quality gate --ci --base BASE --evidence-dir DIR [--json]
+[--require-policy]` exits 1 with machine-readable blockers when
+mandatory checks are unmet and 2 on a usage error (no `--base`,
+`--candidate` not HEAD, evidence dir inside the work tree). CI mode is
+implied by `--json` when `$CI` is set. It trusts only the base revision's
+policy, the real `BASE..HEAD` diff (checks are selected from changed
+paths, never from plan tasks), commands it reruns itself, and review
+results in `DIR` that bind reviewed SHA == HEAD, base SHA, base policy
+hash, skill, runner, run id and the hashes of the policy `sources` files
+(write them with `jstack quality bind-evidence`). Everything recorded in
+the plan is ignored; a plan-only review is reported "untrusted
+(plan-recorded)". Head-policy weakening versus the base (checks,
+authorization, `required`, `sources`) is a blocker. See
+`quality-checks-design.md` for the trust boundary and the required
+repository settings (required status check, CODEOWNERS on
+`.jstack/quality.json` and workflows, jstack and policy run from the
+protected base, trusted evidence job, no secrets to untrusted jobs).
