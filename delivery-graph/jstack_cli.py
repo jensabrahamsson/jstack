@@ -3233,8 +3233,9 @@ def main(argv=None):
     reg_p.add_argument("--effort", default=None); reg_p.add_argument("--attempt", type=int, default=1)
     reg_p.add_argument("--worktree", default=None); reg_p.add_argument("--branch", default=None)
     reg_p.add_argument("--base", default=None, help="full 40-hex base SHA (default: the task's recorded base)")
+    reg_p.add_argument("--head", default=None, help="full 40-hex SHA a reviewer run reviews (required by quality record-review)")
     reg_p.add_argument("--brief", default=None, help="brief file to hash for the record")
-    reg_p.add_argument("--skill", action="append", default=[], help="declared skill name (repeatable)")
+    reg_p.add_argument("--skill", action="append", default=[], help="declared skill name or name@version (repeatable)")
     reg_p.add_argument("--context-file", action="append", default=[],
                        help="declared context file to hash (repeatable)")
     reg_p.add_argument("--pid", type=int, default=None); reg_p.add_argument("--profile", default=None)
