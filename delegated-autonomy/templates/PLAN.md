@@ -51,7 +51,7 @@ Start a task with `jstack start <task> --branch B --base SHA --worktree PATH`
 already has commits on top of the base).
 A task may set its own `integration_branch` (a non-empty string; omit it
 to inherit); it overrides the graph value.
-Record evidence with `jstack record-review|record-verification|record-attempt|set-tip`
+Record evidence with `jstack record-review|record-verification|run-verification|record-attempt|set-tip`
 (full 40-hex SHAs; locked atomic writes) instead of hand-editing the block.
 Keep one block per plan file. `verifications[].criteria` lists the
 acceptance-criteria IDs that check proves, at that exact `revision`.

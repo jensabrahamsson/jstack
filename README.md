@@ -117,7 +117,7 @@ You course-correct now and then. That's the job.
 
 **Durable heartbeats.** `jstack heartbeat install` writes a launchd job
 (macOS) or systemd user timer (Linux) that runs a headless agent (`claude`,
-`codex` or `agy`) on an interval. In 1.0 a tick only observes and records:
+`codex` or `agy`) on an interval. A tick only observes and records:
 it appends to the log (never the plan) and cannot commit, test, build, merge or
 deploy. It never overlaps a previous tick or a live coordinator session,
 and it uninstalls itself after `--until`. It runs a pinned copy of the
@@ -265,8 +265,9 @@ overwritten, and `--dry-run` shows what would be written):
 ```bash
 cd your-repo
 ~/jstack/delivery-graph/jstack --plan ops/PLAN.md init \
-  --until 2026-12-23T23:59:00+01:00 --delivery-boundary "merged to local main" \
-  [--heartbeat 30m --caffeinate]
+  --until 2026-12-23T23:59:00+01:00 --delivery-boundary "merged to local main"
+# optional: also install the durable heartbeat until --until
+# (add --heartbeat 30m --caffeinate to the command above)
 echo ops/ >> .gitignore   # plans and logs stay out of the code history
 ```
 
@@ -288,6 +289,37 @@ the repo root with `sh run_tests.sh` (no dependencies).
 
 **Versioning.** jstack follows [semver](https://semver.org); this is 1.1.0.
 See [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## Cockpit
+
+The cockpit is a read-only page for a project's delivery graph, tasks,
+agents, gates, quota and mandate. It is served on loopback (`127.0.0.1`)
+only, never takes the plan lock and never writes the plan.
+
+```bash
+J=~/jstack/delivery-graph/jstack   # the real executable, not a bare `jstack`
+cd your-repo
+$J --plan ops/PLAN.md cockpit --open       # this project: reuse or start, open the browser, print the URL, exit
+$J --plan ops/PLAN.md cockpit --open --poll-seconds 300   # slower refresh for occasional monitoring (default 120 s)
+$J --plan ops/PLAN.md project register     # once per project, so it appears in the overview
+$J cockpit --all --open                    # "Show all projects": one overview of every registered project
+$J --plan ops/PLAN.md cockpit --html cockpit.html   # static snapshot file: no server, no polling
+$J cockpit --stop                          # stop the detached servers recorded in the state file
+```
+
+- In an agent session, "Show Cockpit" means the first command above and
+  "Show all projects" the `--all --open` one. The agent gives you the URL.
+- `--open` reuses a running cockpit only when its `/healthz` identity proves
+  it serves that project or the overview. Otherwise it starts a detached
+  server on port 7654 or, when another service holds that port, a free one.
+- Detached mode (`--open` and `--stop`) is POSIX-only (macOS and Linux). On
+  Windows, run `$J --plan ops/PLAN.md cockpit` in the foreground instead.
+- State lives in `~/.local/share/jstack/`: `cockpit.json` (pid and port),
+  `cockpit.lock` and `cockpit-server.log`. Set `JSTACK_COCKPIT_STATE_DIR` to
+  move it.
+- Details and limits: [delivery-graph/SKILL.md](delivery-graph/SKILL.md), section Cockpit.
 
 ---
 
@@ -315,8 +347,11 @@ below coexist without contradicting each other:
   temporary HOME and a PATH that contains no host binary). Its only
   machine-wide state is the vendor-neutral `~/.local/share/jstack/`
   directory (projects registry, machine lock, heartbeat records) and
-  `<git-common-dir>/jstack/` for runs and messages; it never reads or
-  writes a host's own configuration directory. Vendor names appear in
+  `<git-common-dir>/jstack/` for runs and messages. jstack itself never
+  reads or writes a host's own configuration directory. One indirect case:
+  the cockpit's quota probes run `muse usage --json` and `agy usage --json`
+  when those binaries exist, and the vendor tool may keep its own state
+  (agy created `~/.gemini` on its first run). Vendor names appear in
   core modules only as data (a run record's `vendor` label), never as
   a path or a behavioural assumption.
 - **A host plugin** (later tasks) is a thin per-host package that

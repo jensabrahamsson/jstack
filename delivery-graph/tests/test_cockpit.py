@@ -1852,7 +1852,7 @@ class TestPollIntervalAndOpen(CockpitCase):
             {"service": "something-else"}, plan_path=plan))
         self.assertIsNone(cockpit.reuse_suffix(None, plan_path=plan))
 
-    def test_healthz_identity_json_via_handler(self):
+    def test_healthz_serves_identity_json(self):
         handler_cls = cockpit.make_handler(
             lambda refresh=False: {"v": 1},
             identity_fn=lambda: self._identity(
@@ -1883,6 +1883,28 @@ class TestPollIntervalAndOpen(CockpitCase):
         self.assertEqual(result["pid"], 4242)
         self.assertEqual(result["poll_seconds"], 120)  # server's own
         self.assertEqual(spawns, [])
+
+    def test_reuse_note_only_when_poll_is_requested(self):
+        plan = write_plan(self.tmp, make_graph(task("T1")))
+        ident = self._identity(plan_path=os.path.realpath(plan),
+                               poll_seconds=120)
+
+        def fake_spawn(**kw):
+            raise AssertionError("must not spawn when reusing")
+
+        def run(poll):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = cockpit.ensure_cockpit_open(
+                    plan_path=plan, home=self.home,
+                    fetch_fn=lambda port: ident if port == 7654 else None,
+                    spawn_fn=fake_spawn, poll_seconds=poll)
+            self.assertTrue(result["reused"])
+            return out.getvalue()
+
+        self.assertEqual(run(None), "")  # not asked: no note
+        self.assertIn("polls every 120 s", run(300))  # asked, differs
+        self.assertEqual(run(120), "")  # asked, equal: no note
 
     def test_ensure_spawns_once_then_reuses(self):
         plan = write_plan(self.tmp, make_graph(task("T1")))
