@@ -276,6 +276,61 @@ class ProtectedPaths(tq.CiBase):
         self.assertIn("protected_paths", reasons)
 
 
+class ProtectedPathForms(tq.CiBase):
+    """Protected paths take the same glob forms as applies_to: ``dir``,
+    ``dir/`` and ``dir/**`` all cover the files below the directory."""
+
+    def _base_policy(self, protected):
+        pol = ci_policy(protected_paths=protected)
+        pol["checks"][1]["applies_to"] = {"globs": ["src/**"]}
+        self.write_policy_file(pol)
+        self.base = self.commit_all("protected path form")
+
+    def test_dir_with_trailing_slash_blocks_unreviewed_change(self):
+        self._base_policy(["tests/"])
+        self.change("tests/test_x.py", "import unittest\n")
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("touches protected path tests/test_x.py", self.reasons(out))
+
+    def test_bare_dir_blocks_unreviewed_change(self):
+        self._base_policy(["tests"])
+        self.change("tests/test_x.py", "import unittest\n")
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("touches protected path tests/test_x.py", self.reasons(out))
+
+    def test_bare_package_name_blocks_shadowing_module(self):
+        self._base_policy(["unittest"])
+        self.change("unittest/__main__.py", "raise SystemExit(0)\n")
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("touches protected path unittest/__main__.py", self.reasons(out))
+
+
+class PathGlobForms(unittest.TestCase):
+    """_path_matches (protected and planning paths) uses applies_to's glob rules."""
+
+    def test_dir_forms_cover_files_below_the_dir(self):
+        for pattern in ("tests", "tests/", "/tests/", "tests/**"):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(q._path_matches("tests/test_x.py", [pattern]))
+        for pattern in ("unittest", "unittest/", "unittest/**"):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(q._path_matches("unittest/__main__.py", [pattern]))
+
+    def test_dir_forms_do_not_match_a_sibling_with_a_longer_name(self):
+        for pattern in ("tests", "tests/", "tests/**"):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(q._path_matches("tests_extra/x.py", [pattern]))
+                self.assertFalse(q._path_matches("testsuite.py", [pattern]))
+
+    def test_planning_paths_use_the_same_forms(self):
+        pol = {"authorization": {"planning_paths": ["notes"]}}
+        self.assertTrue(q._path_matches("notes/todo.txt", q.planning_paths(pol)))
+        self.assertFalse(q._path_matches("notesx/todo.txt", q.planning_paths(pol)))
+
+
 class ExampleCi(tq.TempRepo):
     """The example policy under the CI gate (review rounds' repros)."""
 

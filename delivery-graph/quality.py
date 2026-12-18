@@ -516,12 +516,9 @@ def planning_paths(policy):
 
 
 def _path_matches(path, patterns):
-    for pattern in patterns:
-        if fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(path, pattern.lstrip("/")):
-            return True
-        if pattern.endswith("/**") and path.startswith(pattern[:-3] + "/"):
-            return True
-    return False
+    """Protected and planning paths: the same glob forms as applies_to
+    (``dir``, ``dir/`` and ``dir/**`` all cover the files below ``dir``)."""
+    return any(_glob_match(path, pattern) for pattern in patterns)
 
 
 # ----------------------------------------------------------------------
