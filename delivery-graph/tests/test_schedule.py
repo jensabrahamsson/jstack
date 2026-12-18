@@ -59,7 +59,7 @@ class Next(tq.TempRepo):
         return {a["kind"]: a for e in data["tasks"] if e["task"] == tid for a in e["actions"]}
 
     def evidence(self):
-        return (with_sources(cli_run("unit", SHA_A, self.pol), self.repo, self.pol),
+        return (with_sources(cli_run("unit", SHA_A, self.pol), self.repo, self.pol, SHA_A),
                 with_sources(review_rec("rev", SHA_A, self.pol), self.repo, self.pol))
 
     def test_missing_command_and_review(self):
