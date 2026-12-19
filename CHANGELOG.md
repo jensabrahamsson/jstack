@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.0-rc5 - 2026-12-19
+
+Release candidate. Optional `readiness[].required_checks` binds readiness to mandatory strict candidate commands and the rules they must cover; CI requires exactly one result per selected mandatory command (missing, repeated, unknown or inconsistent results are rejected); optional `result.bind_run` passes a fresh `JSTACK_INVOCATION` that the report must echo, so replayed output from an earlier run is rejected. Also includes commit-object and checkout checks, duplicate JSON key rejection and consistent task readiness when required policy is missing. Details in `delivery-graph/reference/quality-policy.schema.md`.
+
 ## 2.0.0-rc4 - 2026-12-18
 
 Release candidate. Quality guards after rc3: strict JSON command results (exact PASS verdict, no blockers, explicit required assessments), the latest task run counts for strict checks, exact-path tests-only scopes, CI reads committed policies directly, and a warning when no policy is configured (`--require-policy` blocks). Details in `delivery-graph/reference/quality-policy.schema.md`.

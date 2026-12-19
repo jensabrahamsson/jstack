@@ -2,7 +2,7 @@
 
 **Coordinate coding agents in the tools you already use.**
 
-jstack 2.0.0-rc4 keeps requirements, task dependencies and verification
+jstack 2.0.0-rc5 keeps requirements, task dependencies and verification
 evidence in a Git project. Use a single task for a small fix. For parallel
 work, give each builder a separate worktree, review its exact revision
 and test the combined candidate once. Open Cockpit to see who is running,
@@ -70,7 +70,7 @@ existing plan, use the following read-only commands.
 
 `quality next` returns 1 while actions remain and 2 for a usage or plan
 error. A quiet schedule alone grants no permission to land or deploy.
-See the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc4.md) test plans.
+See the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc3.md) test plans.
 
 ---
 
@@ -344,7 +344,7 @@ add `~/jstack/delivery-graph` to `PATH`), and `openai-usage` needs Python
 3.9 or later; both use only the Python standard library. Run all tests from
 the repo root with `sh run_tests.sh` (no dependencies).
 
-**Versioning.** jstack follows [semver](https://semver.org); this is 2.0.0-rc4 (release candidate).
+**Versioning.** jstack follows [semver](https://semver.org); this is 2.0.0-rc5 (release candidate).
 See [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -442,7 +442,7 @@ Every host starts and versions the core the same way, whatever the
 host:
 
 ```bash
-python3 delivery-graph/jstack --version        # jstack 2.0.0-rc4
+python3 delivery-graph/jstack --version        # jstack 2.0.0-rc5
 python3 delivery-graph/jstack version          # core version, then every surface
 python3 delivery-graph/jstack version --json   # machine-readable capabilities
 python3 delivery-graph/jstack_cli.py --plan PLAN.md mcp   # read-only MCP over stdio
@@ -456,15 +456,15 @@ its own version, and whether it is core or a vendor adapter.
 
 | Surface | Owner module | Version | Core or adapter |
 |---|---|---|---|
-| cli | jstack_cli.py | 2.0.0-rc4 | core |
+| cli | jstack_cli.py | 2.0.0-rc5 | core |
 | graph | jstack_cli.py | 1 | core |
 | run registry | runs.py | 1 | core |
 | projects registry | projects.py | 1 | core |
 | message queue | messages.py | 1 | core |
 | machine lock | machinelock.py | 1 | core |
-| cockpit | cockpit.py | 2.0.0-rc4 | core |
+| cockpit | cockpit.py | 2.0.0-rc5 | core |
 | quality policy | quality.py | 1 | core |
-| mcp server | mcp_server.py | 2.0.0-rc4 | core |
+| mcp server | mcp_server.py | 2.0.0-rc5 | core |
 | mcp protocol | mcp_server.py | 2024-11-05 | core |
 | agent profiles | agents.py | unversioned | adapter |
 | heartbeat | heartbeat.py | unversioned | adapter |
