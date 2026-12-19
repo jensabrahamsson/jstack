@@ -1,0 +1,81 @@
+---
+import Mark from './Mark.astro';
+const rows = [
+  ['Typical duration', 'A session you attend', 'A task you hand off', 'A multi-day window with a written mandate'],
+  ['Where the work runs', 'Your machine, in view', 'Provider-hosted environment', 'Your machine and Git repository'],
+  ['Parallel work', 'Usually one session at a time; more means juggling them yourself', 'Often one sandbox per task; dependencies between tasks are up to you', 'Isolated worktrees from a dependency graph'],
+  ['Independent review', 'Only if you ask a second model yourself', 'Varies by service; often the same model that wrote the code', 'Review by a different model, bound to the exact SHA'],
+  ['Hosted service required', 'Depends on the tool', 'Yes', 'No. Python 3.10+ and Git'],
+  ['Costs', 'Model or subscription', 'Provider pricing', 'Model and subscription costs are separate; J-stack is MIT'],
+];
+const heads = ['Interactive agents', 'Cloud background agents', 'J-stack'];
+---
+<style>
+  .tablepanel { overflow: hidden; }
+  table { table-layout: fixed; }
+  col.k { width: 19%; } col.j { width: 31%; }
+  thead th { padding-block: 1.1rem; vertical-align: middle; background: var(--surface-2); }
+  /* The J-stack column: a quiet mint tint, the way Cockpit tints an active agent. */
+  .j { background: color-mix(in srgb, var(--mint) 7%, var(--surface)); border-left: 1px solid color-mix(in srgb, var(--mint) 28%, var(--line)); }
+  thead th.j { background: color-mix(in srgb, var(--mint) 11%, var(--surface)); color: var(--mint); }
+  thead th.j span { display: inline-flex; align-items: center; gap: .5rem; font: 650 1rem/1 var(--sans); letter-spacing: -.04em; text-transform: none; color: var(--ink); }
+  thead th.j :global(svg) { color: var(--mint); }
+  tbody td.j { color: var(--ink); }
+  tbody tr:hover > :not(.j) { background: var(--surface-2); }
+  .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); margin-top: var(--gap); }
+  .pair h3 { display: flex; align-items: center; gap: .6rem; margin-bottom: 1rem; }
+  .pair h3 i { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); }
+  .pair .no h3 i { background: var(--past); }
+  .pair .card { padding: clamp(1.25rem, 2.4vw, 1.9rem); }
+  @media (max-width: 700px) {
+    .pair { grid-template-columns: minmax(0, 1fr); }
+    /* The table reflows into one block per row, so the J-stack answer is never off-screen. */
+    table { min-width: 0; table-layout: auto; display: block; }
+    colgroup { display: none; }
+    thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    tbody, tr, tbody th, td { display: block; }
+    tbody tr { border-bottom: 1px solid var(--line); }
+    tbody tr:last-child { border-bottom: 0; }
+    tbody th { padding: 1.1rem 1.1rem .5rem; border: 0; font-size: 1.0625rem; font-weight: 600; letter-spacing: -.02em; }
+    td { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); gap: .75rem; padding: .55rem 1.1rem; border: 0; }
+    td::before { content: attr(data-label); font: 500 .6875rem/1.5 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); padding-top: .15rem; }
+    td.j { border-left: 0; border-top: 1px solid color-mix(in srgb, var(--mint) 28%, var(--line)); margin-top: .5rem; padding-block: .8rem; }
+    td.j::before { color: var(--mint); }
+    td > .todo { justify-self: start; align-self: start; }
+  }
+</style>
+<section class="block" id="fit" aria-labelledby="fit-h">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <p class="eyebrow">Positioning</p>
+      <h2 id="fit-h">Where J-stack fits</h2>
+      <p class="lead">A comparison of approaches, not of products. What each column usually means in practice; individual tools vary.</p>
+    </div>
+    <div class="panel tablepanel reveal">
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Comparison of approaches">
+        <table role="table">
+          <caption class="sr-only">Comparison of three approaches</caption>
+          <colgroup><col class="k" /><col /><col /><col class="j" /></colgroup>
+          <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader"><span class="sr-only">Aspect</span></th><th scope="col" role="columnheader">Interactive agents</th><th scope="col" role="columnheader">Cloud background agents</th><th scope="col" role="columnheader" class="j"><span><Mark size={16} />J-stack</span></th></tr></thead>
+          <tbody role="rowgroup">
+            {rows.map(([h, a, b, c]) => (
+              <tr role="row"><th scope="row" role="rowheader">{h}</th>{[a, b, c].map((x, i) => <td role="cell" class={i === 2 ? 'j' : undefined} data-label={heads[i]}>{x.startsWith('TODO') ? <span class="todo">{x}</span> : x}</td>)}</tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="pair">
+      <div class="card reveal"><h3><i aria-hidden="true"></i>Fits when…</h3><ul class="plain yes">
+        <li>The work spans days and splits into tasks with real dependencies.</li>
+        <li>You want an independent review and evidence you can audit.</li>
+        <li>You want it on your own machine and repository, without a hosted service.</li>
+      </ul></div>
+      <div class="card no reveal" style="--d:.07s"><h3><i aria-hidden="true"></i>Doesn't fit when…</h3><ul class="plain">
+        <li>It is a small fix. A single task needs no graph.</li>
+        <li>You want agents launched automatically. The coordinator launches them; J-stack does not.</li>
+        <li>You want the merge decided for you. A green candidate never grants permission to land or deploy.</li>
+      </ul></div>
+    </div>
+  </div>
+</section>

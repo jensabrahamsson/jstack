@@ -1,0 +1,118 @@
+---
+import Shot from './Shot.astro';
+// Hero video: a looping recording of the fictional demo (scripts/capture-video.py).
+// The still (scripts/capture-media.py) is the poster and the fallback content.
+const POSTER = '/media/cockpit-hero-1280.webp';
+const alt = 'Cockpit Overview for a fictional project: 3 of 10 tasks done, three active agents, a run timeline and the run schedule.';
+---
+<style>
+  .hero { position: relative; padding: clamp(2.75rem, 6vw, 5rem) 0 clamp(3.5rem, 7vw, 6rem); overflow: hidden; }
+  /* Cockpit's page background: one soft, off-centre glow. Plus a faint dot grid that fades out. */
+  .hero::before { content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse 70% 55% at 68% 0%, light-dark(#0b6b5412, #15203099), transparent 70%); }
+  .hero::after { content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .5;
+    background-image: radial-gradient(circle, var(--line-2) 1px, transparent 1.2px); background-size: 28px 28px;
+    mask-image: radial-gradient(ellipse 60% 50% at 75% 8%, #000 0%, transparent 72%); -webkit-mask-image: radial-gradient(ellipse 60% 50% at 75% 8%, #000 0%, transparent 72%); }
+  .wrap { position: relative; z-index: 1; }
+  .top { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 23.5rem); gap: clamp(2rem, 5vw, 4.5rem); align-items: start; margin-top: clamp(1.75rem, 3.5vw, 3rem); }
+  .status { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; margin-bottom: clamp(1.5rem, 3vw, 2.25rem); }
+  .status .kind { font: 500 var(--t-xs)/1.4 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--faint); margin: 0; }
+  h1 { text-wrap: wrap; }
+  h1 .a { color: var(--faint); display: block; }
+  h1 .b { display: block; }
+  .lead { max-width: 36em; }
+  .btn-row { margin-top: clamp(1.6rem, 3vw, 2.25rem); }
+  .facts { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; list-style: none; padding: 0; margin: 1.6rem 0 0; font: 400 var(--t-xs)/1.5 var(--mono); letter-spacing: .03em; color: var(--faint); }
+  .facts li { display: inline-flex; align-items: center; gap: .5rem; }
+  .facts li::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--line-2); }
+
+  /* The one line you write, and what the agent records from it. */
+  .mandate { padding: 0; overflow: hidden; background: linear-gradient(180deg, var(--surface-2), var(--surface)); box-shadow: 0 24px 60px -36px var(--shadow); }
+  .mandate header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .8rem 1.1rem; border-bottom: 1px solid var(--line); font: 500 var(--t-xs)/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--faint); }
+  .mandate header span:last-child { display: inline-flex; align-items: center; gap: .45rem; color: var(--mint); letter-spacing: .06em; }
+  .mandate blockquote { margin: 0; padding: 1.1rem 1.1rem 1.15rem; font-size: 1.0625rem; line-height: 1.5; letter-spacing: -.01em; color: var(--ink); border-bottom: 1px solid var(--line); }
+  .mandate dl { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1.1rem; margin: 0; padding: 1rem 1.1rem 1.1rem; font: 400 .8125rem/1.5 var(--mono); }
+  .mandate dt { color: var(--faint); }
+  .mandate dd { margin: 0; color: var(--muted); text-align: right; }
+  .mandate dd b { font-weight: 500; color: var(--ink); }
+
+  .media { margin-top: clamp(2.5rem, 6vw, 4.5rem); position: relative; }
+  .media::before { content: ""; position: absolute; inset: 12% 6% -6%; border-radius: 50%; background: radial-gradient(ellipse, var(--glow), transparent 68%); filter: blur(30px); pointer-events: none; }
+  .screen { position: relative; }
+  .pause { position: absolute; right: .9rem; bottom: .9rem; }
+  figcaption { margin-top: .9rem; font: 400 var(--t-xs)/1.5 var(--mono); letter-spacing: .03em; color: var(--faint); display: flex; flex-wrap: wrap; gap: .3rem 1.25rem; justify-content: space-between; }
+  figure { margin: 0; }
+  @media (max-width: 1000px) { .top { grid-template-columns: minmax(0, 1fr); align-items: start; } .mandate { max-width: 30rem; } }
+  @media (max-width: 480px) { .chrome .end { display: none; } }
+</style>
+<section class="hero" aria-labelledby="hero-h">
+  <div class="wrap">
+    <div class="status reveal">
+      <span class="badge"><span class="dot live" aria-hidden="true"></span>Release candidate <b>ahead of 2.0.0</b></span>
+      <p class="kind">Agent skills + a Python CLI</p>
+    </div>
+    <h1 id="hero-h" class="reveal" style="--d:.05s"><span class="a">Let the agents work.</span> <span class="b">Take the weekend off.</span></h1>
+    <div class="top">
+      <div>
+        <p class="lead reveal" style="--d:.1s">J-stack lets you delegate multi-day work to coding agents with a written mandate, isolated worktrees, independent review and evidence bound to exact commits. You decide; the agents do the work.</p>
+        <div class="btn-row reveal" style="--d:.15s">
+          <a class="btn primary" href="/cockpit-demo/">Try the Cockpit demo
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+          </a>
+          <a class="btn ghost" href="#get-started">Get started</a>
+        </div>
+        <ul class="facts reveal" style="--d:.2s" aria-label="At a glance">
+          <li>MIT license</li>
+          <li>Python 3.10+ and Git</li>
+          <li>No hosted service</li>
+        </ul>
+      </div>
+      <aside class="panel mandate reveal" style="--d:.2s" aria-label="Example mandate">
+        <header><span>Mandate · example</span><span><span class="dot" aria-hidden="true"></span>recorded</span></header>
+        <blockquote>“Until Monday 10:00: finish the parser rewrite. Don’t merge to main — leave me a verified candidate.”</blockquote>
+        <dl>
+          <dt>window</dt><dd><b>Fri 18:00 → Mon 10:00</b></dd>
+          <dt>review</dt><dd>by a different model</dd>
+          <dt>stop rules</dt><dd>each with a safe state</dd>
+          <dt>merge to main</dt><dd>reserved for you</dd>
+          <dt>hand-off</dt><dd>a verified candidate SHA</dd>
+        </dl>
+      </aside>
+    </div>
+    <figure class="media reveal" style="--d:.25s">
+      <div class="screen scheme-dark">
+        <div class="chrome">
+          <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="addr"><span class="dot" aria-hidden="true"></span>127.0.0.1 · Cockpit</span>
+          <span class="end">Read-only</span>
+        </div>
+        <video id="hero-video" autoplay muted loop playsinline preload="metadata" width="1280" height="800" poster={POSTER} aria-label="Looping screen recording of Cockpit moving through its views: Overview, Tasks, Agents, Quality, Resources and Evidence. Fictional demo data.">
+          <source src="/media/cockpit-hero.webm" type="video/webm" />
+          <source src="/media/cockpit-hero.mp4" type="video/mp4" />
+          <Shot view="hero" height={800} eager alt={alt} />
+        </video>
+        <script is:inline>
+          // Before the video can start: with reduced motion, show the poster and wait for a click.
+          if (matchMedia('(prefers-reduced-motion: reduce)').matches) document.getElementById('hero-video').removeAttribute('autoplay');
+        </script>
+        <button class="btn small pause" id="hero-pause" type="button" hidden>Pause video</button>
+      </div>
+      <figcaption><span>Cockpit, Overview. Loopback only; it never writes the plan.</span><span>Fictional demo data</span></figcaption>
+    </figure>
+  </div>
+</section>
+<script>
+  const v = document.getElementById('hero-video') as HTMLVideoElement | null;
+  const b = document.getElementById('hero-pause') as HTMLButtonElement | null;
+  if (v && b && typeof v.play === 'function') {
+    b.hidden = false;
+    const sync = () => { b.textContent = v.paused ? 'Play video' : 'Pause video'; };
+    const play = () => { const r = v.play(); if (r) r.catch(sync); }; // autoplay can be refused: show the play state
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) v.pause();
+    sync();
+    b.addEventListener('click', () => { if (v.paused) play(); else v.pause(); sync(); });
+    v.addEventListener('play', sync); v.addEventListener('pause', sync);
+    // Autoplay may have been refused before this script ran.
+    if (v.hasAttribute('autoplay') && v.paused) play();
+  }
+</script>

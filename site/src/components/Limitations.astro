@@ -1,0 +1,22 @@
+<style>
+  ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); overflow: hidden; }
+  li { background: var(--surface); padding: 1.15rem 1.35rem 1.15rem 2.75rem; position: relative; color: var(--muted); font-size: 1rem; }
+  li::before { content: ""; position: absolute; left: 1.35rem; top: 1.7rem; width: 7px; height: 7px; border-radius: 2px; background: var(--amber); transform: rotate(45deg); }
+  @media (max-width: 700px) { ul { grid-template-columns: minmax(0, 1fr); } }
+</style>
+<section class="block band" id="limitations" aria-labelledby="lim-h">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <p class="eyebrow">Honesty</p>
+      <h2 id="lim-h">Limitations</h2>
+    </div>
+    <ul class="panel reveal">
+      <li>This is a release candidate. The site previews it ahead of 2.0.0.</li>
+      <li>Agents are not launched automatically. The coordinator writes the briefs and runs the commands.</li>
+      <li>A green candidate is not permission to merge or deploy.</li>
+      <li>The heartbeat sandbox is verified for <code>claude</code> only. It is best effort for <code>agy</code> and <code>codex</code>.</li>
+      <li>Model use, agent subscriptions and CI compute may cost extra; they are not included.</li>
+      <li>A portable plan does not guarantee equivalent sandboxing across hosts.</li>
+    </ul>
+  </div>
+</section>

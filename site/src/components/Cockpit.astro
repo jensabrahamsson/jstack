@@ -1,0 +1,120 @@
+---
+import Shot from './Shot.astro';
+const views = [
+  ['Overview', 'Registered live agents, a timeline from actual run timestamps, and a schedule from the same planner as quality next.'],
+  ['Tasks', 'The delivery graph and its dependencies.'],
+  ['Agents', 'All agent runs.'],
+  ['Quality', 'Review priorities ranked by recorded failures, repairs and review rounds. The ranking never grants approval.'],
+  ['Resources', 'Quota and machine resources.'],
+  ['Evidence', 'The recorded proof behind each task.'],
+];
+// The same stroke icons Cockpit uses in its own navigation.
+const icons = [
+  'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  'M4 5l2 2 3-4 M12 5h9 M4 12l2 2 3-4 M12 12h9 M4 19l2 2 3-4 M12 19h9',
+  'M5 6h14a2 2 0 0 1 2 2v10H3V8a2 2 0 0 1 2-2 M12 3v3 M8 11v2 M16 11v2 M7 18v2 M17 18v2',
+  'M12 2l8 3v7q0 6-8 10-8-4-8-10V5z M8 12l3 3 5-6',
+  'M2 12h5l3-9 4 18 3-9h5',
+  'M5 3h10l4 4v14H5z M9 11h6 M9 15h6 M9 7h2',
+];
+---
+<style>
+  #cockpit { overflow: hidden; }
+  #cockpit::before { content: ""; position: absolute; inset: 0; pointer-events: none; background: radial-gradient(ellipse 60% 45% at 30% 100%, var(--glow), transparent 70%); }
+  .wrap { position: relative; }
+  .carousel { --tab-ink: var(--muted); }
+  .bar { display: flex; align-items: flex-end; gap: 1rem; padding: .35rem .9rem 0; background: var(--surface); border-bottom: 1px solid var(--line); }
+  .tabs { display: flex; gap: clamp(.9rem, 2vw, 1.5rem); overflow-x: auto; scrollbar-width: none; flex: 1; min-width: 0; padding: 2px 2px 0; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tabs button { position: relative; display: inline-flex; align-items: center; gap: .5rem; padding: .7rem .1rem .85rem; background: none; border: 0; cursor: pointer; white-space: nowrap; font: 500 .875rem/1 var(--sans); color: var(--muted); transition: color var(--fast); }
+  .tabs button svg { width: 16px; height: 16px; flex: none; }
+  .tabs button:hover { color: var(--ink); }
+  .tabs button::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: currentColor; transform: scaleX(0); transform-origin: left; }
+  .tabs button[aria-selected='true'] { color: var(--mint); }
+  .tabs button[aria-selected='true']::after { transform: scaleX(1); }
+  .ctl { flex: none; align-self: center; margin-bottom: .35rem; background: transparent; }
+  [role='tabpanel'][hidden] { display: none; }
+  [role='tabpanel'] p { margin: 0; padding: .85rem 1rem; max-width: none; border-top: 1px solid var(--line); background: var(--surface); color: var(--muted); font-size: .9375rem; display: flex; gap: .75rem; align-items: baseline; }
+  [role='tabpanel'] p b { font: 500 var(--t-xs)/1.4 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--mint); flex: none; }
+  .after { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.25rem; margin-top: 1.5rem; }
+  .after span { font-size: var(--t-sm); color: var(--faint); }
+  @keyframes fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+  @media (prefers-reduced-motion: no-preference) {
+    .carousel[data-playing] .tabs button[aria-selected='true']::after { animation: fill 6s linear; }
+  }
+  @media (max-width: 560px) { [role='tabpanel'] p { flex-direction: column; gap: .2rem; } .ctl span { display: none; } .ctl { padding-inline: .5rem; } }
+</style>
+<section class="block" id="cockpit" aria-labelledby="cockpit-h">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <p class="eyebrow">Cockpit</p>
+      <h2 id="cockpit-h">A read-only view of the work</h2>
+      <p class="lead">Cockpit shows who is running, what can start together and which decisions need attention. It serves on loopback only and never writes the plan.</p>
+    </div>
+    <div class="carousel screen scheme-dark reveal" id="carousel" role="region" aria-roledescription="carousel" aria-label="Cockpit views">
+      <div class="bar">
+        <div class="tabs" role="tablist" aria-label="Cockpit views">
+          {views.map(([n], i) => (
+            <button role="tab" id={`tab-${i}`} aria-controls={`panel-${i}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1} type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={icons[i]} /></svg>{n}
+            </button>
+          ))}
+        </div>
+        <button class="btn small ctl" id="car-pause" type="button" aria-pressed="false" hidden>Pause rotation</button>
+      </div>
+      {views.map(([n, d], i) => (
+        <div role="tabpanel" id={`panel-${i}`} aria-labelledby={`tab-${i}`} hidden={i !== 0}>
+          <Shot view={n.toLowerCase()} alt={`Cockpit ${n} view with fictional demo data.`} />
+          <p><b>{n}</b>{d}</p>
+        </div>
+      ))}
+    </div>
+    <div class="after reveal">
+      <a class="btn" href="/cockpit-demo/">Open the interactive demo
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+      </a>
+      <span>Fictional data, no network calls.</span>
+    </div>
+  </div>
+</section>
+<script>
+  const root = document.getElementById('carousel')!;
+  const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role=tab]')];
+  const panels = [...root.querySelectorAll<HTMLElement>('[role=tabpanel]')];
+  const pauseBtn = document.getElementById('car-pause') as HTMLButtonElement;
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let cur = 0, userPaused = reduce, hover = false, focus = false, timer: number | undefined;
+  const show = (i: number, focusTab = false) => {
+    cur = (i + tabs.length) % tabs.length;
+    tabs.forEach((t, k) => { t.setAttribute('aria-selected', String(k === cur)); t.tabIndex = k === cur ? 0 : -1; });
+    panels.forEach((p, k) => { p.hidden = k !== cur; p.classList.toggle('enter', k === cur); });
+    if (focusTab) tabs[cur].focus();
+  };
+  const tick = () => {
+    clearInterval(timer);
+    const playing = !userPaused && !hover && !focus;
+    root.toggleAttribute('data-playing', playing);
+    if (playing) timer = window.setInterval(() => show(cur + 1), 6000);
+  };
+  tabs.forEach((t, i) => {
+    t.addEventListener('click', () => show(i));
+    t.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') { e.preventDefault(); show(cur + 1, true); }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); show(cur - 1, true); }
+    });
+  });
+  root.addEventListener('mouseenter', () => { hover = true; tick(); });
+  root.addEventListener('mouseleave', () => { hover = false; tick(); });
+  root.addEventListener('focusin', () => { focus = true; tick(); });
+  root.addEventListener('focusout', () => { focus = false; tick(); });
+  if (!reduce) {
+    pauseBtn.hidden = false;
+    pauseBtn.addEventListener('click', () => {
+      userPaused = !userPaused;
+      pauseBtn.textContent = userPaused ? 'Resume rotation' : 'Pause rotation';
+      pauseBtn.setAttribute('aria-pressed', String(userPaused));
+      tick();
+    });
+    tick();
+  }
+</script>

@@ -1,0 +1,11 @@
+---
+// A Cockpit screenshot captured from the fictional demo (scripts/capture-media.py).
+interface Props { view: string; alt: string; eager?: boolean; sizes?: string; height?: number }
+const { view, alt, eager = false, height = 720, sizes = '(min-width: 1280px) 1164px, 100vw' } = Astro.props;
+const base = `/media/cockpit-${view}`;
+---
+<picture>
+  <source type="image/avif" srcset={`${base}-1280.avif 1280w, ${base}-2560.avif 2560w`} sizes={sizes} />
+  <source type="image/webp" srcset={`${base}-1280.webp 1280w, ${base}-2560.webp 2560w`} sizes={sizes} />
+  <img src={`${base}-1280.webp`} width="1280" height={height} alt={alt} loading={eager ? 'eager' : 'lazy'} fetchpriority={eager ? 'high' : undefined} decoding="async" />
+</picture>

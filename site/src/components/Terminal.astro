@@ -1,0 +1,18 @@
+---
+// A terminal block. `lines` are shell lines; a line that continues the previous
+// command (after a trailing backslash) is rendered without a prompt.
+interface Props { title: string; lines: string[] }
+const { title, lines } = Astro.props;
+const copy = lines.join('\n');
+---
+<div class="term scheme-dark">
+  <div class="chrome">
+    <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span class="addr">{title}</span>
+    <button class="copy" type="button" aria-label={`Copy commands: ${title}`}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+      <span aria-live="polite">Copy</span>
+    </button>
+  </div>
+  <pre tabindex="0" data-copy={copy}><code>{lines.map((l, i) => <span class:list={['ln', { cont: i > 0 && lines[i - 1].endsWith('\\') }]}>{l}{'\n'}</span>)}</code></pre>
+</div>

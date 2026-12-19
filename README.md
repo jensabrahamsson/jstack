@@ -1,8 +1,8 @@
-# jstack
+# J-stack
 
 **Coordinate coding agents in the tools you already use.**
 
-jstack 2.0.0-rc4 keeps requirements, task dependencies and verification
+J-stack 2.0.0-rc4 keeps requirements, task dependencies and verification
 evidence in a Git project. Use a single task for a small fix. For parallel
 work, give each builder a separate worktree, review its exact revision
 and test the combined candidate once. Open Cockpit to see who is running,
@@ -34,14 +34,15 @@ to exercise the real gates, or run `./run_tests.sh` for the regression suite.
 | Connect a read-only client | Use `jstack mcp` over stdio. Writes go through the CLI. |
 | Add another harness | Invoke the CLI and consume JSON. An adapter is needed for native launch flags, permissions, hooks and telemetry. |
 
-The MIT license covers jstack. Model use, agent subscriptions and CI
+The MIT license covers J-stack. Model use, agent subscriptions and CI
 compute may have separate costs. The core does not require a replacement
 harness. A portable plan does not guarantee equivalent sandboxing.
 
 ## Coordinate a project
 
 Set `J` to the absolute path of this checkout's `delivery-graph/jstack`.
-A bare `jstack` may select the Java diagnostic tool. In a project with an
+The project is called J-stack and its command is `jstack`. A bare
+`jstack` may select the Java diagnostic tool. In a project with an
 existing plan, use the following read-only commands.
 
 ```sh
@@ -70,7 +71,7 @@ existing plan, use the following read-only commands.
 
 `quality next` returns 1 while actions remain and 2 for a usage or plan
 error. A quiet schedule alone grants no permission to land or deploy.
-See the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc4.md) test plans.
+See the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc3.md) test plans.
 
 ---
 
@@ -78,8 +79,8 @@ See the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc4.md) test plans.
 
 You write one line, from your phone:
 
-> *Work autonomously until Monday 10:00. You can start the new feature again
-> on Sunday at 17:00.*
+> *Until Monday 10:00: finish the parser rewrite. Don't merge to main —
+> leave me a verified candidate.*
 
 The agent then does the following:
 
@@ -91,8 +92,9 @@ The agent then does the following:
    model review each branch.
 3. Runs the test suite locally, one heavy job at a time, so the machine
    doesn't run out of memory.
-4. Merges and deploys through dry runs and postflight checks, binding
-   every step to an exact commit SHA.
+4. Integrates the reviewed branches and verifies the combined candidate
+   with dry runs and checks, binding every step to an exact commit SHA.
+   Merging to main stays reserved for you, as the mandate says.
 5. Asks you one question when it reaches a real decision, with a
    recommendation and the numbers behind it, and keeps working on
    everything else while it waits.
@@ -125,7 +127,7 @@ You course-correct now and then. That's the job.
   acting on them.
 - **REQUIREMENTS.md, PLAN.md and LOG.md**: what, how and what happened.
   These are roles: if your project already has a plan or ticket file,
-  jstack maps the role to it instead of adding a second plan. The
+  J-stack maps the role to it instead of adding a second plan. The
   operator owns *what* and *why* (numbered requirements with verifiable
   acceptance criteria). The agent
   owns *how*: a living plan where every task traces to a requirement and
@@ -178,7 +180,7 @@ You course-correct now and then. That's the job.
 it appends to the log (never the plan) and cannot commit, test, build, merge or
 deploy. It never overlaps a previous tick or a live coordinator session,
 and it uninstalls itself after `--until`. It runs a pinned copy of the
-jstack code; re-run `install` after updating jstack and an unchanged
+J-stack code; re-run `install` after updating J-stack and an unchanged
 configuration re-pins the copy in place. The security boundary is verified
 for `claude` (permission rules plus Bash sandbox), best effort for `agy` and `codex`, which are refused unless you pass
 `--allow-unenforced-sandbox` (neither has a documented, enforced sandbox;
@@ -344,7 +346,7 @@ add `~/jstack/delivery-graph` to `PATH`), and `openai-usage` needs Python
 3.9 or later; both use only the Python standard library. Run all tests from
 the repo root with `sh run_tests.sh` (no dependencies).
 
-**Versioning.** jstack follows [semver](https://semver.org); this is 2.0.0-rc4 (release candidate).
+**Versioning.** J-stack follows [semver](https://semver.org); this is 2.0.0-rc4 (release candidate).
 See [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -413,7 +415,7 @@ below coexist without contradicting each other:
   temporary HOME and a PATH that contains no host binary). Its only
   machine-wide state is the vendor-neutral `~/.local/share/jstack/`
   directory (projects registry, machine lock, heartbeat records) and
-  `<git-common-dir>/jstack/` for runs and messages. jstack itself never
+  `<git-common-dir>/jstack/` for runs and messages. J-stack itself never
   reads or writes a host's own configuration directory. One indirect case:
   the cockpit's quota probes run `muse usage --json` and `agy usage --json`
   when those binaries exist, and the vendor tool may keep its own state
@@ -432,7 +434,7 @@ below coexist without contradicting each other:
   documented help text.
 - **The skill path above keeps working unchanged.** Linking or
   copying the three skill directories from a clone of this repo (the
-  Install section) is still a complete way to use jstack today, with
+  Install section) is still a complete way to use J-stack today, with
   or without any plugin: the skills are the same texts a plugin will
   carry, and the CLI the skills call is the core above. A plugin is
   packaging and discovery around the core, not a replacement for the
@@ -493,7 +495,7 @@ changing a core row.
 Projects can opt in with a version-controlled `.jstack/quality.json`
 policy (schema: `delivery-graph/reference/quality-policy.schema.md`;
 complete fictional example: `delivery-graph/examples/md-table/`).
-jstack then shows a preflight summary and open questions before the
+J-stack then shows a preflight summary and open questions before the
 first dispatch, runs mandatory deterministic checks through
 `run-verification --check-id` (exactly the policy's argv), requires
 completed structured results from independent reviewer runs (`quality
@@ -513,8 +515,8 @@ note for the trust boundary and required settings.
 
 - [**mattpocock/skills**](https://github.com/mattpocock/skills): use
   `grill-me` / `grill-with-docs` to settle the requirements with the agent
-  interactively, then hand the result to jstack as `REQUIREMENTS.md` and
-  let it run. Pocock for *what*, jstack for *doing it while you sleep*.
+  interactively, then hand the result to J-stack as `REQUIREMENTS.md` and
+  let it run. Pocock for *what*, J-stack for *doing it while you sleep*.
   `delivery-graph` adapts the task graph, frontier, vertical slices and
   integration branch from his
   [`to-tickets`](https://github.com/mattpocock/skills/blob/main/skills/engineering/to-tickets/SKILL.md)
@@ -527,11 +529,20 @@ note for the trust boundary and required settings.
 
 ## Origin
 
-jstack comes from running a real production system with Claude Code on
-multi-week goals: thousands of agent commits a month, autonomous windows
+J-stack started with a personal goal: I wanted to keep running my hobby
+projects and still be able to rest on evenings and weekends. Agents do the
+work while I decide; the rules here keep that safe to leave unattended.
+
+The same approach later carried a real production system run with Claude Code
+on multi-week goals: thousands of agent commits a month, autonomous windows
 over whole weekends, deploys gated by tests and dry runs, and an operator
 who mostly makes decisions. Every rule in it exists because something
 broke without it.
+
+The name is a nod to [pstack](https://github.com/cursor/plugins/tree/main/pstack),
+the Cursor and Claude Code plugin by [poteto](https://github.com/poteto)
+(entry point `/poteto-mode`). poteto's work was an inspiration. J-stack is an
+independent project and shares no code with pstack.
 
 ## License
 

@@ -1,0 +1,123 @@
+---
+const steps = [
+  ['Fri 18:00', 'You write one line: the mandate, with an exact end time.'],
+  ['Right away', 'The agent records goals, free actions, reserved decisions, stop rules and which AI providers may build and review.'],
+  ['Over the weekend', 'Builder agents work in isolated git worktrees; a second model reviews each branch; tests run locally, one heavy job at a time.'],
+  ['When a real decision comes', 'You get one question with a recommendation and the numbers behind it. Everything else keeps moving.'],
+  ['After a crash or context reset', 'The agent picks up where it left off, because nothing important lives only in the conversation.'],
+  ['Mon 10:00', 'The window ends. You review the verified candidate and decide what lands. That is the job.'],
+];
+
+// Illustrative timeline, in hours from Fri 18:00. The window is 64 hours long.
+const SPAN = 64;
+const pct = (h: number) => `${((h / SPAN) * 100).toFixed(3)}%`;
+const nights = [[4, 13], [28, 37], [52, 61]]; // 22:00 to 07:00
+const midnights = [6, 30, 54];
+const lanes = [
+  { name: 'Builder', kind: 'mint', bars: [[0.6, 13], [14, 26], [27, 33], [33.8, 45], [46, 57]], crash: 33.4 },
+  { name: 'Builder', kind: 'mint', bars: [[1, 10], [11.5, 22], [23, 36], [37.5, 50], [51, 60]] },
+  { name: 'Reviewer', kind: 'violet', bars: [[10, 11.5], [13, 14.6], [22, 23.4], [26, 27.5], [36, 37.6], [45, 46.4], [50, 51.4], [57, 58.6], [60, 61.5]] },
+  { name: 'Tests', kind: 'cyan', bars: [[11.5, 12.7], [14.6, 15.8], [23.4, 24.6], [27.5, 28.7], [37.6, 38.8], [46.4, 47.6], [51.4, 52.6], [58.6, 60], [61.5, 63.2]] },
+];
+const you = [
+  { at: 0, label: 'mandate', align: 'start' },
+  { at: 21.5, label: 'one question', align: 'center' },
+  { at: 64, label: 'review', align: 'end' },
+];
+---
+<style>
+  .tl { padding: clamp(1rem, 2.4vw, 1.75rem); background: linear-gradient(180deg, var(--surface), var(--surface)); }
+  .tl-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin-bottom: 1.1rem; }
+  .tl-head strong { font-size: 1.0625rem; font-weight: 600; letter-spacing: -.02em; }
+  .tl-head span { font: 400 var(--t-xs)/1.4 var(--mono); color: var(--faint); letter-spacing: .03em; text-align: right; }
+  .rows { --label: 6.25rem; display: grid; gap: .5rem; font: 400 var(--t-xs)/1 var(--mono); color: var(--muted); }
+  .row { display: grid; grid-template-columns: var(--label) minmax(0, 1fr); align-items: center; gap: .75rem; }
+  .row > span:first-child { white-space: nowrap; }
+  .track { position: relative; height: 1.375rem; border-radius: 5px; background: var(--inset); overflow: hidden; }
+  .track .night { position: absolute; top: 0; bottom: 0; background: light-dark(#1b2a4a17, #00000073); }
+  .track .mid { position: absolute; top: 0; bottom: 0; width: 1px; background: light-dark(#0e152014, #ffffff12); }
+  .bar { position: absolute; top: 4px; bottom: 4px; border-radius: 3px; background: color-mix(in srgb, var(--c) 72%, transparent); }
+  .mint { --c: var(--mint); } .violet { --c: var(--violet); } .cyan { --c: var(--cyan); }
+  .crash { position: absolute; top: 2px; bottom: 2px; width: 2px; margin-left: -1px; background: var(--red); border-radius: 1px; }
+
+  .axis .ticks { position: relative; height: 1.1rem; color: var(--faint); font-size: .6875rem; letter-spacing: .03em; }
+  .axis .ticks span { position: absolute; top: 0; white-space: nowrap; transform: translateX(-50%); }
+  .axis .ticks b { font-weight: 400; }
+  .axis .ticks span.s { transform: none; left: 0; }
+  .axis .ticks span.e { transform: none; right: 0; }
+
+  .you { margin-top: .35rem; padding-top: .85rem; border-top: 1px dashed var(--line-2); }
+  .you > span:first-child { color: var(--ink); font-weight: 500; }
+  .you .track { background: none; overflow: visible; height: 2.5rem; }
+  .you .rest { position: absolute; left: 0; right: 0; top: .5rem; height: 0; border-top: 1px dashed var(--line-2); }
+  .you .ev { position: absolute; top: .5rem; }
+  .you .ev i { position: absolute; left: -5px; top: -5px; width: 10px; height: 10px; background: var(--amber); transform: rotate(45deg); border-radius: 2px; box-shadow: 0 0 0 3px var(--surface); }
+  .you .ev em { position: absolute; top: .9rem; font-style: normal; white-space: nowrap; color: var(--muted); font-size: .6875rem; letter-spacing: .02em; }
+  .you .ev.start em { left: -5px; } .you .ev.center em { left: 0; transform: translateX(-50%); } .you .ev.end em { right: -5px; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; list-style: none; margin: 1.25rem 0 0; padding: 1rem 0 0; border-top: 1px solid var(--line); font: 400 var(--t-xs)/1.4 var(--mono); color: var(--faint); }
+  .legend li { display: inline-flex; align-items: center; gap: .45rem; }
+  .legend i { width: 14px; height: 6px; border-radius: 2px; background: color-mix(in srgb, var(--c) 72%, transparent); }
+  .legend i.n { background: light-dark(#1b2a4a2e, #000000a6); height: 10px; border: 1px solid var(--line); }
+  .legend i.d { width: 8px; height: 8px; background: var(--amber); transform: rotate(45deg); }
+  .legend i.x { width: 2px; height: 12px; background: var(--red); }
+
+  ol { list-style: none; margin: clamp(2rem, 4vw, 3rem) 0 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2rem clamp(1.25rem, 3vw, 2.5rem); counter-reset: s; }
+  ol li { position: relative; padding-top: 1.15rem; border-top: 1px solid var(--line-2); color: var(--muted); counter-increment: s; font-size: 1rem; }
+  ol li::before { content: ""; position: absolute; left: 0; top: -4px; width: 7px; height: 7px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 0 4px var(--surface-2); }
+  .when { display: flex; justify-content: space-between; gap: 1rem; margin-bottom: .5rem; font: 500 var(--t-xs)/1.4 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--ink); }
+  .when::after { content: "0" counter(s); color: var(--faint); font-weight: 400; }
+  @media (max-width: 900px) { ol { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) {
+    ol { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+    .rows { --label: 3.9rem; font-size: .6875rem; } .row { gap: .5rem; }
+    .axis .ticks b { display: none; } .you .ev.center em { left: -5px; transform: none; }
+    .tl-head { flex-direction: column; gap: .25rem; } .tl-head span { text-align: left; }
+  }
+</style>
+<section class="block band" id="weekend" aria-labelledby="weekend-h">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <p class="eyebrow">A weekend</p>
+      <h2 id="weekend-h">What a weekend looks like</h2>
+      <p class="lead">From “Until Monday 10:00” to Monday morning.</p>
+    </div>
+
+    <div class="panel tl reveal" role="img" aria-label="Illustrative timeline from Friday 18:00 to Monday 10:00. Two builders, a reviewer and local tests work through three nights. Your own lane has three marks: the mandate on Friday evening, one question on Saturday, and the review on Monday morning. One builder crashes during Saturday night and resumes.">
+      <div class="tl-head" aria-hidden="true"><strong>Mandate window</strong><span>64 h · illustrative</span></div>
+      <div class="rows" aria-hidden="true">
+        <div class="row axis"><span></span>
+          <div class="ticks"><span class="s">Fri<b> 18:00</b></span><span style={`left:${pct(18)}`}>Sat</span><span style={`left:${pct(42)}`}>Sun</span><span class="e">Mon<b> 10:00</b></span></div>
+        </div>
+        {lanes.map((l) => (
+          <div class:list={['row', l.kind]}><span>{l.name}</span>
+            <div class="track">
+              {nights.map(([a, b]) => <i class="night" style={`left:${pct(a)};width:${pct(b - a)}`}></i>)}
+              {midnights.map((m) => <i class="mid" style={`left:${pct(m)}`}></i>)}
+              {l.bars.map(([a, b]) => <i class="bar" style={`left:${pct(a)};width:${pct(b - a)}`}></i>)}
+              {l.crash && <i class="crash" style={`left:${pct(l.crash)}`}></i>}
+            </div>
+          </div>
+        ))}
+        <div class="row you"><span>You</span>
+          <div class="track">
+            <i class="rest"></i>
+            {you.map((e) => <span class:list={['ev', e.align]} style={`left:${pct(e.at)}`}><i></i><em>{e.label}</em></span>)}
+          </div>
+        </div>
+      </div>
+      <ul class="legend" aria-hidden="true">
+        <li class="mint"><i></i>build</li>
+        <li class="violet"><i></i>review by a second model</li>
+        <li class="cyan"><i></i>tests, one heavy job at a time</li>
+        <li><i class="x"></i>crash, then resume</li>
+        <li><i class="d"></i>you</li>
+        <li><i class="n"></i>night</li>
+      </ul>
+    </div>
+
+    <ol>
+      {steps.map(([when, what], i) => <li class="reveal" style={`--d:${(i % 3) * 0.06}s`}><span class="when">{when}</span>{what}</li>)}
+    </ol>
+  </div>
+</section>

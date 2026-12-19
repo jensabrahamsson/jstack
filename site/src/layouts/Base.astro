@@ -1,0 +1,95 @@
+---
+import Analytics from '@vercel/analytics/astro';
+import '@fontsource-variable/geist/wght.css';
+import '@fontsource-variable/geist-mono/wght.css';
+import '../styles/global.css';
+import { PREVIEW, SITE_NAME, SITE_URL, GITHUB_URL, TITLE, DESCRIPTION, OG_IMAGE, VERSION } from '../config/site';
+import Footer from '../components/Footer.astro';
+
+const canonical = new URL(Astro.url.pathname, SITE_URL).href;
+const ogImage = new URL(OG_IMAGE, SITE_URL).href;
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareSourceCode',
+  name: SITE_NAME,
+  description: DESCRIPTION,
+  codeRepository: GITHUB_URL,
+  url: SITE_URL,
+  license: 'https://opensource.org/license/mit',
+  programmingLanguage: 'Python',
+  version: VERSION,
+};
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{TITLE}</title>
+    <meta name="description" content={DESCRIPTION} />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#0b0e14" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f4f6f9" media="(prefers-color-scheme: light)" />
+    {PREVIEW && <meta name="robots" content="noindex" />}
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content={SITE_NAME} />
+    <meta property="og:title" content={TITLE} />
+    <meta property="og:description" content={DESCRIPTION} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+    <script is:inline>
+      // Before first paint: mark JS as available and apply a stored theme choice.
+      (function () {
+        var d = document.documentElement;
+        d.classList.add('js');
+        try {
+          var t = localStorage.getItem('theme');
+          if (t === 'light' || t === 'dark') d.dataset.theme = t;
+        } catch (e) {}
+      })();
+    </script>
+    <Analytics />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <slot name="header" />
+    <main id="main"><slot /></main>
+    <Footer />
+    <script>
+      // Reveal on scroll. Without JS, or with reduced motion, everything is simply visible.
+      const items = document.querySelectorAll<HTMLElement>('.reveal');
+      if ('IntersectionObserver' in window) {
+        const io = new IntersectionObserver(
+          (entries) => entries.forEach((e) => { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }),
+          { rootMargin: '0px 0px -8% 0px', threshold: 0.05 },
+        );
+        items.forEach((el) => io.observe(el));
+      } else {
+        items.forEach((el) => el.classList.add('in'));
+      }
+
+      // Copy buttons on terminal blocks.
+      document.querySelectorAll<HTMLButtonElement>('button.copy').forEach((btn) => {
+        const label = btn.querySelector('span');
+        btn.addEventListener('click', async () => {
+          const text = btn.closest('.term')?.querySelector('pre')?.dataset.copy ?? '';
+          try {
+            await navigator.clipboard.writeText(text);
+            btn.dataset.done = '';
+            if (label) label.textContent = 'Copied';
+            setTimeout(() => { delete btn.dataset.done; if (label) label.textContent = 'Copy'; }, 1800);
+          } catch {
+            if (label) label.textContent = 'Select to copy';
+          }
+        });
+      });
+    </script>
+  </body>
+</html>

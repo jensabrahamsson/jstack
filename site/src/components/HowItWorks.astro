@@ -1,0 +1,139 @@
+---
+const blocks = [
+  ['Mandate', 'An exact window, goals, free actions, reserved decisions, stop rules with a safe state, and AI routing. A stop rule stops the item, not the window.'],
+  ['Delivery graph', 'Tasks trace to requirements and list their real dependencies in the plan. Independent tasks run in parallel in separate worktrees; the coordinator launches agents.'],
+  ['Verified candidate', 'Reviewed task tips merge into one integration branch. Only the full suite and a combined review on that candidate SHA count. A green candidate is not permission to merge or deploy.'],
+];
+// chip(x, y, text): a small mono chip, width from the character count.
+const cw = (t: string) => Math.round(t.length * 5.75 + 14);
+---
+<style>
+  .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); }
+  article { padding: .6rem .6rem 0; display: flex; flex-direction: column; background: linear-gradient(180deg, var(--surface-2), var(--surface)); transition: border-color var(--fast), transform var(--fast); }
+  article:hover { border-color: var(--line-2); }
+  .diagram { padding: .25rem; }
+  .diagram svg { width: 100%; height: auto; }
+  .body { padding: 1.35rem .9rem 1.5rem; }
+  .n { font: 500 var(--t-xs)/1 var(--mono); letter-spacing: .1em; color: var(--mint); margin: 0 0 .7rem; }
+  h3 { font-size: 1.3125rem; letter-spacing: -.03em; margin-bottom: .6rem; }
+  .body p:last-child { color: var(--muted); font-size: 1rem; margin: 0; }
+  @media (max-width: 960px) { .cards { grid-template-columns: minmax(0, 1fr); } article { flex-direction: row; padding: .6rem; gap: .5rem; } .diagram { flex: 0 0 44%; align-self: center; } .body { padding: 1rem .75rem; } }
+  @media (max-width: 640px) { article { flex-direction: column; padding: .6rem .6rem 0; } .diagram { flex: none; align-self: stretch; } .body { padding: 1.2rem .75rem 1.4rem; } }
+
+  /* Diagram vocabulary, shared by the three SVGs (colours follow the theme). */
+  svg text { font-family: var(--mono); font-size: 9.5px; fill: var(--muted); letter-spacing: .02em; }
+  svg .lbl { fill: var(--faint); font-size: 8.5px; letter-spacing: .1em; }
+  svg .ink { fill: var(--ink); }
+  svg .t-mint { fill: var(--mint); } svg .t-amber { fill: var(--amber); } svg .t-violet { fill: var(--violet); } svg .t-red { fill: var(--red); } svg .t-cyan { fill: var(--cyan); }
+  svg .box { fill: var(--surface); stroke: var(--line-2); }
+  svg .edge { fill: none; stroke: var(--line-2); stroke-width: 1.2; }
+  svg .s-mint { stroke: var(--mint); } svg .s-amber { stroke: var(--amber); } svg .s-violet { stroke: var(--violet); } svg .s-red { stroke: var(--red); } svg .s-cyan { stroke: var(--cyan); }
+  svg .f-mint { fill: var(--mint); } svg .f-violet { fill: var(--violet); } svg .f-cyan { fill: var(--cyan); } svg .f-past { fill: var(--past); } svg .f-amber { fill: var(--amber); }
+  svg .tint-mint { fill: color-mix(in srgb, var(--mint) 12%, var(--surface)); }
+  svg .tint-amber { fill: color-mix(in srgb, var(--amber) 10%, var(--surface)); }
+  svg .tint-violet { fill: color-mix(in srgb, var(--violet) 12%, var(--surface)); }
+  svg .tint-red { fill: color-mix(in srgb, var(--red) 10%, var(--surface)); }
+  svg .rule { stroke: var(--line); stroke-width: 1; }
+  svg .dash { stroke-dasharray: 4 4; }
+</style>
+<section class="block" id="how-it-works" aria-labelledby="how-h">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <p class="eyebrow">How it works</p>
+      <h2 id="how-h">Mandate, graph, verified candidate</h2>
+    </div>
+    <div class="cards">
+      <article class="panel reveal">
+        <div class="diagram well">
+          <svg viewBox="0 0 320 208" role="img" aria-label="Diagram of a mandate: a time window from Friday 18:00 to Monday 10:00, with rows for free actions, reserved decisions, a stop rule leading to a safe state, and separate models for build and review.">
+            <text class="lbl" x="18" y="24">WINDOW</text>
+            <text x="302" y="24" text-anchor="end" class="t-mint">exact end time</text>
+            <rect x="18" y="34" width="284" height="8" rx="4" class="tint-mint s-mint" stroke-width="1" stroke-opacity=".5"/>
+            <rect x="18" y="34" width="104" height="8" rx="4" class="f-mint" fill-opacity=".8"/>
+            <path d="M18 30v16M302 30v16" class="edge s-mint"/>
+            <text x="18" y="60" class="ink">Fri 18:00</text><text x="302" y="60" text-anchor="end" class="ink">Mon 10:00</text>
+            <path d="M18 74h284" class="rule"/>
+            {[
+              ['FREE', 96, [['build', 'mint'], ['test', 'mint'], ['review', 'mint']]],
+              ['RESERVED', 124, [['real money', 'amber'], ['irreversible', 'amber']]],
+              ['ROUTING', 180, [['build: model A', 'mint'], ['review: model B', 'violet']]],
+            ].map(([label, y, chips]: any) => {
+              let x = 86;
+              return (<g>
+                <text class="lbl" x="18" y={y + 3}>{label}</text>
+                {chips.map(([t, c]: string[]) => { const w = cw(t); const g = (<g><rect x={x} y={y - 10} width={w} height="19" rx="9.5" class={`tint-${c} s-${c}`} stroke-opacity=".55"/><text x={x + w / 2} y={y + 3} text-anchor="middle" class={`t-${c}`}>{t}</text></g>); x += w + 6; return g; })}
+              </g>);
+            })}
+            <text class="lbl" x="18" y="155">STOP</text>
+            <rect x="86" y="142" width={cw('stop rule')} height="19" rx="9.5" class="tint-red s-red" stroke-opacity=".55"/>
+            <text x={86 + cw('stop rule') / 2} y="155" text-anchor="middle" class="t-red">stop rule</text>
+            <path d={`M${86 + cw('stop rule') + 5} 151.500h22m-5 -4 5 4 -5 4`} class="edge"/>
+            <rect x={86 + cw('stop rule') + 34} y="142" width={cw('safe state')} height="19" rx="9.5" class="box"/>
+            <text x={86 + cw('stop rule') + 34 + cw('safe state') / 2} y="155" text-anchor="middle" class="ink">safe state</text>
+          </svg>
+        </div>
+        <div class="body"><p class="n">01</p><h3>{blocks[0][0]}</h3><p>{blocks[0][1]}</p></div>
+      </article>
+
+      <article class="panel reveal" style="--d:.07s">
+        <div class="diagram well">
+          <svg viewBox="0 0 320 208" role="img" aria-label="Diagram of a delivery graph: one finished task unblocks three tasks that run in parallel worktrees, which feed two later tasks and a final combined verification.">
+            <text class="lbl" x="18" y="24">DELIVERY GRAPH</text>
+            <text x="302" y="24" text-anchor="end">parallel worktrees</text>
+            <path d="M92 36v124M162 36v124" class="rule dash"/>
+            <g class="edge">
+              <path d="M70 98C82 98 82 56 98 56"/><path d="M70 98h28"/><path d="M70 98c12 0 12 42 28 42"/>
+              <path d="M152 56c12 0 12 21 26 21" class="s-mint dash flow"/><path d="M152 98c12 0 12-21 26-21" class="s-mint dash flow"/>
+              <path d="M152 140h26" class="s-violet dash flow"/>
+              <path d="M232 77c10 0 10 31 22 31"/><path d="M232 140c10 0 10-32 22-32"/>
+            </g>
+            {[
+              ['T01', 16, 85, 'past'], ['T02', 98, 43, 'mint'], ['T03', 98, 85, 'mint'], ['T04', 98, 127, 'violet'],
+              ['T05', 178, 64, 'cyan'], ['T06', 178, 127, 'cyan'], ['T07', 254, 95, 'past'],
+            ].map(([id, x, y, c]: any) => (
+              <g><rect x={x} y={y} width="54" height="26" rx="7" class="box"/><circle cx={x + 12} cy={y + 13} r="3" class={`f-${c}`}/><text x={x + 22} y={y + 16.5} class="ink">{id}</text></g>
+            ))}
+            <path d="M18 174h284" class="rule"/>
+            <g>
+              <circle cx="21" cy="190" r="3" class="f-past"/><text x="29" y="193.500">done</text>
+              <circle cx="73" cy="190" r="3" class="f-mint"/><text x="81" y="193.500">building</text>
+              <circle cx="148" cy="190" r="3" class="f-violet"/><text x="156" y="193.500">in review</text>
+              <circle cx="229" cy="190" r="3" class="f-cyan"/><text x="237" y="193.500">ready next</text>
+            </g>
+          </svg>
+        </div>
+        <div class="body"><p class="n">02</p><h3>{blocks[1][0]}</h3><p>{blocks[1][1]}</p></div>
+      </article>
+
+      <article class="panel reveal" style="--d:.14s">
+        <div class="diagram well">
+          <svg viewBox="0 0 320 208" role="img" aria-label="Diagram of a verified candidate: three reviewed task branches merge into one integration branch at an exact commit, which passes the full suite and a combined review. The step to main is dashed and marked as your decision.">
+            <text class="lbl" x="18" y="24">INTEGRATION BRANCH</text>
+            <text x="302" y="24" text-anchor="end" class="t-amber">your decision</text>
+            <g class="edge">
+              <path d="M62 56c34 0 30 38 62 38"/><path d="M62 94h62"/><path d="M62 132c34 0 30-38 62-38"/>
+              <path d="M214 94h40" class="s-amber dash"/>
+            </g>
+            {[['T04', 43], ['T05', 81], ['T06', 119]].map(([id, y]: any) => (
+              <g><rect x="16" y={y} width="46" height="26" rx="7" class="box"/><text x="39" y={y + 16.5} text-anchor="middle" class="ink">{id}</text>
+              <circle cx="62" cy={y + 13} r="5.5" class="tint-violet s-violet" stroke-width="1"/><path d={`M59.500 ${y + 13}l2 2 3.200-3.800`} class="edge s-violet"/></g>
+            ))}
+            <rect x="124" y="76" width="90" height="36" rx="9" class="tint-mint s-mint" stroke-opacity=".7"/>
+            <text x="169" y="91" text-anchor="middle" class="lbl">CANDIDATE</text>
+            <text x="169" y="104" text-anchor="middle" class="ink">d83b6fa</text>
+            <rect x="254" y="81" width="50" height="26" rx="7" class="tint-amber s-amber dash" stroke-opacity=".8"/>
+            <text x="279" y="97.500" text-anchor="middle" class="t-amber">main</text>
+            <path d="M18 158h284" class="rule"/>
+            <g>
+              <path d="M19 177l3 3 5-6" class="edge s-mint"/><text x="33" y="181" class="ink">full suite</text>
+              <path d="M19 193l3 3 5-6" class="edge s-mint"/><text x="33" y="197" class="ink">combined review</text>
+              <text x="302" y="181" text-anchor="end">on this exact SHA</text>
+              <text x="302" y="197" text-anchor="end">by a different model</text>
+            </g>
+          </svg>
+        </div>
+        <div class="body"><p class="n">03</p><h3>{blocks[2][0]}</h3><p>{blocks[2][1]}</p></div>
+      </article>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,52 @@
+---
+import Terminal from './Terminal.astro';
+const install = [
+  'git clone https://github.com/jensabrahamsson/jstack.git ~/jstack',
+  'mkdir -p ~/.claude/skills',
+  'ln -s ~/jstack/delegated-autonomy ~/.claude/skills/delegated-autonomy',
+  'ln -s ~/jstack/delivery-graph ~/.claude/skills/delivery-graph',
+  'ln -s ~/jstack/openai-usage ~/.claude/skills/openai-usage',
+];
+const init = [
+  'cd your-repo',
+  '~/jstack/delivery-graph/jstack --plan ops/PLAN.md init \\',
+  '  --until 2026-12-23T23:59:00+01:00 --delivery-boundary "merged to local main"',
+];
+const demo = ['python3 delivery-graph/examples/cockpit_demo.py > cockpit-demo.html'];
+---
+<style>
+  ol { list-style: none; margin: 0; padding: 0; display: grid; gap: clamp(1.75rem, 4vw, 3rem); }
+  li { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: clamp(1rem, 4vw, 3.5rem); align-items: start; }
+  .n { font: 500 var(--t-xs)/1 var(--mono); letter-spacing: .1em; color: var(--mint); margin: .35rem 0 .7rem; }
+  h3 { font-size: 1.3125rem; letter-spacing: -.03em; margin-bottom: .5rem; }
+  li p:last-child { color: var(--muted); margin: 0; font-size: 1rem; }
+  .name { margin-top: clamp(2.5rem, 5vw, 4rem); padding: clamp(1.25rem, 2.4vw, 1.9rem); display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: clamp(1rem, 4vw, 3.5rem); }
+  .name p { margin: 0; color: var(--muted); font-size: 1rem; max-width: none; }
+  @media (max-width: 860px) { li, .name { grid-template-columns: minmax(0, 1fr); } }
+</style>
+<section class="block" id="get-started" aria-labelledby="gs-h">
+  <div class="wrap">
+    <div class="section-head reveal">
+      <p class="eyebrow">Get started</p>
+      <h2 id="gs-h">Install and set up a project</h2>
+    </div>
+    <ol>
+      <li class="reveal">
+        <div><p class="n">01</p><h3>Install</h3><p>Clone the repository once and link each skill into place.</p></div>
+        <Terminal title="install" lines={install} />
+      </li>
+      <li class="reveal">
+        <div><p class="n">02</p><h3>Set up a project</h3><p>Existing files are never overwritten, and <code>--dry-run</code> shows what would be written.</p></div>
+        <Terminal title="your-repo" lines={init} />
+      </li>
+      <li class="reveal">
+        <div><p class="n">Optional</p><h3>Try the Cockpit without an agent</h3><p>Generate the demo page with fictional data, or <a href="/cockpit-demo/">open it here</a>.</p></div>
+        <Terminal title="jstack" lines={demo} />
+      </li>
+    </ol>
+    <div class="panel name reveal">
+      <h3>J-stack and <code>jstack</code></h3>
+      <p>The project is called <strong>J-stack</strong>, with a hyphen, so it is not confused with Java's <code>jstack</code> diagnostic tool. The command is still <code>jstack</code>. If a bare <code>jstack</code> on your <code>PATH</code> is the Java tool, invoke the CLI by its full path or put <code>delivery-graph</code> first on <code>PATH</code>.</p>
+    </div>
+  </div>
+</section>
