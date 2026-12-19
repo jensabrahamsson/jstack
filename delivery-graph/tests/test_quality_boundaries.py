@@ -51,7 +51,8 @@ class StrictVerdict(unittest.TestCase):
         check = {"id": "probe", "command": ["python3", "-m", "unittest"],
                  "result": STRICT, "criteria": ["AC1"]}
         pol = {"version": 1, "checks": [check]}
-        good = cli_run("probe", SHA_A, pol, enforcer=evaluate(REPORT))
+        ev = evaluate(REPORT)
+        good = cli_run("probe", SHA_A, pol, enforcer=ev, output_sha256=ev["output_sha256"])
         bad = dict(good, result="fail", enforcer=evaluate(dict(REPORT, verdict="BLOCKED")))
         def state(*records):
             return q._command_evidence(task("T", verifications=list(records)), check,
@@ -62,6 +63,19 @@ class StrictVerdict(unittest.TestCase):
         self.assertNotEqual("pass", state(dict(good, enforcer=dict(good["enforcer"], verdict=None))))
         self.assertNotEqual("pass", state(dict(good, enforcer=dict(good["enforcer"], blockers=["x"]))))
         self.assertNotEqual("pass", state(dict(good, policy_sha256="0" * 64)))
+        shared = dict(good, shared_id="cv-1")
+        for field, value, reason in (("output_sha256", "0" * 64, "digest"),
+                                     ("exit_outcome", "invalid", "exit outcome"),
+                                     ("problems", ["unresolved"], "problems")):
+            with self.subTest(field=field):
+                inconsistent = dict(good, enforcer=dict(ev, **{field: value}))
+                self.assertIn(reason, enforcer.enforcer_problem(check, inconsistent) or "")
+                self.assertEqual("fail", state(good, inconsistent))
+                self.assertEqual("fail", state(shared, inconsistent))
+                self.assertEqual("pass", state(inconsistent, good))
+        for digest in (None, "", "x" * 64):
+            invalid = dict(good, output_sha256=digest, enforcer=dict(ev, output_sha256=digest))
+            self.assertEqual("fail", state(invalid))
 
 
 class TestPaths(TempRepo):
@@ -92,6 +106,18 @@ class TestPaths(TempRepo):
             auth = dict(self.pol["authorization"], test_paths=paths)
             self.assertTrue(q.validate_policy(dict(self.pol, authorization=auth)), paths)
         self.assertTrue(q.validate_policy(dict(self.pol, authorization={"default_scope": "tests"})))
+
+    def test_tests_only_needs_commit_objects(self):
+        self.file.write_text("b")
+        tip = self.commit_all()
+        self.assertIsNone(q.test_path_problem(self.repo, self.pol, self.base, tip))
+        git(self.repo, "tag", "-a", "sample", "-m", "annotated", tip)
+        for base, head in [(git(self.repo, "rev-parse", self.base + "^{tree}"), tip),
+                           (self.base, git(self.repo, "rev-parse", tip + "^{tree}")),
+                           (self.base, git(self.repo, "rev-parse", "refs/tags/sample")),
+                           ("e" * 40, tip)]:
+            with self.subTest(base=base, head=head):
+                self.assertIn("commit IDs", q.test_path_problem(self.repo, self.pol, base, head) or "")
 
     def test_regular_files_and_local_tip(self):
         self.file.write_text("b")

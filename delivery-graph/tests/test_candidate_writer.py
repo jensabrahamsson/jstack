@@ -85,6 +85,55 @@ class CandidateWriter(TempRepo):
         self.assertEqual(self.cli("validate")[0], 0)
         self.assertEqual(self.cli("quality", "next")[0], 0)
 
+    def test_bound_shared_run_matches_each_covered_task(self):
+        command = [sys.executable, "-I", "-c",
+                   "import os,json; print(json.dumps(dict(verdict='PASS',blockers=[],"
+                   "invocation=json.loads(os.environ['JSTACK_INVOCATION']),"
+                   "assessments=[dict(rule='C1',status='pass')])))"]
+        self.policy["checks"][0].update(
+            command=command,
+            result=dict(format="json", require_pass=True, require=["C1"], bind_run=True))
+        self.write_policy_file(self.policy)
+        self.g["candidate_sha"] = self.commit_all("bound check")
+        self.save()
+        self.assertEqual(0, self.verify()[0])
+        self.assertEqual(0, self.cli("quality", "next")[0])
+        self.assertEqual(0, self.verify("--again")[0])
+        self.g = self.read()
+        first, second = self.g["candidate_verifications"]
+        self.assertNotEqual(first["invocation_id"], second["invocation_id"])
+        second["enforcer"]["invocation"] = first["enforcer"]["invocation"]
+        self.save()
+        self.assertEqual(1, self.cli("quality", "next")[0])
+
+    def test_strict_shared_pass_must_match_its_output(self):
+        report = {"verdict": "PASS", "blockers": [],
+                  "assessments": [{"rule": "C1", "status": "pass"}]}
+        self.policy["checks"][0].update(
+            command=[sys.executable, "-c", "print(%r)" % json.dumps(report)],
+            result={"require_pass": True, "format": "json", "require": ["C1"]})
+        self.write_policy_file(self.policy)
+        self.g["candidate_sha"] = self.commit_all("strict check")
+        self.save()
+        self.assertEqual(0, self.verify()[0])
+        self.assertEqual(0, self.cli("quality", "next")[0])
+        self.assertIn("already verified", self.verify()[1])
+        self.assertEqual(0, self.verify("--again")[0])
+        self.g = self.read()
+        records = self.g["candidate_verifications"]
+        self.assertEqual(2, len(records))
+        records[-1]["output_sha256"] = "0" * 64
+        self.save()
+        self.assertEqual(1, self.cli("quality", "next")[0])
+        for item in self.g["tasks"]:
+            self.assertEqual(set(), q.shared_pass_criteria(
+                self.g, item, self.g["candidate_sha"], self.repo))
+        code, out = self.verify()
+        self.assertEqual(0, code, out)
+        self.assertNotIn("already verified", out)
+        self.assertEqual(3, len(self.read()["candidate_verifications"]))
+        self.assertEqual(0, self.cli("quality", "next")[0])
+
     def test_parallel_branches_to_one_run_then_one_repair(self):
         code, out = self.cli("quality", "next", "--json")
         self.assertEqual(code, 1, out)

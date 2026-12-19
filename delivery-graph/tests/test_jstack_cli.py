@@ -2321,6 +2321,36 @@ class RunVerification(TempDir):
         self.assertTrue(rec["timed_out"])
         self.assertIn("start", rec["output_tail"])
 
+    def test_verification_refuses_git_checkout_overrides(self):
+        self.commit_task_work()
+        self.candidate_checkout()
+        before = self.write_plan_with([self.t1()], candidate_sha=self.candidate)
+        gitdir = git(self.candidate_path, "rev-parse", "--absolute-git-dir")
+        for key, value in (("GIT_DIR", gitdir), ("GIT_WORK_TREE", self.candidate_path),
+                           ("GIT_COMMON_DIR", gitdir), ("GIT_INDEX_FILE", os.path.join(gitdir, "index"))):
+            with self.subTest(key=key):
+                code, out = run_cli(
+                    "--plan", self.plan, "--repo", self.repo, "run-verification", "T1",
+                    "--criteria", "AC1", "--lock-dir", self.lock_dir,
+                    "--env", key + "=" + value, "--", "git", "rev-parse", "HEAD")
+                self.assert_refused(code, out, before, key)
+                self.assertNotIn(value, out)
+
+    def test_parent_git_context_cannot_relabel_verified_head(self):
+        # Same files, different commit. A clean status cannot distinguish these.
+        git(self.repo, "commit", "--allow-empty", "-qm", "different revision")
+        gitdir = git(self.repo, "rev-parse", "--absolute-git-dir")
+        before = self.plan_bytes()
+        with unittest.mock.patch.dict(os.environ, {"GIT_DIR": gitdir, "GIT_WORK_TREE": self.worktree}):
+            code, out = self.run_verification("git", "rev-parse", "HEAD")
+        self.assert_refused(code, out, before, "GIT_DIR")
+        self.assertNotIn(gitdir, out)
+        code, out = self.run_verification("git", "rev-parse", "HEAD")
+        self.assertEqual(code, 0, out)
+        record, = self.records()
+        self.assertEqual(record["revision"], self.head)
+        self.assertEqual(record["output_tail"].strip(), self.head)
+
     def test_cleaned_environment_and_secret_scrubbing(self):
         # Parent secrets never reach the child; an explicit --env
         # value reaches it but is scrubbed from the stored tail.

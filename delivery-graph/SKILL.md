@@ -191,6 +191,10 @@ trace and trust boundary.
 
 Where configured, require the [trusted readiness report](reference/quality-policy.schema.md#implementation-readiness)
 before implementation. Refer missing human decisions to the operator.
+When a choice implies specific tests, link their mandatory candidate commands
+and rule IDs in `readiness[].required_checks`. Check the project's probe
+actually exercises that choice. Use `result.bind_run` if the verifier
+supports per-execution identity.
 Use the wave output to avoid conflicting starts. Inspect infrastructure
 and integration failures before assigning a code repair. In Cockpit,
 open Overview for live agents and the run schedule, then Quality for the
@@ -218,6 +222,13 @@ the task's work. Keep the builder's worktree assigned to the task. This option
 only selects the checkout for the verification run. The same locks, clean-tree
 checks and evidence recording apply. Without the option, verification continues
 to use the task worktree.
+
+Run verification with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` and
+`GIT_INDEX_FILE` unset. The runner refuses these variables in the parent
+environment and in `--env`, even when they point to the selected checkout.
+This keeps Git's revision lookup consistent with the command's starting
+directory. A script can still switch directories itself. Use trusted checks
+that run in the selected checkout.
 
 With `--check-id`, the check must be candidate-stage, and the candidate
 checkout's quality policy must equal the repository's (a different policy is

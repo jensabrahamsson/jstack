@@ -150,6 +150,11 @@ required rule assessments must agree. Duplicate JSON keys are invalid.
 Without this option an exit-only command still uses its exit code. The
 existing JSON assessment format remains available.
 
+For strict checks the stored evaluation must also have a passing exit
+outcome, an empty problems list and the same SHA-256 digest of stdout as
+the CLI record. A mismatch requires a rerun. This detects inconsistent
+records within a plan. It cannot authenticate an edited plan.
+
 For strict checks a later failed CLI run at the same revision blocks a
 previous task pass. If shared and individual evidence both exist, resolve
 failures in each. Plan evidence is local. CI reruns mandatory commands.
@@ -158,6 +163,22 @@ The trusted verifier must bind its input to the expected base, candidate,
 approved scope, decision digests, run identity and expiry before emitting
 this result. A report that says PASS cannot authenticate itself. Keep
 the verifier and approval source outside the change's control.
+
+### Correlating a report with a command
+
+Set `result.bind_run` to `true` on a strict JSON check to reject stale
+stdout from an earlier execution, even at the same commit. Each execution
+receives `JSTACK_INVOCATION` as JSON with a new `id` (32 lowercase hex
+characters), `check` (policy check ID) and `revision` (checked-out commit).
+Pass this object to the verifier before it starts. Return the same object
+in the report's `invocation` field alongside the verdict and assessments.
+
+This value is public. A wrapper that copies it onto saved output defeats
+the check. The trusted runner must verify the underlying evidence. Local
+records remain reusable under the usual cache rules. Use `--again` for a
+fresh execution. CI requires exactly one result per selected mandatory
+command, including when binding is disabled. A separate `--no-rerun`
+job delegates those commands to the required `--rerun-only` job.
 
 ## Structured review result
 
@@ -304,6 +325,29 @@ existing workflow. The following pin is fictional.
 }
 ```
 
+To require a test of the selected design, add a `required_checks` map
+to the readiness rule. For example, add
+`"required_checks": {"roundtrip": ["retain", "deliver"]}` and include
+the following entry in the policy's `checks` array.
+
+```json
+{
+  "id": "roundtrip", "kind": "command", "stage": "candidate",
+  "mandatory": true, "criteria": ["AC1"], "command": ["roundtrip-probe"],
+  "result": {"format": "json", "require_pass": true, "bind_run": true,
+             "require": ["retain", "deliver"]}
+}
+```
+
+Here the probe must show that a first record survives and a second one
+is delivered. The project translates its approved choice into rule IDs
+and owns the probe. The values in the map name `result.require` rules.
+The separate `criteria` list names acceptance criteria. Policy validation
+rejects missing checks, advisory checks, missing required rules and checks
+that could skip a listed task. Omit selectors or include every task in
+`applies_to.tasks`. A path filter alone cannot guarantee coverage.
+Run-specific additions cannot replace a required policy entry.
+
 A trusted operator or CI publisher verifies the current authorization,
 signatures, signer membership, mandate and expiry, then supplies a fresh
 report at `$JSTACK_READINESS_DIR/formatter.json`. Set this environment
@@ -326,9 +370,11 @@ The expected fields are as follows.
 | `activities` | Each required name maps to `status` of `completed` or `reused`, nonempty `version`, `artifacts` paths and a `sha256` map keyed by those paths. |
 
 See `tests/test_readiness.py` for a complete synthetic packet. The checker
-compares each regular nonempty Git blob at the approved pin and the artifact
-in the supplied checkout with its recorded digest. Symlinks and path traversal
-are refused. A pending decision, absent activity, stale file or unmatched
+requires the pinned object itself to be a commit in the specification
+repository. A tree or annotated tag with identical files is insufficient.
+The checker compares each regular nonempty Git blob at that commit and
+the artifact in the supplied checkout with its recorded digest. Symlinks and
+path traversal are refused. A pending decision, absent activity, stale file or unmatched
 scope blocks only the specified tasks locally. CI checks every protected
 scope because a change cannot choose its own authorization. The evidence
 job uses base task IDs and the protected policy. Changing or removing a base
