@@ -150,15 +150,21 @@ class TestNoBypass(AgentCase):
                 agents.audit_argv(argv, "read")
 
     def test_audit_does_not_scan_the_prompt_argument(self):
-        # A prompt (final element) that merely mentions a banned setting
-        # in prose is data, not a bypass flag.
-        agents.audit_argv(
-            ["x", "exec", "-s", "read-only",
-             "explain why danger-full-access and bypassPermissions are refused"],
-            "read")
-        # The same substring outside the prompt position still refuses.
-        with self.assertRaises(agents.AgentProfileError):
-            agents.audit_argv(["x", "-s", "danger-full-access", "<prompt>"], "read")
+        # An explicitly located prompt (the compile path passes
+        # prompt_index) that merely mentions a banned setting in prose
+        # is data, not a bypass flag.
+        argv = ["x", "exec", "-s", "read-only",
+                "explain why danger-full-access and bypassPermissions are refused"]
+        agents.audit_argv(argv, "read", prompt_index=len(argv) - 1)
+        # The same substring outside a located prompt still refuses,
+        # including as the trailing element of a standalone audit (no
+        # prompt_index): with no located prompt, every element is
+        # scanned for banned substrings.
+        for standalone in (["x", "-s", "danger-full-access", "<prompt>"],
+                           ["x", "-s", "danger-full-access"],
+                           ["x", "--permission-mode", "bypassPermissions"]):
+            with self.assertRaises(agents.AgentProfileError):
+                agents.audit_argv(standalone, "read")
 
     def test_prompt_mentioning_banned_settings_still_compiles(self):
         prompt = "explain why danger-full-access and bypassPermissions are refused"

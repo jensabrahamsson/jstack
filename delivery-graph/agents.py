@@ -190,14 +190,13 @@ class AgentProfileError(Exception):
 def audit_argv(argv, profile, prompt_index=None):
     """Raise AgentProfileError if argv carries a permission-bypass token.
 
-    The prompt argument itself is data, not a flag: it is never scanned
-    for banned substrings, so a prompt that merely mentions e.g.
+    The prompt argument itself is data, not a flag: when the caller
+    names it with ``prompt_index`` (the compile path does), it is never
+    scanned, so a prompt that merely mentions e.g.
     ``danger-full-access`` in prose still compiles (a prompt that could
     be parsed as a flag is refused separately, in compile_agent_argv).
-    ``prompt_index`` names the prompt element; when it is not given, the
-    final element is the prompt (the codex/muse/agy argv shape), which
-    is likewise exempt from the substring scan. Prefix (flag-shaped)
-    checks still apply to an unlocated final element."""
+    A standalone audit (no ``prompt_index``) scans every element,
+    including the last: there is no located prompt to exempt."""
     argv = list(argv)
     if prompt_index is None:
         prompt_index = len(argv) - 1 if argv else None
@@ -215,8 +214,6 @@ def audit_argv(argv, profile, prompt_index=None):
                 raise AgentProfileError(
                     "refused: argv element %r is a permission-bypass flag; "
                     "profile %s never compiles one" % (token, profile))
-        if index == prompt_index:
-            continue  # final prompt element: no banned-substring scan
         for needle in BANNED_SUBSTRINGS:
             if needle in token:
                 raise AgentProfileError(

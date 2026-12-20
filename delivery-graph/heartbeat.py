@@ -645,7 +645,7 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
                                  % (shlex.join(cmd), rc, out.strip()))
     try:
         _update_graph(plan, record_heartbeat)
-    except (HeartbeatError, _jc().PlanError):
+    except (HeartbeatError, _jc().PlanError, OSError):
         # Mandate moved under us, or the plan could not be saved: the scheduler
         # job is already bootstrapped, so roll it back either way (a retry must
         # not see a phantom install whose graph record was never written).
@@ -802,6 +802,8 @@ def _pid_alive(pid):
         os.kill(int(pid), 0)
     except ProcessLookupError:
         return False
+    except TypeError:
+        return False  # corrupt pid (e.g. a list from tampered info.json): not alive
     except (PermissionError, ValueError, OverflowError):
         return True if not isinstance(pid, str) or pid.isdigit() else False
     except OSError:
@@ -829,10 +831,16 @@ def _lock_identity(lock):
 @contextlib.contextmanager
 def _run_mutex(state):
     """Short flock on a sidecar file: acquirers and stale-lock recoverers take turns.
-    The kernel drops it when its holder dies, so it can never go stale itself."""
-    if fcntl is None:
-        yield
-        return
+    The kernel drops it when its holder dies, so it can never go stale itself.
+
+    Fails closed where `fcntl` is missing (like messages/projects):
+    without the flock the stale-lock recovery cannot be serialised, so
+    the caller refuses instead of proceeding unlocked."""
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        raise HeartbeatError(
+            "cannot lock the heartbeat state: this platform has no "
+            "fcntl.flock, so the run lock cannot be held safely; "
+            "refusing instead of running unlocked")
     os.makedirs(state, exist_ok=True)
     with open(os.path.join(state, "run.mutex"), "a+", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
@@ -873,10 +881,11 @@ def _acquire_run_lock(ctx, state, stale_after):
             except OSError:
                 continue
             if _lock_identity(grave) != judged:
-                try:
-                    os.rename(grave, lock)  # not what was judged stale: restore it
-                except OSError:
-                    pass  # leave the grave in place rather than delete a possibly live lock
+                if not os.path.lexists(lock):
+                    try:
+                        os.rename(grave, lock)  # not what was judged stale: restore it
+                    except OSError:
+                        pass  # leave the grave in place rather than delete a possibly live lock
                 return False
             _rmtree(grave)
             continue
@@ -909,10 +918,11 @@ def release_run_lock(state):
     except OSError:
         return
     if _lock_identity(grave) != judged:
-        try:
-            os.rename(grave, lock)  # not the lock we judged: restore it
-        except OSError:
-            pass  # leave the grave in place rather than clobber a live lock
+        if not os.path.lexists(lock):
+            try:
+                os.rename(grave, lock)  # not the lock we judged: restore it
+            except OSError:
+                pass  # leave the grave in place rather than clobber a live lock
         return
     _rmtree(grave)
 

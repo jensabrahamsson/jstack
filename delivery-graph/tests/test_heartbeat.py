@@ -6,6 +6,7 @@ import io
 import json
 import os
 import plistlib
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1215,6 +1216,92 @@ class ReleaseReviewFixTests(Base):
             hb.release_run_lock(state)
         self.assertTrue(os.path.isdir(lock))
         self.assertEqual(open(os.path.join(lock, "pid")).read(), "424242")
+        self.assertEqual([n for n in os.listdir(state) if ".release." in n], [])
+
+    def test_install_rolls_back_on_oserror_after_bootstrap(self):
+        # save_plan failing with a raw OSError (disk full, permission)
+        # after the scheduler bootstrap must roll the job back too: no
+        # phantom loaded job whose graph record was never written.
+        with unittest.mock.patch.object(hb, "_update_graph",
+                                        side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.install()
+        self.assertFalse(os.path.exists(self.spec()["plist_path"]))
+        self.assertIn(["launchctl", "bootout", "gui/501/" + self.spec()["label"]],
+                      self.runner.calls)
+
+    def test_run_mutex_fails_closed_without_fcntl(self):
+        # Without fcntl.flock the mutex must refuse, never yield
+        # unlocked (like messages/projects), and the body must not run.
+        entered = []
+        with unittest.mock.patch.object(hb, "fcntl", None):
+            with self.assertRaises(hb.HeartbeatError):
+                with hb._run_mutex(os.path.join(self.tmp, "mutex-state")):
+                    entered.append(True)
+        self.assertEqual(entered, [])
+
+    def test_session_live_corrupt_pid_is_stale_not_a_crash(self):
+        # int(pid) on a non-scalar pid (a list/dict in a corrupt
+        # info.json) raises TypeError: session_live must report the
+        # session stale, not crash.
+        state = os.path.join(self.tmp, "pid-state")
+        lock = os.path.join(state, "session.lock")
+        os.makedirs(lock)
+        for pid in (["4242"], {"pid": 4242}):
+            self.assertFalse(hb._pid_alive(pid), pid)
+            with open(os.path.join(lock, "info.json"), "w") as fh:
+                fh.write(json.dumps(
+                    {"pid": pid, "host": socket.gethostname(),
+                     "ts": "2026-12-05T11:59:00+00:00", "ttl_seconds": 3600}))
+            live, _info = hb.session_live(self.ctx, state)
+            self.assertFalse(live, pid)
+
+    def test_release_run_lock_restore_never_clobbers_a_foreign_lock(self):
+        # Restore path: our grave's identity no longer matches what we
+        # judged, and another runner's empty lock now sits at the lock
+        # path. Renaming the grave back must not clobber that foreign
+        # lock (rename onto an empty dir succeeds), so the foreign
+        # inode must survive untouched.
+        state = os.path.join(self.tmp, "rel-clobber-state")
+        lock = os.path.join(state, "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write(str(os.getpid()))
+        real_identity = hb._lock_identity
+        foreign = []
+
+        def fake_identity(path):
+            if path == lock:
+                return real_identity(path)
+            if not os.path.lexists(lock):
+                os.mkdir(lock)  # foreign lock, pid file not written yet
+                foreign.append(os.stat(lock).st_ino)
+            return ("999999", 0, 0)  # grave is not the lock we judged
+
+        with unittest.mock.patch.object(hb, "_lock_identity", fake_identity):
+            hb.release_run_lock(state)
+        self.assertEqual(len(foreign), 1)  # the restore branch really ran
+        self.assertTrue(os.path.isdir(lock))
+        self.assertEqual(os.stat(lock).st_ino, foreign[0])
+
+    def test_release_run_lock_restores_grave_when_path_absent(self):
+        # Same restore branch, but nobody took the lock path: the grave
+        # (identity changed under us) is put back intact.
+        state = os.path.join(self.tmp, "rel-restore-state")
+        lock = os.path.join(state, "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write(str(os.getpid()))
+        real_identity = hb._lock_identity
+
+        def fake_identity(path):
+            if path == lock:
+                return real_identity(path)
+            return ("999999", 0, 0)
+
+        with unittest.mock.patch.object(hb, "_lock_identity", fake_identity):
+            hb.release_run_lock(state)
+        self.assertEqual(open(os.path.join(lock, "pid")).read(), str(os.getpid()))
         self.assertEqual([n for n in os.listdir(state) if ".release." in n], [])
 
 
