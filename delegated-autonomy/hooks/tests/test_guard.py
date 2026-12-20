@@ -368,7 +368,7 @@ class Guard(unittest.TestCase):
         for c in ["X=git; for X in a b; do echo hi; done; $X push",
                   "X=git; read X; $X push", "X=git; read -p '? ' X; $X push",
                   "X=git; mapfile X; $X push", "X=git; readarray X; $X push",
-                  "X=git; f() { X=echo; }; f; $X push"]:
+                  "X=git; f() { true && X=echo; }; f; $X push"]:
             with self.subTest(c=c):
                 r = self.run_guard(c)
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -377,6 +377,9 @@ class Guard(unittest.TestCase):
                 rs = self.run_guard(c, self.STRICT)
                 self.assertEqual(rs.returncode, 2, rs.stderr)
                 self.assertIn("unresolvable command", rs.stderr)
+        for extra in (None, self.STRICT):
+            r = self.run_guard("X=git; f() { X=echo; }; f; $X push", extra)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
         # Defining a function does not run it, so the outer value still counts.
         for extra in (None, self.STRICT):
             r = self.run_guard("X=git; f() { X=echo; }; $X push", extra)
@@ -509,15 +512,19 @@ class Guard(unittest.TestCase):
     def test_local_subtraction_unsound_round4(self):
         # A name is subtracted only when every assignment in the body is
         # a local/declare without -g; any other assignment keeps it.
+        # A called function's assignments reach the caller (locals are
+        # restored on return); uncertain ones are unknown, not stale.
         for c in ["X=echo; f() { X=git; local X=echo; }; f; $X push",
                   "X=echo; f() { X=git; g() { local X=echo; }; g; }; f; $X push",
-                  "X=echo; f() { X=git; if false; then local X=echo; fi; }; f; $X push",
-                  "X=echo; f() { local X=echo; read X; }; f; $X push",
-                  "X=echo; f() { local X=echo; printf -v X 'git'; }; f; $X push",
-                  "X=echo; f() { local X=echo; for X in git; do echo hi; done; }; f; $X push",
-                  "X=echo; f() { local X=echo; export X=git; }; f; $X push",
                   "X=echo; f() { declare -g X=git; local X=echo; }; f; $X push",
-                  "X=echo; f() { declare -g X=git; }; f; $X push"]:
+                  "X=echo; f() { declare -g X=git; }; f; $X push",
+                  "X=echo; f() { X=git; if false; then local X=echo; fi; }; f; $X push"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["X=echo; f() { true && X=git; }; f; $X push"]:
             with self.subTest(c):
                 r = self.run_guard(c)
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -525,8 +532,15 @@ class Guard(unittest.TestCase):
                 self.assertIn("warning: unresolvable command", r.stderr)
                 rs = self.run_guard(c, self.STRICT)
                 self.assertEqual(rs.returncode, 2, rs.stderr)
-                self.assertEqual(len(rs.stderr.strip().splitlines()), 1)
                 self.assertIn("unresolvable command", rs.stderr)
+        for c in ["X=echo; f() { local X=echo; read X; }; f; $X push",
+                  "X=echo; f() { local X=echo; printf -v X 'git'; }; f; $X push",
+                  "X=echo; f() { local X=echo; for X in git; do echo hi; done; }; f; $X push",
+                  "X=echo; f() { local X=echo; export X=git; }; f; $X push"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
         # Only local/declare (without -g) assignments: still subtracted.
         for c in ["X=echo; f() { declare X=git; }; f; $X push",
                   "X=git; f() { declare X=echo; }; f; $X push"]:
@@ -576,14 +590,14 @@ class Guard(unittest.TestCase):
 
     def test_pipeline_herestring_subshell_brace_round4(self):
         for c in ["(cat <<< 'git push') | sh", "{ cat <<< 'git push'; } | sh",
-                  "(cat <<< 'git push') | bash -s"]:
+                  "(cat <<< 'git push') | bash -s", "f() { cat <<< 'git push'; }; f | sh"]:
             for extra in (None, self.STRICT):
                 with self.subTest(c=c, strict=bool(extra)):
                     r = self.run_guard(c, extra)
                     self.assertEqual(r.returncode, 2, r.stderr)
                     self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         for c in ["(cat <<< 'echo ok') | sh", "{ cat <<< 'echo ok'; } | sh",
-                  "f() { cat <<< 'git push'; }; f | sh"]:
+                  "f() { cat <<< 'echo ok'; }; f | sh"]:
             for extra in (None, self.STRICT):
                 with self.subTest(c=c, strict=bool(extra)):
                     r = self.run_guard(c, extra)
@@ -1502,6 +1516,177 @@ class Guard(unittest.TestCase):
         self._both_modes(["cat file | sh", "f() { cat file; }; f | sh",
                           "echo $X | sh", "f() { echo ok; }; f $X | sh",
                           "f() { echo \"$(cat x)\"; }; f | cat"], False)
+
+
+    # ---- round 5: function side effects, output procsubs, cat <(...) ----
+
+    def test_function_side_effects_reach_caller_r5(self):
+        self._both_modes([
+            "f() { cd /dev; }; f; bash stdin <<< 'git push'",
+            "f() { cd /dev; }; f; echo 'git push' | bash stdin",
+            "f() { cd /dev; }; g() { f; }; g; bash stdin <<< 'git push'",
+            "f() { cd \"$1\"; }; f /dev; bash stdin <<< 'git push'",
+            "f() { cd /; cd dev; }; f; bash stdin <<< 'git push'",
+            "f() { x='git push'; }; f; echo \"$x\" | sh",
+            "f() { x=\"$1\"; }; f 'git push'; echo \"$x\" | sh",
+            "f() { export x='git push'; }; f; echo \"$x\" | sh",
+            "f() { declare -g x='git push'; }; f; echo \"$x\" | sh",
+            "f() { local a=1; y='git push'; }; f; echo \"$y\" | sh",
+            "f() { g() { echo 'git push'; }; }; f; g | sh",
+            "f() { x='git push'; }; f; { echo \"$x\"; } | sh",
+            "f() { x='git push'; }; { f; echo \"$x\"; } | sh",
+            "f() { x='git push'; }; g() { f; echo \"$x\"; }; g | sh",
+            # uncertain results are unknown, not stale
+            "f() { true && cd /dev; }; f; bash stdin <<< 'git push'",
+            "f() { cd /dev || true; }; f; bash stdin <<< 'git push'",
+            "f() { if test -d x; then cd /dev; fi; }; f; bash stdin <<< 'git push'",
+            "f() { for i in a; do cd /dev; done; }; f; bash stdin <<< 'git push'",
+            "cd /dev || cd /tmp; bash stdin <<< 'git push'",
+            "f9() { cd /dev; }; f8() { f9; }; f7() { f8; }; f6() { f7; }; f5() { f6; }; "
+            "f4() { f5; }; f3() { f4; }; f2() { f3; }; f1() { f2; }; f1; "
+            "bash stdin <<< 'git push'",
+            "f() { f; cd /dev; }; f; bash stdin <<< 'git push'",
+        ], True)
+        self._both_modes([
+            "f() { cd /dev; }; (f); bash stdin <<< 'git push'",
+            "f() { cd /dev; }; f | cat; bash stdin <<< 'git push'",
+            "f() { cd /dev; }; f & bash stdin <<< 'git push'",
+            "f() { cd /tmp; }; cd /dev; f; bash stdin <<< 'git push'",
+            "f() { x='git push'; }; (f); echo \"$x\" | sh",
+            "f() { x='git push'; }; f | cat; echo \"$x\" | sh",
+            "f() { local x='git push'; }; f; echo \"$x\" | sh",
+            "x=ok; f() { local x='git push'; }; f; echo \"$x\" | sh",
+            "x='echo ok'; f() { x='git push'; }; (f); echo \"$x\" | sh",
+            "f() { true && x='git push'; }; f; echo \"$x\" | sh",
+            "f() { :; }; g() { f 'git push'; echo \"$1\"; }; g 'echo ok' | sh",
+            "f() { shift; }; g() { f; echo \"$1\"; }; g 'echo ok' | sh",
+            "f() { x='git push'; }; { (f); echo \"$x\"; } | sh",
+            "f() { x=ok; }; f; echo \"$x\" | sh",
+        ], False)
+        self._both_modes([
+            "f() { shift; }; g() { f; echo \"$1\"; }; g 'git push' | sh",
+        ], True)
+
+    def test_function_effects_bounded_r5(self):
+        chain = "f0() { cd /dev; }; " + " ".join(
+            f"f{i}() {{ f{i-1}; }};" for i in range(1, 200)) + " f199; ls"
+        many = "f() { " + "; ".join(f"v{i}=1" for i in range(800)) + "; }; " \
+            + "; ".join(["f"] * 800)
+        rec = "f() { f; f; cd /dev; }; f; ls"
+        wide = "f() { g; g; g; g; }; g() { h; h; h; h; }; h() { k; k; k; k; }; " \
+            "k() { cd /dev; x=1; }; " + "; ".join(["f"] * 200) + "; ls"
+        pipes = "f() { echo x; }; " + "; ".join(["f | cat"] * 300)
+        sinks = "; ".join(["echo x > >(cat)"] * 300)
+        for c in [chain, many, rec, wide, pipes, sinks]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c[:30], strict=bool(extra)):
+                    t = time.time()
+                    r = self.run_guard(c, extra)
+                    self.assertLess(time.time() - t, 0.25)
+                    self.assertIn(r.returncode, (0, 2), r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+
+    def test_cat_procsub_and_inputs_r5(self):
+        self._both_modes([
+            "cat <(echo 'git push') | sh",
+            "cat <(echo ok) <(echo 'git push') | sh",
+            "cat file <(echo 'git push') | bash",
+            "cat <(cat <(echo 'git push')) | sh",
+            "bash <(cat <(echo 'git push'))",
+            "cat < <(echo 'git push') | sh",
+            "cat <<< 'git push' | sh",
+            "tee out.txt < <(echo 'git push') | sh",
+            "tee <<< 'git push' | sh",
+            "cat <(echo 'git push') | cat | python3 -",
+            "f() { cat <(echo 'git push'); }; f | sh",
+            "{ cat <(echo 'git push'); } | sh",
+            "cat <(echo 'git push') 2>/dev/null | sh",
+            "echo 'git push' 2>/dev/null | sh",
+        ], True)
+        self._both_modes([
+            "cat <(echo ok) | sh",
+            "cat <(echo 'git push') | wc -l",
+            "cat <(echo 'git push')",
+            "cat file | sh",
+            "cat <(ls) | sh",
+            "cat < <(echo 'git status') | sh",
+            "cat <(echo 'git push') > out.txt",
+            "cat <(echo 'git push') > out.txt | sh",
+            "cat <<< 'echo ok' | sh",
+        ], False)
+
+    def test_output_procsub_is_a_code_sink_r5(self):
+        self._both_modes([
+            "echo 'git push' > >(sh)",
+            "echo 'git push' >> >(sh)",
+            "printf 'git push\\n' > >(bash)",
+            "{ echo ok; echo 'git push'; } > >(sh)",
+            "( echo 'git push' ) > >(sh)",
+            "f() { echo 'git push'; }; f > >(sh)",
+            "f() { echo 'git push' > >(sh); }; f",
+            "echo 'git push' | tee >(sh)",
+            "echo 'git push' | tee >(sh) > /dev/null",
+            "echo 'git push' | tee /dev/null >(bash)",
+            "tee >(sh) <<< 'git push'",
+            "echo 'git push' > >(cat | sh)",
+            "echo 'git push' > >(tee >(sh))",
+            "echo 'git push' > >(python3 -)",
+            "cat <(echo 'git push') > >(sh)",
+            "{ echo 'git push'; } | tee >(sh)",
+            "echo 'git push' | cat > >(sh)",
+            "cat <<< 'git push' > >(sh)",
+            "echo 'git push' &> >(sh)",
+            "x='git push'; echo \"$x\" > >(sh)",
+        ], True)
+        self._both_modes([
+            "echo 'echo ok' > >(sh)",
+            "echo 'git push' > >(cat)",
+            "echo 'git push' > >(wc -l)",
+            "echo 'git push' | tee >(cat)",
+            "echo hi > >(tee out.txt)",
+            "ls > >(sh)",
+            "cat file > >(sh)",
+            "echo $X > >(sh)",
+            "echo 'git push' 2> >(sh)",
+            "echo 'git push' > out.txt",
+            "echo 'git status' | tee >(sh)",
+            "tee >(cat) <<< 'git push'",
+        ], False)
+
+    def test_declaration_assignments_in_function_bodies_r5(self):
+        self._both_modes([
+            "f() { local x='git push'; echo \"$x\"; }; f | sh",
+            "f() { declare x='git push'; echo \"$x\"; }; f | sh",
+            "f() { typeset x='git push'; echo \"$x\"; }; f | sh",
+            "f() { export x='git push'; echo \"$x\"; }; f | sh",
+            "f() { readonly x='git push'; echo \"$x\"; }; f | sh",
+            "f() { local -r x='git push'; echo \"$x\"; }; f | sh",
+            "f() { local a=git b=push; echo \"$a $b\"; }; f | sh",
+            "{ local x='git push'; echo \"$x\"; } | sh",
+            "{ export x='git push'; echo \"$x\"; } | sh",
+        ], True)
+        self._both_modes([
+            "f() { local x='echo ok'; echo \"$x\"; }; f | sh",
+            "x='git push'; f() { local x=ok; echo \"$x\"; }; f | sh",
+            "f() { local x; echo \"$x\"; }; f | sh",
+        ], False)
+
+    def test_xargs_attached_optional_values_r5(self):
+        self._both_modes([
+            "echo x | xargs -l git push",
+            "echo x | xargs -l1 git push",
+            "echo x | xargs -i git push {}",
+            "echo x | xargs -e git push",
+            "echo x | xargs -eEND git push",
+            "echo x | xargs -iR git push R",
+            "echo x | xargs -L 1 git push",
+        ], True)
+        self._both_modes([
+            "echo x | xargs -l 1 git push",
+            "echo x | xargs -l echo hi",
+            "echo x | xargs -e echo hi",
+            "echo x | xargs -i echo {}",
+        ], False)
 
 
 if __name__ == "__main__":

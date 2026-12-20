@@ -282,7 +282,7 @@ class _Budget:
     """
 
     __slots__ = ("tokens", "nodes", "records", "resolved_chars", "func_cache",
-                 "lit_steps")
+                 "lit_steps", "fx_steps")
 
     def __init__(self):
         self.tokens = 0
@@ -291,6 +291,7 @@ class _Budget:
         self.resolved_chars = 0
         self.func_cache = {}
         self.lit_steps = 0
+        self.fx_steps = 0
 
     def charge_tokens(self):
         self.tokens += 1
@@ -902,7 +903,15 @@ class _Parser:
         items = []
         while True:
             while self.peek()[0] == "OP" and self.peek()[1] in (";", "&", "\n", "&&", "||"):
-                self.take()
+                op = self.take()[1]
+                if op == "&&":
+                    # What follows may not run: effects after this point
+                    # are uncertain in a function call's effects.
+                    items.append(("cond",))
+                elif op == "||":
+                    # An alternative: the previous command's effects may
+                    # or may not have happened.
+                    items.append(("cond", "alt"))
             t = self.peek()
             if t[0] == "EOF":
                 break
@@ -913,10 +922,12 @@ class _Parser:
             if self.word_text(t) in stop_words:
                 break
             elems, piped = self.parse_pipeline(depth)
-            if piped:
-                items.append(("pipeline", elems))
-            else:
-                items.extend(elems)
+            node_items = [("pipeline", elems)] if piped else elems
+            if self.peek() == ("OP", "&"):
+                # A background command runs in a subshell: its state
+                # changes do not reach the rest of the list.
+                node_items = [("subshell", node_items, [])]
+            items.extend(node_items)
         return items
 
     def parse_pipeline(self, depth):
@@ -970,7 +981,7 @@ class _Parser:
             self.take()
             nodes = self.parse_list(set(), {"do"}, depth + 1)
             self.expect_word("do")
-            nodes += self.parse_list(set(), {"done"}, depth + 1)
+            nodes += [("cond",)] + self.parse_list(set(), {"done"}, depth + 1)
             self.expect_word("done")
             return nodes
         if lit in ("for", "select"):
@@ -1018,15 +1029,16 @@ class _Parser:
         self.take()  # if / elif handled by caller loop below
         nodes = self.parse_list(set(), {"then", "elif", "else", "fi"}, depth + 1)
         self.expect_word("then")
-        nodes += self.parse_list(set(), {"elif", "else", "fi"}, depth + 1)
+        nodes += [("cond",)] + self.parse_list(set(), {"elif", "else", "fi"}, depth + 1)
         while self.word_text(self.peek()) == "elif":
             self.take()
-            nodes += self.parse_list(set(), {"then", "elif", "else", "fi"}, depth + 1)
+            nodes += [("cond", "alt")] + self.parse_list(
+                set(), {"then", "elif", "else", "fi"}, depth + 1)
             self.expect_word("then")
             nodes += self.parse_list(set(), {"elif", "else", "fi"}, depth + 1)
         if self.word_text(self.peek()) == "else":
             self.take()
-            nodes += self.parse_list(set(), {"fi"}, depth + 1)
+            nodes += [("cond", "alt")] + self.parse_list(set(), {"fi"}, depth + 1)
         self.expect_word("fi")
         return nodes
 
@@ -1049,7 +1061,7 @@ class _Parser:
             while self.peek()[0] == "OP" and self.peek()[1] in (";", "\n", "&"):
                 self.take()
             self.expect_word("do")
-            nodes += self.parse_list(set(), {"done"}, depth + 1)
+            nodes += [("cond",)] + self.parse_list(set(), {"done"}, depth + 1)
             self.expect_word("done")
             return nodes
         data = [self.take()[1]]
@@ -1058,7 +1070,7 @@ class _Parser:
         while self.peek()[0] == "OP" and self.peek()[1] in (";", "\n", "&"):
             self.take()
         self.expect_word("do")
-        nodes = [("forvar", data[0]), ("datawords", data)]
+        nodes = [("forvar", data[0]), ("datawords", data), ("cond",)]
         nodes += self.parse_list(set(), {"done"}, depth + 1)
         self.expect_word("done")
         return nodes
@@ -1092,6 +1104,7 @@ class _Parser:
                     pat.append([("lit", t[1])])
             self.expect_op(")")
             nodes.append(("datawords", pat))
+            nodes.append(("cond", "alt"))
             nodes += self.parse_list({";;", ";&", ";;&"}, {"esac"}, depth + 1)
             if self.peek()[0] == "OP" and self.peek()[1] in (";;", ";&", ";;&"):
                 self.take()
@@ -1176,7 +1189,7 @@ def _parse_only(text, base_depth=0, budget=None):
 
 class _State:
     __slots__ = ("env", "jcwd", "funcs", "func_meta", "ifs_changed", "stdin_pending",
-                 "pipe_literal", "cwd")
+                 "pipe_literal", "cwd", "cwd_unsure")
 
     def __init__(self, env, jcwd, funcs=None, func_meta=None, ifs_changed=False,
                  stdin_pending=None, pipe_literal=None, cwd=None):
@@ -1184,6 +1197,9 @@ class _State:
         # Tracked working directory (absolute, normalised); None once a
         # `cd` target cannot be resolved.
         self.cwd = cwd
+        # True once a conditional/short-circuit region was passed: later
+        # cd targets are no longer certain.
+        self.cwd_unsure = False
         self.funcs = funcs if funcs is not None else {}
         # name -> (ifs_changed at definition, body has unquoted expansion)
         self.func_meta = func_meta if func_meta is not None else {}
@@ -1199,9 +1215,11 @@ class _State:
         self.pipe_literal = pipe_literal
 
     def copy(self):
-        return _State(dict(self.env), self.jcwd, dict(self.funcs),
-                      dict(self.func_meta), self.ifs_changed, self.stdin_pending,
-                      self.pipe_literal, self.cwd)
+        new = _State(dict(self.env), self.jcwd, dict(self.funcs),
+                     dict(self.func_meta), self.ifs_changed, self.stdin_pending,
+                     self.pipe_literal, self.cwd)
+        new.cwd_unsure = self.cwd_unsure
+        return new
 
 
 _POSITIONAL_RE = re.compile(r"^\$(?:\{([0-9]+|[@*#])\}|([0-9@*#]))$")
@@ -1254,8 +1272,9 @@ def _shift_positional(env, count):
 def _uses_positional(node, cache):
     """True if a tree reads positional parameters or runs `shift`."""
     key = ("positional", id(node))
-    if key in cache:
-        return cache[key]
+    hit = cache.get(key)
+    if hit is not None and hit[0] is node:
+        return hit[1]
     found, stack = False, [node]
     while stack and not found:
         cur = stack.pop()
@@ -1266,7 +1285,9 @@ def _uses_positional(node, cache):
             found = True
         elif isinstance(cur, (list, tuple)):
             stack.extend(cur)
-    cache[key] = found
+    # The cache keeps a reference to the node so its id cannot be reused
+    # by a freed temporary.
+    cache[key] = (node, found)
     return found
 
 
@@ -2090,18 +2111,22 @@ def _echo_printf_output(cmd, args):
     return None
 
 
-def _procsub_output(parts, env, budget=None):
+def _procsub_output(parts, env, budget=None, funcs=None, nest=0):
     """Literal stdout of a `<(cmd)` substitution: echo/printf, groups,
-    sequences and pipelines of them threaded like a top-level pipe;
-    None if not literally known."""
+    sequences, pipelines, cat/tee of them and known function calls,
+    threaded like a top-level pipe; None if not literally known."""
     if len(parts) != 1 or parts[0][0] != "procsub":
         return None
+    if nest >= _MAX_LIT_DEPTH:
+        return _OUT_UNRESOLVED
     try:
         prog = _parse_only(parts[0][2], 0, budget)
     except ShellParseError:
         return None
-    out = _node_literal_output(prog, env, budget, funcs=getattr(env, "funcs", None))
-    return None if out is _OUT_UNRESOLVED else out
+    if funcs is None:
+        funcs = getattr(env, "funcs", None)
+    out = _node_literal_output(prog, env, budget, None, funcs, 0, nest + 1)
+    return None if out is _OUT_UNRESOLVED and nest == 0 else out
 
 
 _OUT_UNRESOLVED = object()
@@ -2125,6 +2150,8 @@ def _consume_stdin(pending, state, records, mark, raw_text, res_text,
         return True
     hs_val = _procsub_output(target, penv, budget) if kind == "procsub" \
         else _resolve_word(target, penv, budget)
+    if hs_val is _OUT_UNRESOLVED:
+        return True
     if hs_val is None or code_depth >= 3:
         return True
     _walk_program(_parse_only(hs_val, nest_depth, budget), state.copy(),
@@ -2257,22 +2284,142 @@ def _at_fields(parts, env):
     return None
 
 
-def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0):
+_MAX_PROCSUB_NEST = 6
+_DECL_BUILTINS = ("local", "declare", "typeset", "export", "readonly")
+
+
+def _redir_split(op):
+    """(fd digits, operator) of a redirect operator spelling."""
+    base = op.lstrip("0123456789")
+    return op[:len(op) - len(base)], base
+
+
+def _is_stdout_procsub(redir):
+    """True for a stdout redirect to an output process substitution."""
+    op, target, _fused = redir
+    if target is None:
+        return False
+    fd, base = _redir_split(op)
+    return base in (">", ">>", ">|", "&>", "&>>") and fd in ("", "1") \
+        and len(target) == 1 and target[0][0] == "procsub" and target[0][1] == ">"
+
+
+def _redir_io(redirs, env, budget, funcs, depth, nest):
+    """(stdout diverted, stdin overridden, stdin literal) for a command's
+    redirects. A stdout redirect to a file/fd/procsub diverts the pipe;
+    `< <(...)` and `<<<` replace stdin with a literal, other input
+    redirects replace it with an unknown source."""
+    diverted, overridden, lit = False, False, None
+    for op, target, _fused in redirs:
+        fd, base = _redir_split(op)
+        if target is None:
+            continue
+        if base in (">", ">>", ">|", "&>", "&>>", "<>") and fd in ("", "1"):
+            diverted = True
+        elif base == ">&" and fd in ("", "1"):
+            if _resolve_word(target, env, budget) != "1":
+                diverted = True
+        elif base == "<" and fd in ("", "0"):
+            overridden = True
+            if len(target) == 1 and target[0][0] == "procsub" and target[0][1] == "<":
+                lit = _procsub_output(target, env, budget, funcs, nest)
+            else:
+                lit = None
+        elif base == "<<<" and fd in ("", "0"):
+            overridden = True
+            val = _resolve_word(target, env, budget)
+            lit = None if val is None else val + "\n"
+    return diverted, overridden, lit
+
+
+def _apply_decl(env, words, budget, local_saved):
+    """Apply a local/declare/typeset/export/readonly command's
+    assignments to env. Names declared local are saved (once) in
+    `local_saved` (name -> (had, value)) so the caller can restore them
+    when the function returns; `declare -g` and export/readonly assign
+    globals. Unresolvable values leave the name unknown."""
+    head = _lit_text(words[0])
+    flags = []
+    for w in words[1:]:
+        lit = _lit_text(w)
+        if lit is not None and lit.startswith("-") and len(lit) > 1:
+            flags.append(lit)
+    is_local = head in ("local", "declare", "typeset") \
+        and not any("g" in f[1:] for f in flags)
+    for w in words[1:]:
+        lit = _lit_text(w)
+        if lit is not None and lit.startswith(("-", "+")) and len(lit) > 1:
+            continue
+        sp = split_assignment(w)
+        if sp:
+            name = sp[0]
+        elif lit is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lit):
+            name = lit
+        else:
+            continue
+        if is_local and local_saved is not None and name not in local_saved:
+            local_saved[name] = (name in env, env.get(name))
+        if sp:
+            _apply_assign_env(env, ("assign", sp), budget)
+        elif is_local:
+            env[name] = ""
+    return None
+
+
+def _cat_words_output(words, env, budget, funcs, depth, nest, stdin):
+    """Output of `cat WORDS`: its stdin for no file argument or `-`, the
+    literal output of each `<(...)` argument, and nothing known for a
+    plain file; the known pieces concatenate."""
+    pieces, any_file_arg = [], False
+    for w in words:
+        parts = [p for p in w if p != ("lit", "")]
+        if len(parts) == 1 and parts[0][0] == "procsub" and parts[0][1] == "<":
+            pieces.append(_procsub_output(parts, env, budget, funcs, nest))
+            any_file_arg = True
+            continue
+        val = _resolve_word(w, env, budget)
+        if val is not None and val.startswith("-") and val != "-":
+            continue
+        if val == "-":
+            pieces.append(stdin)
+            any_file_arg = True
+            continue
+        any_file_arg = True
+    if not any_file_arg:
+        return stdin
+    return _join_out(pieces)
+
+
+def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0, nest=0,
+                         inplace=False):
     """Literal stdout of a pipeline element or command list: echo/printf,
-    a cat/tee pass-through of prev, a group/subshell/sequence (the
+    a cat/tee pass-through of its stdin (cat also of file arguments that
+    are `<(...)` substitutions), a group/subshell/sequence (the
     concatenation of its commands' output), a pipeline (threaded
     element to element), or a call of a known function (its body).
+    Within a sequence, assignments, declarations, shift, function
+    definitions and the side effects of function calls are applied to
+    env/funcs as they would run.
     None if the output is not literally known; _OUT_UNRESOLVED if
     function recursion/work limits stopped the evaluation."""
     if isinstance(node, list):
         # A command list: sequential, so the outputs concatenate.
-        env = dict(env)
-        funcs = dict(funcs) if funcs else {}
+        if not inplace:
+            env = dict(env)
+            funcs = dict(funcs) if funcs else {}
+        elif funcs is None:
+            funcs = {}
         outs = []
+        local_saved = {}
         for child in node:
             if isinstance(child, tuple) and len(child) == 3 and child[0] == "func":
                 if child[1]:
                     funcs[child[1]] = child[2]
+                continue
+            if isinstance(child, tuple) and len(child) == 2 and child[0] == "forvar":
+                name = _lit_text(child[1])
+                if name:
+                    env.pop(name, None)
                 continue
             if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
                     and not child[2] and child[1]:
@@ -2280,31 +2427,63 @@ def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0):
                     _apply_assign_env(env, a, budget)
                 continue
             if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
-                    and child[2] and not child[3] and child[2][0] == [("lit", "shift")]:
-                count = None
-                if len(child[2]) > 1:
-                    count = _resolve_word(child[2][1], env, budget)
-                    if count is None:
-                        count = "x"
-                _shift_positional(env, count)
+                    and child[2] and not child[3]:
+                first = _lit_text(child[2][0])
+                if first == "shift":
+                    count = None
+                    if len(child[2]) > 1:
+                        count = _resolve_word(child[2][1], env, budget)
+                        if count is None:
+                            count = "x"
+                    _shift_positional(env, count)
+                    continue
+                if first in _DECL_BUILTINS:
+                    _apply_decl(env, child[2], budget, local_saved)
+                    continue
+                if first == "unset":
+                    for w in child[2][1:]:
+                        lit = _lit_text(w)
+                        if lit and not lit.startswith("-"):
+                            env.pop(lit, None)
+                    continue
+            if isinstance(child, tuple) and len(child) == 3 and child[0] == "brace" \
+                    and not child[2]:
+                outs.append(_node_literal_output(child[1], env, budget, prev, funcs,
+                                                 depth, nest, True))
                 continue
-            outs.append(_node_literal_output(child, env, budget, prev, funcs, depth))
+            outs.append(_node_literal_output(child, env, budget, prev, funcs, depth,
+                                             nest))
+            if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
+                    and child[2]:
+                head = _resolve_word(child[2][0], env, budget)
+                if head is not None and head in funcs:
+                    fst = _State(env, False, funcs)
+                    _call_effects(fst, head, _call_args(child[2][1:], env, budget),
+                                  budget)
         return _join_out(outs)
     if not (isinstance(node, tuple) and node):
         return None
     if node[0] == "pipeline" and len(node) == 2:
         cur = prev
         for child in node[1]:
-            cur = _node_literal_output(child, env, budget, cur, funcs, depth)
+            cur = _node_literal_output(child, env, budget, cur, funcs, depth, nest)
         return cur
     if node[0] == "programlist" and len(node) == 2:
-        return _node_literal_output(node[1], env, budget, prev, funcs, depth)
+        return _node_literal_output(node[1], env, budget, prev, funcs, depth, nest)
     if node[0] in ("subshell", "brace") and len(node) == 3:
-        return _node_literal_output(node[1], env, budget, prev, funcs, depth)
+        div, over, lit = _redir_io(node[2], env, budget, funcs, depth, nest)
+        if div:
+            return None
+        return _node_literal_output(node[1], env, budget, lit if over else prev,
+                                    funcs, depth, nest)
     if len(node) == 4 and node[0] == "cmd":
         _kind, assignments, words, redirs = node
-        if redirs or not words:
+        if not words:
             return None
+        div, over, lit = _redir_io(redirs, env, budget, funcs, depth, nest)
+        if div:
+            return None
+        stdin = lit if over else prev
         head = _resolve_word(words[0], env, budget)
         if head is None:
             return _OUT_UNRESOLVED if depth > 0 else None
@@ -2314,26 +2493,287 @@ def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0):
                 return _OUT_UNRESOLVED
             fenv = dict(env)
             _set_positional(fenv, _call_args(words[1:], env, budget))
-            return _node_literal_output(funcs[head], fenv, budget, prev, funcs,
-                                        depth + 1)
+            return _node_literal_output(funcs[head], fenv, budget, stdin, funcs,
+                                        depth + 1, nest)
+        base = os.path.basename(head)
+        if base == "cat":
+            return _cat_words_output(words[1:], env, budget, funcs, depth, nest, stdin)
         vals = [head] + [_resolve_word(w, env, budget) for w in words[1:]]
         if any(v is None for v in vals):
             # Inside a known function a literal echo/printf that cannot
             # be resolved leaves the function's output unknown.
-            if depth > 0 and os.path.basename(head) in ("echo", "printf"):
+            if depth > 0 and base in ("echo", "printf"):
                 return _OUT_UNRESOLVED
             return None
         cmd, args = os.path.basename(vals[0]), vals[1:]
         if cmd == "tee":
-            return prev
-        if cmd == "cat":
-            if any(not a.startswith("-") for a in args):
-                return None
-            return prev
+            return stdin
         return _echo_printf_output(cmd, args)
-    if node[0] == "func":
-        return None
     return None
+
+
+_MAX_FX_STEPS = 4000
+_MAX_FX_DEPTH = 6
+_POSITIONAL_KEYS = ("@", "*", "#", _ARGS_KEY)
+
+
+class _FxLimit(Exception):
+    """Effect evaluation of a function call hit a work/depth limit."""
+
+
+class _Fx:
+    __slots__ = ("env", "funcs", "cwd", "jcwd", "uncertain", "saved", "ifs", "new_funcs")
+
+    def __init__(self, state):
+        self.env = dict(state.env)
+        self.funcs = dict(state.funcs)
+        self.cwd, self.jcwd = state.cwd, state.jcwd
+        self.uncertain = False
+        self.saved = {}
+        self.ifs = False
+        self.new_funcs = {}
+
+
+def _is_positional_key(k):
+    return k.isdigit() or k in _POSITIONAL_KEYS
+
+
+def _fx_unset(cx, name):
+    cx.env.pop(name, None)
+    if name == "IFS":
+        cx.ifs = True
+
+
+def _fx_assign(cx, name, val, plus, local=False):
+    """Assign (or make unknown) one variable of a call's effects."""
+    if local and name not in cx.saved:
+        cx.saved[name] = (name in cx.env, cx.env.get(name))
+    if name == "IFS":
+        cx.ifs = True
+    if cx.uncertain or val is None:
+        cx.env.pop(name, None)
+    elif plus:
+        if name in cx.env:
+            cx.env[name] = cx.env[name] + val
+        else:
+            cx.env.pop(name, None)
+    else:
+        cx.env[name] = val
+
+
+def _fx_call(cx, body, args, budget, depth):
+    """Run a function body's effects in cx with its own positional
+    parameters and locals, restoring the caller's afterwards."""
+    if depth >= _MAX_FX_DEPTH:
+        raise _FxLimit
+    saved_pos = {k: v for k, v in cx.env.items() if _is_positional_key(k)}
+    saved_locals, saved_unc = cx.saved, cx.uncertain
+    cx.saved = {}
+    _set_positional(cx.env, args)
+    try:
+        _fx_run(body, cx, budget, depth)
+    finally:
+        for name, (had, val) in cx.saved.items():
+            if had:
+                cx.env[name] = val
+            else:
+                cx.env.pop(name, None)
+        cx.saved = saved_locals
+        cx.uncertain = saved_unc
+        for k in [k for k in cx.env if _is_positional_key(k)]:
+            del cx.env[k]
+        cx.env.update(saved_pos)
+
+
+def _fx_run(node, cx, budget, depth):
+    budget.fx_steps += 1
+    if budget.fx_steps > _MAX_FX_STEPS:
+        raise _FxLimit
+    if isinstance(node, list):
+        for child in node:
+            _fx_run(child, cx, budget, depth)
+        return
+    if not (isinstance(node, tuple) and node):
+        return
+    kind = node[0]
+    if kind == "programlist" and len(node) == 2:
+        _fx_run(node[1], cx, budget, depth)
+    elif kind == "brace" and len(node) == 3:
+        _fx_run(node[1], cx, budget, depth)
+    elif kind == "cond":
+        cx.uncertain = True
+    elif kind == "func":
+        if node[1]:
+            cx.funcs[node[1]] = node[2]
+            cx.new_funcs[node[1]] = node[2]
+    elif kind == "forvar":
+        name = _lit_text(node[1])
+        if name:
+            _fx_unset(cx, name)
+    elif kind == "cmd" and len(node) == 4:
+        _fx_cmd(node, cx, budget, depth)
+    # subshell, pipeline (elements run in subshells) and data words have
+    # no effect on the caller's state.
+
+
+def _fx_cmd(node, cx, budget, depth):
+    _k, assigns, words, _redirs = node
+    if not words:
+        for a in assigns:
+            if a[0] == "assign":
+                name, vparts, plus = a[1]
+                _fx_assign(cx, name, _resolve_word(vparts, cx.env, budget), plus)
+            else:
+                _fx_unset(cx, a[1])
+        return
+    fields = _call_args(words, cx.env, budget)
+    i = 0
+    while i < len(fields) and fields[i] in ("builtin", "command"):
+        i += 1
+        while i < len(fields) and fields[i] in ("-p", "--"):
+            i += 1
+    if i >= len(fields):
+        return
+    head = fields[i]
+    if head is None:
+        # An unresolvable command word may be a cd, an assignment, a
+        # function: nothing about the state is known any more.
+        cx.cwd = None
+        cx.env.clear()
+        return
+    args = fields[i + 1:]
+    lit_words = words[i:] if i < len(words) else words
+    if head in cx.funcs:
+        _fx_call(cx, cx.funcs[head], args, budget, depth + 1)
+    elif head in ("cd", "pushd"):
+        targets = [a for a in args if a is None or not a.startswith("-")]
+        text = targets[0] if targets else None
+        if head == "cd" and "-" not in args and not cx.uncertain:
+            cx.cwd = _cd_cwd(cx.cwd, [{"res": t} for t in targets], True)
+        else:
+            cx.cwd = None
+        jc = is_jstack(text) if text is not None else True
+        cx.jcwd = cx.jcwd or jc if cx.uncertain or head != "cd" else jc
+    elif head == "popd":
+        cx.cwd = None
+    elif head == "shift":
+        if len(args) > 1 or (args and args[0] is None) or cx.uncertain:
+            _set_positional(cx.env, None)
+        else:
+            _shift_positional(cx.env, args[0] if args else None)
+    elif head in _DECL_BUILTINS:
+        env_before = dict(cx.env)
+        _apply_decl(cx.env, lit_words, budget, cx.saved)
+        for name in set(cx.env) | set(env_before):
+            if cx.env.get(name) != env_before.get(name):
+                if name == "IFS":
+                    cx.ifs = True
+                if cx.uncertain:
+                    cx.env.pop(name, None)
+        if any(_lit_text(w) == "IFS" or (split_assignment(w) or ("",))[0] == "IFS"
+               for w in lit_words[1:]):
+            cx.ifs = True
+    elif head == "unset":
+        for a in args:
+            if a and not a.startswith("-"):
+                _fx_unset(cx, a)
+    elif head in ("read", "mapfile", "readarray", "printf", "getopts"):
+        names = set()
+        _collected_assigned(node, names)
+        for name in names:
+            _fx_unset(cx, name)
+        if head in ("mapfile", "readarray"):
+            _fx_unset(cx, "MAPFILE")
+    elif head in ("eval", "source", ".", "exec"):
+        cx.cwd = None
+        cx.env.clear()
+        cx.ifs = True
+
+
+def _static_summary(body, cache):
+    """(may change cwd or run unknown code, names of nested function
+    definitions) of a function body, cached per definition node."""
+    key = ("fxsummary", id(body))
+    hit = cache.get(key)
+    if hit is not None and hit[0] is body:
+        return hit[1]
+    cwd_unk, env_unk, defs, calls, stack = False, False, [], set(), [body]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, tuple) and len(cur) == 3 and cur[0] == "func":
+            if cur[1]:
+                defs.append((cur[1], cur[2]))
+        if isinstance(cur, tuple) and len(cur) == 4 and cur[0] == "cmd" and cur[2]:
+            head = _lit_text(cur[2][0])
+            if head is None or head in ("eval", "source", ".", "exec"):
+                cwd_unk = env_unk = True
+            elif head in ("cd", "pushd", "popd", "builtin", "command"):
+                cwd_unk = True
+            else:
+                calls.add(head)
+        if isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    result = (cwd_unk, env_unk, tuple(defs), frozenset(calls))
+    cache[key] = (body, result)
+    return result
+
+
+def _fx_fallback(state, fname, budget):
+    """The effects of a call cannot be tracked: forget what the call
+    (and every function it may call) can change instead of keeping
+    stale values."""
+    seen, queue = set(), [fname]
+    while queue:
+        name = queue.pop()
+        if name in seen or name not in state.funcs:
+            continue
+        seen.add(name)
+        body = state.funcs[name]
+        for var in _func_assigned(body, budget):
+            state.env.pop(var, None)
+            if var == "IFS":
+                state.ifs_changed = True
+        cwd_unk, env_unk, defs, calls = _static_summary(body, budget.func_cache)
+        if cwd_unk:
+            state.cwd = None
+            state.jcwd = True
+        if env_unk:
+            state.env.clear()
+        for dname, dbody in defs:
+            state.funcs[dname] = dbody
+            queue.append(dname)
+        queue.extend(calls)
+
+
+def _call_effects(state, fname, args, budget):
+    """Apply the side effects of a plain call of function `fname` to
+    state: cwd, variables, function definitions (locals and the
+    caller's positional parameters are restored). Effects that cannot
+    be tracked (limits, conditional bodies, unresolvable commands)
+    leave the affected state unknown, never stale."""
+    body = state.funcs.get(fname)
+    if body is None:
+        return
+    cx = _Fx(state)
+    cx.uncertain = False
+    budget.fx_steps += 1
+    try:
+        if budget.fx_steps > _MAX_FX_STEPS:
+            raise _FxLimit
+        _fx_call(cx, body, args, budget, 0)
+    except _FxLimit:
+        _fx_fallback(state, fname, budget)
+        return
+    state.env.clear()
+    state.env.update(cx.env)
+    for name, fbody in cx.new_funcs.items():
+        state.funcs[name] = fbody
+        state.func_meta[name] = (state.ifs_changed, _node_has_unquoted_expansion(fbody))
+    state.cwd, state.jcwd = cx.cwd, cx.jcwd
+    if state.cwd_unsure:
+        state.cwd = None
+    if cx.ifs:
+        state.ifs_changed = True
 
 
 def _python_reads_stdin(args):
@@ -2437,6 +2877,50 @@ def _source_first_arg(args):
     return None
 
 
+def _unresolvable_record(records, budget, text):
+    budget.charge_records()
+    records.append({"raw": [text], "resolved": [text], "unresolvable": True,
+                    "jcwd": False, "extra": []})
+
+
+def _feed_sink(text, literal, state, records, code_depth, nest_depth, budget,
+               raw_text, res_text):
+    """Walk the program of an output process substitution `>(text)` as
+    receiving `literal` on stdin. An unknown literal (None) is not
+    checked, like any unresolved pipe; an unresolvable one (the
+    _OUT_UNRESOLVED marker) or the depth limit is flagged."""
+    if literal is None:
+        return
+    if code_depth >= 3:
+        _unresolvable_record(records, budget, ">(" + text + ")")
+        return
+    child = state.copy()
+    child.stdin_pending = None
+    child.pipe_literal = literal
+    mark = len(records)
+    _walk_program(_parse_only(text, nest_depth, budget), child, records,
+                  code_depth + 1, nest_depth, budget)
+    for rec in records[mark:]:
+        rec["extra"] += [raw_text, res_text]
+
+
+def _group_sinks(node, state, records, code_depth, nest_depth, budget):
+    """Feed a group/subshell's literal output to its `> >(...)` redirects."""
+    sinks = [r for r in node[2] if _is_stdout_procsub(r)]
+    if not sinks:
+        return
+    prev = state.pipe_literal
+    if prev is None and state.stdin_pending is not None:
+        prev = _pending_literal(state.stdin_pending, budget)
+    kept = [r for r in node[2] if not _is_stdout_procsub(r)]
+    literal = _node_literal_output((node[0], node[1], kept), state.env, budget, prev,
+                                   state.funcs)
+    text = "(group)"
+    for r in sinks:
+        _feed_sink(r[1][0][2], literal, state, records, code_depth, nest_depth,
+                   budget, text, text)
+
+
 def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
     if budget is None:
         budget = _Budget()
@@ -2473,6 +2957,7 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
         if pend is not None:
             child.stdin_pending = pend
         _walk_program(node[1], child, records, code_depth, nest_depth, budget)
+        _group_sinks(node, state, records, code_depth, nest_depth, budget)
     elif kind == "brace":
         _recurse_redirects(node[2], state, records, code_depth, nest_depth, budget)
         pend = _stdin_pending_from_redirs(node[2], state.env, state.funcs)
@@ -2481,12 +2966,19 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
             state.stdin_pending = pend
         _walk_program(node[1], state, records, code_depth, nest_depth, budget)
         state.stdin_pending = saved
+        _group_sinks(node, state, records, code_depth, nest_depth, budget)
     elif kind == "func":
         if node[1]:
             state.funcs[node[1]] = node[2]
             state.func_meta[node[1]] = (
                 state.ifs_changed, _node_has_unquoted_expansion(node[2]))
         _walk_node(node[2], state.copy(), records, code_depth, nest_depth, budget)
+    elif kind == "cond":
+        # An alternative branch (`||`, else/elif, case clause) follows:
+        # which cd ran, and so the cwd, is no longer certain.
+        if len(node) > 1:
+            state.cwd = None
+            state.cwd_unsure = True
     elif kind == "forvar":
         name = _lit_text(node[1])
         if name:
@@ -3061,6 +3553,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
     elif eff is not None and eff_base == "printf":
         _invalidate_printf(aw[eff_idx + 1:], state)
 
+    pending_call = None
     if eff is not None and _emit_text(eff) in state.funcs:
         # A called function may assign anything its body assigns
         # (excluding names assigned only through local/declare without
@@ -3070,11 +3563,8 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         # unresolvable when the body has any.
         fname = _emit_text(eff)
         was_ifs_changed = state.ifs_changed
-        called = _func_assigned(state.funcs[fname], budget)
-        for name in called:
-            state.env.pop(name, None)
-        if "IFS" in called:
-            state.ifs_changed = True
+        call_args = [e["res"] for e in aw[eff_idx + 1:] if e["kind"] == "word"]
+        pending_call = fname
         meta = state.func_meta.get(fname)
         if meta is not None and was_ifs_changed and not meta[0] and meta[1]:
             unres = True
@@ -3092,8 +3582,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 fchild = state.copy()
                 fchild.stdin_pending = call_pending
                 fchild.pipe_literal = state.pipe_literal
-                _set_positional(fchild.env, [
-                    e["res"] for e in aw[eff_idx + 1:] if e["kind"] == "word"])
+                _set_positional(fchild.env, call_args)
                 fmark = len(records)
                 _walk_node(state.funcs[fname], fchild, records,
                            code_depth + 1, nest_depth, budget)
@@ -3105,7 +3594,44 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         cd_args = [e for e in aw[eff_idx + 1:]
                    if e["kind"] == "word" and not e["raw"].startswith("-")]
         state.jcwd = is_jstack(_emit_text(cd_args[0])) if cd_args else False
-        state.cwd = _cd_cwd(state.cwd, cd_args, eff_base == "cd")
+        state.cwd = None if state.cwd_unsure \
+            else _cd_cwd(state.cwd, cd_args, eff_base == "cd")
+    if pending_call is not None:
+        # A plain call's cwd, variable and function changes reach the
+        # caller (pipeline elements and subshells run on state copies).
+        _call_effects(state, pending_call, call_args, budget)
+
+    # Output process substitutions are code sinks: `cmd > >(sh)` and
+    # `... | tee >(sh)` feed the command's/the stream's literal stdout
+    # to the substitution's program.
+    sink_texts = []
+    for r in redirs:
+        if _is_stdout_procsub(r):
+            sink_texts.append((r[1][0][2], "redir"))
+    if eff is not None and eff_base == "tee":
+        for w in words:
+            parts = [q for q in w if q != ("lit", "")]
+            if len(parts) == 1 and parts[0][0] == "procsub" and parts[0][1] == ">":
+                sink_texts.append((parts[0][2], "tee"))
+    if sink_texts:
+        stdin_lit = state.pipe_literal
+        if stdin_lit is None and state.stdin_pending is not None:
+            stdin_lit = _pending_literal(state.stdin_pending, budget)
+        kept = [r for r in redirs if not _is_stdout_procsub(r)]
+        if eff_base == "tee":
+            div, over, lit = _redir_io(kept, state.env, budget, state.funcs, 0, 0)
+            sink_lit = None if div else (lit if over else stdin_lit)
+            if any(kind == "redir" for _t, kind in sink_texts):
+                sink_lit = _node_literal_output(
+                    ("cmd", assignments, words, kept), state.env, budget, stdin_lit,
+                    state.funcs)
+        else:
+            sink_lit = _node_literal_output(
+                ("cmd", assignments, words, kept), state.env, budget, stdin_lit,
+                state.funcs)
+        for text, _kind in sink_texts:
+            _feed_sink(text, sink_lit, state, records, code_depth, nest_depth, budget,
+                       raw_text, res_text)
 
     if entries:
         budget.charge_records()
