@@ -593,6 +593,55 @@ class ReleaseReviewFixes(TempDir):
         self.assertIn("a\\|b / t u / 1", md)
         self.assertNotIn("a|b", md)
 
+    def test_markdown_escapes_backslash_before_pipe(self):
+        # An existing "\|" must not become an escaped backslash plus a real
+        # column break: escape the backslash first, then the pipe.
+        self.assertEqual(ou.md_cell(r"a\|b"), r"a\\\|b")
+        self.assertEqual(ou.md_cell(r"a\b"), r"a\\b")
+        led = self.write_jsonl("l.jsonl", [responses("a", r"gpt\|evil", usage(1000, 0, 100, 0))])
+        _, md = run("--ledger", led)
+        self.assertIn(r"gpt\\\|evil", md)
+        self.assertNotIn(r"gpt\\|evil", md)
+
+    def test_non_object_attribution_entries_are_a_gap_not_a_crash(self):
+        led = self.write_jsonl("l.jsonl", [responses("a", "gpt-5.5", usage(1000, 0, 100, 0))])
+        for junk in ("junk", 42, None, ["x"]):
+            attr = self.write_json("a.json", {"runs": [
+                {"id": "r1", "source": "ledger", "role": "reviewer", "task": "T1"}, junk]})
+            code, out = run("--attribution", attr, "--ledger", led, "--format", "json")
+            self.assertEqual(code, 0, junk)
+            r = json.loads(out)
+            self.assertIn("a.json", r["coverage"]["files_not_readable"])
+            self.assertEqual(r["total"]["calls"], 1)
+            self.assertEqual(r["by_run"][0]["role"], "unattributed")
+
+    def test_nested_usage_wins_over_stray_flat_keys(self):
+        row = responses("a", "gpt-5.5", usage(10000, 4000, 1000, 400))
+        row["input_tokens"] = 999999
+        row["output_tokens"] = 888888
+        r = self.report("--ledger", self.write_jsonl("l.jsonl", [row]))
+        self.assertEqual(r["total"]["tokens"]["input"], 10000)
+        self.assertEqual(r["total"]["tokens"]["output"], 1000)
+        self.assertEqual(r["total"]["status"], "exact")
+        self.assertEqual(Decimal(r["total"]["list_price_usd"]), Decimal("0.062"))
+
+    def test_flat_records_row_is_still_read_as_flat(self):
+        row = {"run": "r1", "call_id": "f1", "api": "responses", "model": "gpt-5.5",
+               "service_tier": "default", "timestamp": "2026-11-06T10:00:00Z",
+               "input_tokens": 10000, "cached_input_tokens": 4000, "cache_write_tokens": None,
+               "cache_write_30m_tokens": None, "cache_write_12h_tokens": None,
+               "output_tokens": 1000, "reasoning_tokens": 400}
+        r = self.report("--ledger", self.write_jsonl("l.jsonl", [row]))
+        self.assertEqual(r["total"]["tokens"]["input"], 10000)
+        self.assertEqual(r["total"]["status"], "exact")
+        self.assertEqual(Decimal(r["total"]["list_price_usd"]), Decimal("0.062"))
+
+    def test_skill_doc_describes_records_api_preservation(self):
+        with open(os.path.join(SKILL, "SKILL.md")) as handle:
+            doc = handle.read()
+        self.assertNotIn('"api": "normalized"', doc)
+        self.assertIn("preserving the original", doc)
+
 
 class Example(unittest.TestCase):
     ARGS = ["--attribution", os.path.join(EXAMPLE, "attribution.json"),

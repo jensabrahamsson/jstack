@@ -298,9 +298,10 @@ FLAT_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_tokens",
 
 
 def is_flat_record(entry):
-    """A records-format row: flat token fields at the top level, whatever
-    api it was written from. Old rows say api=normalized."""
-    return entry.get("api") == "normalized" or any(k in entry for k in FLAT_KEYS)
+    """A records-format row: all seven flat token fields at the top level,
+    whatever api it was written from. Old rows say api=normalized. A nested
+    usage row with a stray flat key is not a records row."""
+    return entry.get("api") == "normalized" or all(k in entry for k in FLAT_KEYS)
 
 
 def usage_from_ledger(entry):
@@ -550,9 +551,20 @@ def price(rec, table):
 # Collection, attribution, aggregation
 # --------------------------------------------------------------------------
 
+def attribution_runs(attribution):
+    """The dict entries of an attribution file's runs list. Anything else
+    (no file, a malformed file, a non-object entry) yields no runs."""
+    if not isinstance(attribution, dict):
+        return []
+    runs = attribution.get("runs", [])
+    if not isinstance(runs, list):
+        return []
+    return [r for r in runs if isinstance(r, dict)]
+
+
 def collect(args, table, attribution):
     tier_map = table["service_tier_map"]
-    runs = attribution.get("runs", []) if attribution else []
+    runs = attribution_runs(attribution)
     files, missing_threads, unreadable = [], set(), []
     codex_ids = [r["id"] for r in runs if r.get("source", "codex") == "codex" and r.get("id")]
     if codex_ids:
@@ -608,7 +620,7 @@ def collect(args, table, attribution):
 def attribute(records, attribution, parents):
     """Attach role, task and attempt. A Codex subagent thread inherits the
     run of the nearest listed ancestor thread, and says so."""
-    runs = {r["id"]: r for r in (attribution or {}).get("runs", []) if r.get("id")}
+    runs = {r["id"]: r for r in attribution_runs(attribution) if r.get("id")}
     default_billing = (attribution or {}).get("billing")
     for rec in records:
         run = runs.get(rec["run"])
@@ -674,8 +686,11 @@ def calls(n):
 
 
 def md_cell(value):
-    """Escape table-cell text so metadata cannot forge rows or columns."""
-    return str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    """Escape table-cell text so metadata cannot forge rows or columns.
+    Backslashes go first, so an existing "\\|" cannot become an escaped
+    backslash followed by a real column break."""
+    return (str(value).replace("\\", "\\\\").replace("\r", " ").replace("\n", " ")
+            .replace("|", "\\|"))
 
 
 def tok(bucket, key):
@@ -708,7 +723,7 @@ def summarize(args, table, attribution, metas, records, duplicates, missing_thre
         if isinstance(rec["attempt"], int) and rec["attempt"] > 1:
             retries.add(rec)
 
-    runs = (attribution or {}).get("runs", [])
+    runs = attribution_runs(attribution)
     seen_runs = {r["run"] for r in records} | {r["parent_run"] for r in records if r["parent_run"]}
     sessions_without_usage = [m for m in metas if m["usage_records"] == 0]
     coverage = {
@@ -919,7 +934,9 @@ def main(argv=None):
         try:
             with open(args.attribution, "r", encoding="utf-8") as handle:
                 attribution = json.load(handle)
-            if not isinstance(attribution, dict) or not isinstance(attribution.get("runs", []), list):
+            if (not isinstance(attribution, dict)
+                    or not isinstance(attribution.get("runs", []), list)
+                    or not all(isinstance(r, dict) for r in attribution.get("runs", []))):
                 raise ValueError("attribution must be a JSON object with a runs list")
         except (OSError, ValueError):
             attribution = None

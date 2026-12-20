@@ -123,9 +123,10 @@ python3 <skill>/openai_usage.py \
   includes: per-call tool fees, container sessions, the 10% regional or
   FedRAMP uplift, and audio or image tokens.
 - **Output**: a Markdown summary, the same as JSON, or `records`: one
-  metadata-only line per call that the tool reads back as a ledger
-  (`"api": "normalized"`), so a goal can be priced again after the session
-  logs are gone or with a newer price table.
+  metadata-only line per call that the tool reads back as a ledger,
+  preserving the original `api` (`normalized` only when none was
+  recorded), so a goal can be priced again after the session logs are
+  gone or with a newer price table.
 
 The tool reads only ids, model names, tiers, timestamps and token counts. It
 never prints or stores prompts, messages, paths, code or tool output; a test
