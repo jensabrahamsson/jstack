@@ -157,7 +157,8 @@ def feeds_interpreter(line, env=None, funcs=None):
         if funcs and c in funcs:
             return True
         if c in SHELLS and "-c" not in t[1:] or c in ("source", ".") \
-                or c.startswith("python") and "-" in t[1:]:
+                or c.startswith("python") and (
+                    "-" in t[1:] or any(_is_stdin_path(tok) for tok in t[1:])):
             return True
     return False
 
@@ -166,7 +167,7 @@ def strip_heredocs(cmd):
     """Drop heredoc bodies (data), except bodies fed to a shell/python interpreter (commands)."""
     out, pending, keep = [], [], False
     env, funcs = {}, set()
-    awaiting_func, func_stack, brace_depth = None, [], 0
+    awaiting_func, func_stack, brace_depth, paren_depth = None, [], 0, 0
     for line in cmd.split("\n"):
         if pending:
             if line.strip() == pending[0]:
@@ -177,22 +178,34 @@ def strip_heredocs(cmd):
         out.append(line)
         toks_flat = [tok for seg in split_segments(line, heredocs=False) for tok in seg]
         has_open_brace = "{" in toks_flat
-        defs = [m.group(1) or m.group(2) for m in re.finditer(
-            r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?\s*\{"
-            r"|\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{", line)]
-        if awaiting_func and has_open_brace:
-            defs.append(awaiting_func)
+        defs = [(m.group(1) or m.group(2),
+                 "brace" if m.group(0).rstrip().endswith("{") else "subs")
+                for m in re.finditer(
+            r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?\s*(?:\{|\()"
+            r"|\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*(?:\{|\()", line)]
+        if awaiting_func and (has_open_brace or line.lstrip().startswith("(")):
+            defs.append((awaiting_func,
+                         "subs" if line.lstrip().startswith("(") else "brace"))
             awaiting_func = None
         elif awaiting_func and line.strip() and not line.strip().startswith("#"):
             awaiting_func = None
         if (defs or func_stack) and feeds_interpreter(line, env):
-            funcs.update(defs)
-            funcs.update(name for name, _base in func_stack)
-        pre_depth = brace_depth
+            funcs.update(name for name, _kind in defs)
+            funcs.update(name for name, _base, _kind in func_stack)
+        pre_brace, pre_paren = brace_depth, paren_depth
         brace_depth += sum(tok.count("{") - tok.count("}") for tok in toks_flat)
-        for name in defs:
-            func_stack.append([name, pre_depth])
-        while func_stack and brace_depth <= func_stack[-1][1]:
+        try:
+            ptoks = tokenize(line)
+            paren_depth += sum(t == ("OP", "(") for t in ptoks) \
+                - sum(t == ("OP", ")") for t in ptoks)
+        except ShellParseError:
+            paren_depth += line.count("(") - line.count(")")
+        for name, kind in defs:
+            func_stack.append([name, pre_brace if kind == "brace" else pre_paren, kind])
+        while func_stack:
+            _name, base, kind = func_stack[-1]
+            if (brace_depth if kind == "brace" else paren_depth) > base:
+                break
             func_stack.pop()
         if not defs:
             m = re.search(r"(?:^|[;|&]\s*)(?:function\s+([A-Za-z_][A-Za-z0-9_]*)"
@@ -966,9 +979,9 @@ class _Parser:
             if self.peek()[0] != "WORD":
                 raise ShellParseError("function needs a name")
             name = self.word_text(self.take())
-            if self.peek() == ("OP", "("):
+            if self.peek() == ("OP", "(") and self.peek(1) == ("OP", ")"):
                 self.take()
-                self.expect_op(")")
+                self.take()
             self.count()
             return [("func", name, ("programlist", self.parse_command(depth + 1)))]
         if lit == "[[":
@@ -1815,18 +1828,46 @@ def _stdin_pending_from_redirs(redirs, env):
     return None
 
 
-def _printf_escapes(text, args):
-    """printf format with %s/%d/%i/%b/%% and backslash escapes, or None."""
+def _printf_escapes(text, args, b_mode=False):
+    """printf format with %s/%d/%i/%b/%% and backslash escapes, or None.
+
+    Returns (text, args used, stopped). Backslash escapes follow bash
+    printf: the simple escapes, \\xHH (1-2 hex digits), and octal
+    \\nnn (1-3 digits in the format; in a %b argument a leading 0
+    allows up to 3 further digits, so \\040 and \\0101 resolve).
+    \\c stops all output. In %b mode `%` is literal."""
+    simple = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "a": "\a",
+              "b": "\b", "e": "\x1b", "f": "\f", "v": "\v", "'": "'", '"': '"'}
     out, ai, i = [], 0, 0
     while i < len(text):
         c = text[i]
         if c == "\\" and i + 1 < len(text):
-            esc = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(text[i + 1])
-            if esc is None:
-                return None
-            out.append(esc)
-            i += 2
-        elif c == "%" and i + 1 < len(text):
+            nxt = text[i + 1]
+            if nxt == "c":
+                return "".join(out), ai, True
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if nxt == "x":
+                j = i + 2
+                while j < len(text) and j < i + 4 and text[j] in "0123456789abcdefABCDEF":
+                    j += 1
+                if j == i + 2:
+                    return None
+                out.append(chr(int(text[i + 2:j], 16) & 0xFF))
+                i = j
+                continue
+            if nxt in "01234567":
+                width = 4 if b_mode and nxt == "0" else 3
+                j = i + 1
+                while j < len(text) and j < i + 1 + width and text[j] in "01234567":
+                    j += 1
+                out.append(chr(int(text[i + 1:j], 8) & 0xFF))
+                i = j
+                continue
+            return None
+        elif c == "%" and not b_mode and i + 1 < len(text):
             spec = text[i + 1]
             if spec == "%":
                 out.append("%")
@@ -1839,21 +1880,23 @@ def _printf_escapes(text, args):
                     except (TypeError, ValueError):
                         return None
                 elif spec == "b":
-                    val = _printf_escapes(arg, [])
+                    val = _printf_escapes(arg, [], b_mode=True)
                     if val is None:
                         return None
                     out.append(val[0])
+                    if val[2]:
+                        return "".join(out), ai, True
                 else:
                     out.append(arg)
             else:
                 return None
             i += 2
-        elif c == "%":
+        elif c == "%" and not b_mode:
             return None
         else:
             out.append(c)
             i += 1
-    return "".join(out), ai
+    return "".join(out), ai, False
 
 
 def _echo_printf_output(cmd, args):
@@ -1873,13 +1916,14 @@ def _echo_printf_output(cmd, args):
         out = _printf_escapes(fmt, rest)
         if out is None:
             return None
-        text, used = out
-        while used < len(rest):
+        text, used, stopped = out
+        while used < len(rest) and not stopped:
             out = _printf_escapes(fmt, rest[used:])
             if out is None or out[1] == 0:
                 return None
             text += out[0]
             used += out[1]
+            stopped = out[2]
         return text
     return None
 
@@ -1932,15 +1976,24 @@ def _pending_literal(pending, budget):
         else _resolve_word(target, penv, budget)
 
 
+_STDIN_PATH_RE = re.compile(r"^/(?:dev/stdin|dev/fd/\d+|proc/self/fd/\d+)$")
+
+
+def _is_stdin_path(text):
+    """True if a path names stdin: /dev/stdin, /dev/fd/N or
+    /proc/self/fd/N for any N (including zero-padded spellings)."""
+    return bool(text) and _STDIN_PATH_RE.match(text) is not None
+
+
 def _entry_is_stdin_script(entry):
     """True if a script-arg entry names stdin: a `<(...)` process
-    substitution word, /dev/stdin, or /dev/fd/0."""
+    substitution word, /dev/stdin, /dev/fd/N, or /proc/self/fd/N."""
     if entry is None or entry.get("kind") != "word":
         return False
     parts = entry.get("parts") or []
     if any(p[0] == "procsub" and p[1] == "<" for p in parts):
         return True
-    return _emit_text(entry) in ("/dev/stdin", "/dev/fd/0")
+    return _is_stdin_path(_emit_text(entry))
 
 
 def _node_literal_output(node, env, budget, prev=None, feed=True):
@@ -2017,6 +2070,43 @@ def _python_reads_stdin(args):
             continue
         return False
     return True
+
+
+def _python_script_entry(args):
+    """First positional (script) entry of a python invocation, or None
+    when there is none or -c/-m supplies the program instead."""
+    options_end, i = False, 0
+    while i < len(args):
+        e = args[i]
+        if e["kind"] != "word":
+            i += 1
+            continue
+        text = _emit_text(e)
+        if options_end:
+            return e
+        if text == "--":
+            options_end = True
+            i += 1
+            continue
+        if text.startswith("--"):
+            if "=" not in text and text[2:] == "check-hash-based-pycs":
+                i += 2
+            else:
+                i += 1
+            continue
+        if text.startswith("-") and len(text) > 1:
+            cluster, skip_next = text[1:], False
+            for pos, ch in enumerate(cluster):
+                if ch in "cm":
+                    return None
+                if ch in "WXJ":
+                    if pos == len(cluster) - 1:
+                        skip_next = True
+                    break
+            i += 2 if skip_next else 1
+            continue
+        return e
+    return None
 
 
 def _source_first_arg(args):
@@ -2209,6 +2299,61 @@ def _xargs_has_arg_file(texts, start):
     return False
 
 
+def _xargs_replace_str(texts, start, eff_idx):
+    """The replace string of xargs options texts[start:eff_idx] (-I{},
+    -I {}, -i, --replace={}), or None if not in replace mode. A bare
+    --replace defaults to {} without consuming the next word."""
+    i = start
+    while i < eff_idx:
+        t = texts[i]
+        if t == "--":
+            return None
+        if t.startswith("--"):
+            name, eq, val = t[2:].partition("=")
+            if _long_candidates(name, "xargs") == ["replace"]:
+                return val if eq and val else "{}"
+            i += 2 if _long_takes_value(t, "xargs") else 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            cluster, skip_next = t[1:], False
+            for pos, ch in enumerate(cluster):
+                if ch == "I":
+                    rest = cluster[pos + 1:]
+                    if rest:
+                        return rest
+                    return texts[i + 1] if i + 1 < eff_idx else "{}"
+                if ch == "i":
+                    rest = cluster[pos + 1:]
+                    return rest if rest else "{}"
+                if ch in "adELnPs":
+                    skip_next = pos == len(cluster) - 1
+                    break
+            i += 2 if skip_next else 1
+            continue
+        return None
+    return None
+
+
+def _xargs_repl_sensitive(repl, eff_base, texts):
+    """True if an unknown stdin word substituted for `repl` could
+    change what the utility does dangerously: it fills a git
+    subcommand slot, or any argument of a shell/python/eval/rm/xargs
+    utility. A plain data utility (echo {}) is not sensitive."""
+    if eff_base is None:
+        return False
+    if not any(repl in t for t in texts):
+        return False
+    if eff_base in SHELLS or eff_base.startswith("python") \
+            or eff_base in ("eval", "rm", "xargs"):
+        return True
+    if eff_base == "git":
+        for t in texts[1:]:
+            if t.startswith("-"):
+                continue
+            return repl in t
+    return False
+
+
 _UNRESOLVED = object()
 
 
@@ -2294,6 +2439,10 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
     eff_idx = _effective_index(aw)
     eff = aw[eff_idx] if eff_idx is not None else None
     eff_base = os.path.basename(_emit_text(eff)) if eff is not None else None
+    # Snapshot texts before the branches below blank code entries
+    # (shell -c, eval); the xargs branch builds its utility command
+    # from the arguments as written.
+    aw_texts = [_emit_text(e) for e in aw]
     unres = False
     if eff is not None:
         globbed = any(c in eff["res"] for c in "*?") if eff["res"] is not None else False
@@ -2392,6 +2541,14 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 if _consume_stdin(lit_pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
                     unres = True
+            elif state.pipe_literal is not None:
+                # A bare shell (no script file) runs a literal upstream
+                # pipeline output (echo/printf, through cat/tee) as code.
+                lit_pend = ([("lit", state.pipe_literal)], dict(state.env), "here")
+                state.pipe_literal = None
+                if _consume_stdin(lit_pend, state, records, mark, raw_text,
+                                  res_text, code_depth, nest_depth, budget):
+                    unres = True
     elif eff is not None and eff_base == "eval":
         args = aw[eff_idx + 1:]
         if args:
@@ -2442,8 +2599,21 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
     elif not env_split_handled and eff is not None and eff_base.startswith("python"):
         # `python -` (or a bare python with no script) reading stdin
         # via <<< or < <(...) runs it as code, like the heredoc form.
-        if _python_reads_stdin(aw[eff_idx + 1:]):
-            own_pending = _stdin_pending_from_redirs(redirs, state.env)
+        # A stdin-named script argument (/dev/stdin, /dev/fd/N,
+        # /proc/self/fd/N, or a <(...) word) is code from stdin too,
+        # as is a literal upstream pipeline output.
+        py_args = aw[eff_idx + 1:]
+        script_entry = _python_script_entry(py_args)
+        own_pending = _stdin_pending_from_redirs(redirs, state.env)
+        if script_entry is not None and _entry_is_stdin_script(script_entry) \
+                and any(p[0] == "procsub" for p in (script_entry.get("parts") or [])):
+            state.stdin_pending = None
+            proc_pend = (script_entry["parts"], dict(state.env), "procsub")
+            if _consume_stdin(proc_pend, state, records, mark, raw_text,
+                              res_text, code_depth, nest_depth, budget):
+                unres = True
+        elif _python_reads_stdin(py_args) or (
+                script_entry is not None and _entry_is_stdin_script(script_entry)):
             if own_pending is not None:
                 state.stdin_pending = None
                 if _consume_stdin(own_pending, state, records, mark, raw_text,
@@ -2455,6 +2625,12 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 if _consume_stdin(pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
                     unres = True
+            elif state.pipe_literal is not None:
+                lit_pend = ([("lit", state.pipe_literal)], dict(state.env), "here")
+                state.pipe_literal = None
+                if _consume_stdin(lit_pend, state, records, mark, raw_text,
+                                  res_text, code_depth, nest_depth, budget):
+                    unres = True
 
     if not env_split_handled and eff is not None and "xargs" in _wrapper_bases(aw, eff_idx):
         # xargs appends stdin words to its utility command. With a
@@ -2462,11 +2638,13 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         # utility (subcommand only on stdin) with no literal stdin
         # cannot be checked and is unresolvable.
         util_args = [e for e in aw[eff_idx + 1:] if e["kind"] == "word"]
-        texts_all = [_emit_text(e) for e in aw]
+        texts_all = aw_texts
+        util_texts = [texts_all[i] for i, e in enumerate(aw)
+                      if i > eff_idx and e["kind"] == "word"]
         xargs_idx = next(i for i, e in enumerate(aw)
                          if _emit_text(e) and os.path.basename(_emit_text(e)) == "xargs")
         bare_git = eff_base == "git" and git_parts(
-            [_emit_text(eff)] + [_emit_text(e) for e in util_args])[0] is None
+            [texts_all[eff_idx]] + util_texts)[0] is None
         if _xargs_has_arg_file(texts_all, xargs_idx + 1):
             if bare_git:
                 unres = True
@@ -2487,14 +2665,41 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 known = True
             else:
                 literal, known = None, False
+            repl = _xargs_replace_str(texts_all, xargs_idx + 1, eff_idx)
             if known and literal is not None:
                 state.pipe_literal = None
-                if literal.split():
+                if repl is not None:
+                    # Replace mode substitutes each stdin line for the
+                    # replace string in the utility arguments: build
+                    # and check one command per line.
+                    lines = [ln.strip() for ln in literal.splitlines()]
+                    lines = [ln for ln in lines if ln]
+                    if lines:
+                        if any(e["res"] is None for e in util_args) \
+                                or code_depth >= 3:
+                            unres = True
+                        else:
+                            head_texts = [texts_all[eff_idx]] + util_texts
+                            for ln in lines:
+                                if any(repl in a for a in head_texts):
+                                    code_str = " ".join(
+                                        shlex.quote(a.replace(repl, ln))
+                                        for a in head_texts)
+                                else:
+                                    code_str = " ".join(
+                                        [shlex.quote(a) for a in head_texts]
+                                        + [shlex.quote(w) for w in ln.split()])
+                                lmark = len(records)
+                                _walk_program(_parse_only(code_str, nest_depth, budget),
+                                              state.copy(), records, code_depth + 1,
+                                              nest_depth, budget)
+                                for rec in records[lmark:]:
+                                    rec["extra"] += [raw_text, res_text]
+                elif literal.split():
                     if any(e["res"] is None for e in util_args) or code_depth >= 3:
                         unres = True
                     else:
-                        head = " ".join([_emit_text(eff)]
-                                        + [_emit_text(e) for e in util_args])
+                        head = " ".join([texts_all[eff_idx]] + util_texts)
                         code_str = head + " " + " ".join(
                             shlex.quote(w) for w in literal.split())
                         _walk_program(_parse_only(code_str, nest_depth, budget),
@@ -2502,6 +2707,9 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                                       nest_depth, budget)
                         for rec in records[mark:]:
                             rec["extra"] += [raw_text, res_text]
+            elif repl is not None and _xargs_repl_sensitive(
+                    repl, eff_base, [texts_all[eff_idx]] + util_texts):
+                unres = True
             elif bare_git and (known or has_file_redir or state.pipe_literal is not None
                                or own_pending is not None
                                or state.stdin_pending is not None):

@@ -583,7 +583,6 @@ class Guard(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, r.stderr)
                     self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         for c in ["(cat <<< 'echo ok') | sh", "{ cat <<< 'echo ok'; } | sh",
-                  "echo 'git push' | sh",
                   "f() { cat <<< 'git push'; }; f | sh"]:
             for extra in (None, self.STRICT):
                 with self.subTest(c=c, strict=bool(extra)):
@@ -1105,6 +1104,150 @@ class Guard(unittest.TestCase):
         for c in ["python3 - <<< 'print(1)'",
                   "python3 script.py <<< 'git push'",
                   "python3 -c 'print(1)' <<< 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_literal_pipe_to_interpreter_round10(self):
+        for c in ["echo 'git push' | sh",
+                  "printf '%b' 'git stash' | sh",
+                  "echo 'git push' | python3 -",
+                  "echo 'git push' | env -S sh",
+                  "echo 'git push' | bash",
+                  "echo 'git push' | python3",
+                  "printf 'git push' | sh",
+                  "echo 'git push' | env sh",
+                  "echo 'git stash' | python3 -"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["echo 'echo ok' | sh",
+                  "echo 'git status' | sh",
+                  "printf '%s' 'echo ok' | python3 -",
+                  "echo 'echo \"git push\"' | sh",
+                  "echo 'git push' | python3 -c 'print(1)'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_python_stdin_script_args_round10(self):
+        for c in ["python3 /dev/stdin <<< 'git push'",
+                  "python3 <(echo 'git push')",
+                  "python3 /proc/self/fd/0 <<< 'git push'",
+                  "python3 /dev/fd/0 <<< 'git push'",
+                  "python3 /dev/fd/00 <<< 'git push'",
+                  "echo 'git push' | python3 /dev/stdin",
+                  "python3 /dev/stdin < <(echo 'git push')",
+                  "python3 /dev/stdin <<EOF\ngit push\nEOF"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["python3 script.py <<< 'git push'",
+                  "python3 /dev/stdin <<< 'print(1)'",
+                  "python3 <(echo ok)",
+                  "python3 -c 'print(1)' <<< 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_xargs_replace_mode_round10(self):
+        for c in ["echo push | xargs -I{} git {}",
+                  "printf 'push\\n' | xargs -I{} git {}",
+                  "echo push | xargs -L1 -I{} git {}",
+                  "echo push | xargs --replace={} git {}",
+                  "echo push | xargs -I {} git {}",
+                  "xargs -I{} git {} <<< 'push'",
+                  "echo / | xargs -I{} rm -rf {}",
+                  "echo push | xargs -I{} sh -c 'git {}'",
+                  "echo 'git push' | xargs -I{} sh -c {}"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["echo status | xargs -I{} git {}",
+                  "echo push | xargs -I{} echo {}",
+                  "echo ok | xargs --replace={} git {}"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        c = "cat <<< $X | xargs -I{} git {}"
+        r = self.run_guard(c)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: unresolvable command", r.stderr)
+        rs = self.run_guard(c, self.STRICT)
+        self.assertEqual(rs.returncode, 2, rs.stderr)
+        self.assertIn("unresolvable command", rs.stderr)
+
+    def test_subshell_function_registration_round10(self):
+        for c in ["f() ( sh )\nf <<EOF\ngit push\nEOF",
+                  "f() (\nsh\n)\nf <<EOF\ngit push\nEOF",
+                  "f()\n( sh )\nf <<EOF\ngit push\nEOF",
+                  "function f ( sh ); f <<< 'git push'",
+                  "function f ( sh )\nf <<EOF\ngit push\nEOF",
+                  "f() (\ng() { sh; }\ng\n)\nf <<EOF\ngit push\nEOF",
+                  "f() (\ng() ( sh )\ng\n)\nf <<EOF\ngit push\nEOF"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["f() ( echo ok )\nf <<EOF\ngit push\nEOF",
+                  "f() ( cat )\nf <<EOF\ngit push\nEOF",
+                  "function f ( echo ok ); f <<< 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_stdin_path_spellings_round10(self):
+        for c in ["bash /dev/fd/00 <<< 'git push'",
+                  "bash /proc/self/fd/0 <<< 'git push'",
+                  "sh /proc/self/fd/00 <<< 'git stash'",
+                  "bash /dev/fd/3 <<< 'git push'",
+                  "source /proc/self/fd/0 <<< 'git push'",
+                  "source /dev/fd/00 <<< 'git push'",
+                  ". /proc/self/fd/0 <<< 'git push'",
+                  "cat <<< 'git push' | bash /proc/self/fd/0",
+                  "echo 'git push' | python3 /proc/self/fd/0"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["bash /dev/fd/00 <<< 'echo ok'",
+                  "bash /proc/self/fd/0 <<< 'echo ok'",
+                  "bash script.sh <<< 'git push'"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_printf_b_octal_hex_round10(self):
+        for c in ["printf '%b' 'git\\040push' | sh",
+                  "printf '%b' 'git\\x20push' | sh",
+                  "printf '%b' '\\x67it push' | sh",
+                  "printf '%b' 'git\\40push' | sh",
+                  "sh < <(printf '%b' 'git\\040push')",
+                  "sh < <(printf '%b' 'git\\x20push')",
+                  "printf 'git\\040push' | sh",
+                  "printf '%b' 'git\\040push' | python3 -"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["sh < <(printf '%b' 'echo ok')",
+                  "printf '%b' 'echo\\040ok' | sh",
+                  "printf '%b' 'git\\040status' | sh"]:
             for extra in (None, self.STRICT):
                 with self.subTest(c=c, strict=bool(extra)):
                     r = self.run_guard(c, extra)
