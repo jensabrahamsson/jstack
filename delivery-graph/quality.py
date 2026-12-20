@@ -122,9 +122,14 @@ def context_key(context):
     return "sha256:" + _sha256_text(canonical_json(context))
 
 
+def _git_command(repo):
+    # Policy, source digests and changed files must describe the same original objects.
+    return ["git", "--no-replace-objects", "-C", repo]
+
+
 def _git_text(repo, args, timeout=30):
     try:
-        proc = subprocess.run(["git", "-C", repo] + list(args),
+        proc = subprocess.run(_git_command(repo) + list(args),
                               capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -144,9 +149,9 @@ def diff_files(repo, base, head):
     if not repo or not base or not head:
         return None
     try:
-        proc = subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", "diff",
-                               "--name-only", "-z", "--no-renames", base, head, "--"],
-                              capture_output=True, timeout=30)
+        proc = subprocess.run(_git_command(repo) + [
+            "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames",
+            base, head, "--"], capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -186,7 +191,7 @@ def source_hashes(repo, policy, rev="HEAD"):
         data = None
         if repo and rev:
             try:
-                proc = subprocess.run(["git", "-C", repo, "show", "%s:%s" % (rev, path)],
+                proc = subprocess.run(_git_command(repo) + ["show", "%s:%s" % (rev, path)],
                                       capture_output=True, timeout=30)
                 if proc.returncode == 0:
                     data = proc.stdout
@@ -219,7 +224,7 @@ def evidence_dir_error(repo, directory):
 def _read_policy_file(path):
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle), []
+            return enforcer.parse_strict_json(handle.read()), []
     except FileNotFoundError:
         return None, None  # absent sentinel: (None, None)
     except (OSError, ValueError) as exc:
@@ -257,7 +262,7 @@ def resolve_policy(repo, policy_arg=None, base_sha=None, environ=None):
             # No policy at base: absent (not an error; CI compares with head).
             return result
         try:
-            data = json.loads(text)
+            data = enforcer.parse_strict_json(text)
         except ValueError as exc:
             result.update(state="invalid",
                           errors=["policy at %s: malformed JSON (%s)" % (base_sha, exc)])
@@ -422,6 +427,8 @@ def validate_policy(policy):
                 if cid in seen:
                     errors.append("policy.checks: duplicate check id %s" % cid)
                 seen.add(cid)
+    if not errors and policy.get("readiness"):
+        errors.extend(readiness.check_links(policy["readiness"], checks))
     return errors
 
 
@@ -601,7 +608,14 @@ def test_path_problem(repo, policy, base, head):
     if not repo or not all(isinstance(s, str) and _SHA_RE.fullmatch(s) for s in (base, head)):
         return unreadable
     try:
-        proc = subprocess.run(["git", "-C", repo, "diff", "--raw", "-z", "--no-renames",
+        # git diff also accepts trees and tags. A grant names exact commit objects.
+        git_cmd = _git_command(repo)
+        kinds = subprocess.run(git_cmd + ["cat-file", "--batch-check=%(objecttype)"],
+                               input=("%s\n%s\n" % (base, head)).encode("ascii"),
+                               capture_output=True, timeout=30)
+        if kinds.returncode or kinds.stdout.splitlines() != [b"commit", b"commit"]:
+            return unreadable
+        proc = subprocess.run(git_cmd + ["diff", "--raw", "-z", "--no-renames",
                                "--no-ext-diff", "--ignore-submodules=none", base, head, "--"],
                               capture_output=True, timeout=30)
         entries = proc.stdout.split(b"\0")
@@ -655,14 +669,20 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
                             ", ".join(sorted({str(v.get("revision")) for v in records})), revision))
     # A later strict run at this revision supersedes an earlier pass. Shared
     # candidate views are already reduced to the latest usable run by the caller.
-    if (check.get("result") or {}).get("require_pass"):
+    strict = (check.get("result") or {}).get("require_pass")
+    if strict:
         runs = [v for v in usable if v.get("kind") == "cli-run"]
         if runs:
             usable = runs[-1:]
             if runs[0].get("shared_id") and len(runs) > 1:
                 usable.insert(0, runs[0])
-            if any(v.get("result") != "pass" or v.get("timed_out") for v in usable):
-                return "fail", "latest verification for %s did not pass" % check.get("id")
+            for record in usable:
+                if record.get("result") != "pass" or record.get("timed_out"):
+                    return "fail", "latest verification for %s did not pass" % check.get("id")
+                # A shared pass must not hide a contradictory task evaluation.
+                problem = enforcer.enforcer_problem(check, record)
+                if problem:
+                    return "fail", problem
     sources_stale = False
     argv_mismatch = False
     usable_pass_missing = None
@@ -677,10 +697,7 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
             if sources_now is not None and record.get("sources") != sources_now:
                 sources_stale = True
                 continue
-            problem = enforcer.enforcer_problem(check, record)
-            if problem:
-                if (check.get("result") or {}).get("require_pass"):
-                    return "fail", problem
+            if not strict and enforcer.enforcer_problem(check, record):
                 continue
             ok, missing_crit = _criteria_covered(check.get("criteria"), record.get("criteria"))
             if ok:
@@ -935,6 +952,16 @@ def _shared_problems(record, task, check, revision, repo, current_hash, sources_
     return problems
 
 
+def _strict_shared_result(record, check):
+    """Keep inconsistent strict evidence visible as a failure instead of
+    silently falling back to an older pass. Context checks still apply."""
+    if record.get("result") == "pass" and ((check or {}).get("result") or {}).get("require_pass"):
+        problem = enforcer.enforcer_problem(check, record)
+        if problem:
+            return dict(record, result="fail", failure_reason=problem)
+    return record
+
+
 def _shared_view(record, task, revision):
     """A cli-run-shaped record for one covered task, for _command_evidence."""
     context = _record_context(record)
@@ -944,6 +971,8 @@ def _shared_view(record, task, revision):
             "policy_sha256": context.get("policy_sha256"), "sources": context.get("sources"),
             "exit_code": record.get("exit_code"),
             "criteria": list(_record_covers(record).get(task.get("id")) or []),
+            "output_sha256": record.get("output_sha256"),
+            "invocation_id": record.get("invocation_id"),
             "enforcer": record.get("enforcer"), "shared_id": record.get("id")}
 
 
@@ -976,6 +1005,7 @@ def shared_views(graph, task, check, revision, repo, current_hash, sources_now):
     for record in shared_records(graph):
         if record.get("check_id") != check.get("id") or tid not in _record_covers(record):
             continue
+        record = _strict_shared_result(record, check)
         problems = _shared_problems(record, task, check, revision, repo, current_hash,
                                     sources_now)
         if problems:
@@ -1017,6 +1047,7 @@ def shared_pass_criteria(graph, task, revision, repo):
             if check is None or check.get("kind") != "command" \
                     or check.get("stage") != "candidate":
                 continue
+        record = _strict_shared_result(record, check)
         if _shared_problems(record, task, check, revision, repo, current_hash, sources_now):
             continue
         seen.add(record.get("check_id"))
@@ -1312,6 +1343,12 @@ def evidence_listing(directory):
     return out
 
 
+def read_review_file(path):
+    """Use the same JSON checks before recording, binding and consuming evidence."""
+    with open(path, "r", encoding="utf-8") as handle:
+        return enforcer.parse_strict_json(handle.read())
+
+
 def load_evidence_dir(directory):
     """(records, errors) from every *.json result in the evidence store."""
     records, errors = [], []
@@ -1319,8 +1356,7 @@ def load_evidence_dir(directory):
         if not name.endswith(".json"):
             continue
         try:
-            with open(os.path.join(directory, name), "r", encoding="utf-8") as handle:
-                data = json.load(handle)
+            data = read_review_file(os.path.join(directory, name))
         except (OSError, ValueError) as exc:
             errors.append("%s: unreadable evidence (%s)" % (name, exc))
             continue
@@ -1509,12 +1545,34 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
             changed_parts = [k for k in snap if snap[k] != after[k]]
             block("tamper", "workspace or evidence changed during rerun (%s); the change's code "
                   "must not run where evidence can be written" % ", ".join(changed_parts))
-    for rr in rerun_results:
-        if rr["result"] == "pass":
-            satisfied.append(rr["check"])
-        else:
-            block("command", "rerun %s failed (exit %s, timed_out %s)"
-                  % (rr["check"], rr.get("exit_code"), rr.get("timed_out")), check=rr["check"])
+    if rerun_mode != "none":
+        expected = {c["id"]: c for c in commands if c["mandatory"]}
+        receipts = {}
+        if not isinstance(rerun_results, list):
+            block("command", "expected a list of command results")
+            rerun_results = []
+        for row in rerun_results:
+            cid = row.get("check") if isinstance(row, dict) else None
+            if not isinstance(cid, str) or cid not in expected:
+                block("command", "unexpected command result")
+                continue
+            receipts.setdefault(cid, []).append(row)
+        for cid, check in expected.items():
+            rows = receipts.get(cid, [])
+            if len(rows) != 1:
+                block("command", "expected exactly one rerun for %s, got %d" % (cid, len(rows)), check=cid)
+                continue
+            rr = rows[0]
+            if (rr.get("result") != "pass" or rr.get("timed_out") is not False
+                    or enforcer.map_exit(check.get("result"), rr.get("exit_code")) != "pass"):
+                block("command", "rerun %s failed (exit %s, timed_out %s)"
+                      % (cid, rr.get("exit_code"), rr.get("timed_out")), check=cid)
+                continue
+            problem = enforcer.enforcer_problem(check, dict(rr, revision=head))
+            if problem:
+                block("command", problem, check=cid)
+            else:
+                satisfied.append(cid)
     reviews = [c for c in selected if c.get("kind") == "review"]
     if rerun_mode == "only":
         for check in reviews:
@@ -1643,10 +1701,15 @@ def rerun_commands(repo, checks, timeout_default=600):
             continue
         argv = list(check.get("command") or [])
         timeout = check.get("timeout_seconds") or timeout_default
+        invocation = None
+        command_env = env
         try:
+            if (check.get("result") or {}).get("bind_run"):
+                invocation = enforcer.new_invocation(check["id"], git_head(repo))
+                command_env = dict(env, JSTACK_INVOCATION=json.dumps(invocation))
             # A descendant retaining stdout cannot keep a pipe open on timeout.
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-                proc = subprocess.run(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                proc = subprocess.run(argv, cwd=repo, env=command_env, stdin=subprocess.DEVNULL,
                                       stdout=stdout, stderr=stderr, timeout=float(timeout))
                 if check.get("result"):
                     stdout.seek(0)
@@ -1654,8 +1717,10 @@ def rerun_commands(repo, checks, timeout_default=600):
             entry = {"check": check.get("id"), "result": "pass" if proc.returncode == 0 else "fail",
                      "exit_code": proc.returncode, "timed_out": False}
             if check.get("result"):
-                ev = enforcer.evaluate(check["result"], proc.returncode,
-                                       output)
+                ev = enforcer.evaluate(check["result"], proc.returncode, output, invocation=invocation)
+                entry["output_sha256"] = ev["output_sha256"]
+                if invocation:
+                    entry["invocation_id"] = invocation["id"]
                 entry["enforcer"] = ev
                 entry["result"] = "pass" if ev["outcome"] == "pass" else "fail"
             results.append(entry)
@@ -1760,10 +1825,13 @@ def build_preflight(graph, policy, resolved, task_id=None, available_skills=None
         if isinstance(q, dict) and q.get("id"):
             questions_by_id[q["id"]] = q
     tasks_out, blockers = [], []
-    if resolved and resolved.get("state") == "absent" and policy_required(graph, resolved, require_flag):
+    policy_state = (resolved or {}).get("state")
+    required_missing = policy_state == "absent" and policy_required(graph, resolved, require_flag)
+    policy_blocked = required_missing or policy_state == "invalid"
+    if required_missing:
         blockers.append({"task": None, "kind": "policy",
                          "reason": "required project policy is missing"})
-    if resolved and resolved.get("state") == "invalid":
+    if policy_state == "invalid":
         blockers.append({"task": None, "kind": "policy",
                          "reason": "invalid policy: %s" % "; ".join(resolved.get("errors") or [])})
     for task in graph.get("tasks") or []:
@@ -1827,13 +1895,14 @@ def build_preflight(graph, policy, resolved, task_id=None, available_skills=None
             "traces_to": task.get("traces_to") or [],
             "acceptance_criteria": task.get("acceptance_criteria") or [],
             "blocked_by": task.get("blocked_by") or [], "authorized_scope": scope,
-            "implementation_blocked": scope == "planning" or bool(readiness),
+            "implementation_blocked": policy_blocked or scope == "planning" or bool(readiness),
             "mandatory_checks": mandatory, "advisory_checks": advisory,
             "missing": missing, "questions": task_questions,
-            "ready": not readiness and all(_is_satisfied(graph, questions_by_id, d, task, current_hash)
-                         for d in task.get("blocked_by") or [])})
+            "ready": not policy_blocked and not readiness and all(
+                _is_satisfied(graph, questions_by_id, d, task, current_hash)
+                for d in task.get("blocked_by") or [])})
     suggestions = []
-    if resolved and resolved.get("state") == "absent":
+    if policy_state == "absent" and not required_missing:
         suggestions.append({
             "id": "Q-policy-suggest", "required": False, "task": None, "answered": False,
             "text": "No project policy found. Keep the current checks, add a review "
@@ -1846,8 +1915,7 @@ def build_preflight(graph, policy, resolved, task_id=None, available_skills=None
                        "hash": current_hash,
                        "version": resolved.get("version") if resolved else None,
                        "source": resolved.get("source") if resolved else None,
-                       "required_missing": bool(resolved and resolved.get("state") == "absent"
-                                                 and policy_required(graph, resolved, require_flag))},
+                       "required_missing": required_missing},
             "sources": sources,
             "goal": " ".join("%s: %s" % (t["id"], t.get("title") or "") for t in tasks_out) or "no tasks",
             "tasks": tasks_out, "suggestions": suggestions, "blockers": blockers,

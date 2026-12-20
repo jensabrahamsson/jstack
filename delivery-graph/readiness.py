@@ -35,7 +35,7 @@ def validate(rules):
         return ["policy.readiness must be a non-empty list"]
     errors, ids = [], set()
     for i, rule in enumerate(rules):
-        if (not isinstance(rule, dict) or set(rule) != FIELDS
+        if (not isinstance(rule, dict) or set(rule) - {"required_checks"} != FIELDS
                 or not all(_text(rule[k]) for k in ("project", "scope", "id", "revision"))
                 or not re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]*", rule["id"])
                 or not re.fullmatch("[0-9a-f]{40}", rule["revision"])
@@ -45,6 +45,30 @@ def validate(rules):
                           % (i, ", ".join(sorted(FIELDS))))
         else:
             ids.add(rule["id"])
+    return errors
+
+
+def check_links(rules, checks):
+    """Ensure each declared obligation has a candidate command that cannot skip its tasks."""
+    by_id = {c["id"]: c for c in checks}
+    errors = []
+    for rule in rules:
+        if "required_checks" not in rule:
+            continue
+        links = rule["required_checks"]
+        if not isinstance(links, dict) or not links:
+            errors.append("readiness %s: required_checks must be a non-empty object" % rule["id"])
+            continue
+        for cid, ids in links.items():
+            check = by_id.get(cid, {})
+            result = check.get("result") or {}
+            selector = check.get("applies_to") or {}
+            if (not _names(ids) or check.get("kind") != "command" or not check.get("mandatory")
+                    or check.get("stage") != "candidate" or not result.get("require_pass")
+                    or not set(ids).issubset(result["require"])
+                    or (selector and not set(rule["tasks"]).issubset(selector.get("tasks", [])))):
+                errors.append("readiness %s: required_checks[%s] needs a mandatory strict candidate "
+                              "command covering every listed rule and task" % (rule["id"], cid))
     return errors
 
 
@@ -100,6 +124,11 @@ def _problems(rule, report, task, specs):
     if report.get("version") != 1 or any(report.get(k) != rule[k]
                                           for k in ("project", "scope", "revision")):
         return ["wrong project, scope or specification revision"]
+    # ls-tree also accepts trees and annotated tags with identical files.
+    kind = subprocess.run(["git", "--no-replace-objects", "-C", str(specs),
+                           "cat-file", "-t", rule["revision"]], capture_output=True, timeout=30)
+    if kind.returncode or kind.stdout.strip() != b"commit":
+        return ["specification revision must name a commit in the supplied repository"]
     problems = []
     if (report.get("boundary") != "ready" or report.get("preflightEligible") is not True
             or report.get("blockers") != [] or report.get("optionStatus") != "approved"

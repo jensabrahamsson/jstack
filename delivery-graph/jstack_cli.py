@@ -125,7 +125,7 @@ VIEW_END = "<!-- jstack:status:end -->"
 # `jstack version` print it here. It is distinct from the plan graph
 # schema version (the documented "version": 1 block field) and from
 # each registry record version (runs, projects, messages, lock).
-CORE_VERSION = "2.0.0-rc4"
+CORE_VERSION = "2.0.0-rc5"
 # Plan graph block schema version (the documented "version": 1 field).
 GRAPH_SCHEMA_VERSION = 1
 
@@ -1065,13 +1065,14 @@ def answer_policy_hash(repo):
 def ready_tasks(graph, policy_hash=_UNSET, repo=None):
     ready = []
     resolved = _quality.resolve_policy(repo) if repo and _quality else {}
+    if resolved.get("state") == "invalid" or (
+            resolved.get("state") == "absent" and _quality.policy_required(graph, resolved)):
+        return []
     policy = resolved.get("policy")
     for task in graph["tasks"]:
         if task.get("status") in ("blocked", "ready"):
             if all(blocker_satisfied(graph, d, task, policy_hash)
                    for d in task.get("blocked_by") or []):
-                if resolved.get("state") == "invalid":
-                    continue
                 if policy and _quality.readiness_blockers(policy, task, repo):
                     continue
                 ready.append(task["id"])
@@ -1496,10 +1497,18 @@ def _clean_run_env(extra_entries):
         if name in os.environ:
             env[name] = os.environ[name]
     secrets, errors = [], []
+    # Git must use the same checkout for the runner's revision lookup and the child.
+    checkout_keys = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
+    for name in checkout_keys:
+        if name in os.environ:
+            errors.append("unset %s before verification so Git uses the selected checkout" % name)
     for entry in extra_entries or []:
         key, sep, value = entry.partition("=")
         if not sep or not _ENV_KEY_RE.match(key):
             errors.append("--env %r must be KEY=VALUE with a valid variable name" % entry)
+            continue
+        if key.upper() in checkout_keys:
+            errors.append("--env %s can override the verification checkout" % key)
             continue
         env[key] = value
         if value:
@@ -1579,6 +1588,10 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
         for chk in _quality.effective_checks(getattr(args, "run_graph", {}), resolved.get("policy"), task):
             if isinstance(chk, dict) and chk.get("id") == check_id:
                 result_cfg = chk.get("result") or None
+    invocation = None
+    if result_cfg and result_cfg.get("bind_run"):
+        invocation = _quality.enforcer.new_invocation(check_id, head)
+        env = dict(env, JSTACK_INVOCATION=json.dumps(invocation))
     # An enforcer check parses stdout alone (stderr goes to a temp file
     # and only feeds the output tail), capped so memory stays bounded.
     stdout_buf = bytearray()
@@ -1617,7 +1630,7 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
             else:
                 evaluation = _quality.enforcer.evaluate(
                     result_cfg, exit_code, bytes(stdout_buf[:_quality.enforcer.MAX_OUTPUT_BYTES]),
-                    truncated=len(stdout_buf) > _quality.enforcer.MAX_OUTPUT_BYTES)
+                    truncated=len(stdout_buf) > _quality.enforcer.MAX_OUTPUT_BYTES, invocation=invocation)
             err_file.seek(max(0, err_file.seek(0, os.SEEK_END) - 16384))
             tail_bytes.extend(err_file.read(16384))
             tail_bytes.extend(bytes(stdout_buf[-8192:]))
@@ -1648,6 +1661,8 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
     }
     if evaluation is not None:
         record["enforcer"] = evaluation
+    if invocation:
+        record["invocation_id"] = invocation["id"]
     if check_id:
         record["check_id"] = check_id
         if _quality is not None:
@@ -2759,18 +2774,19 @@ def _shared_snapshot(args, recheck=False):
                                              expected, covers)
     key = _quality.context_key(context)
     binding = (key, branch, worktree, {tid: tasks[tid]["status"] for tid in covers})
-    return text, graph, context, binding, (run, tasks[first], worktree, head, env, secrets)
+    return text, graph, context, binding, check, (run, tasks[first], worktree, head, env, secrets)
 
 
 def _run_shared(args):
     """Hold the machine lock throughout. Release the plan lock during execution."""
     try:
         with plan_lock(args.plan):
-            _, graph, context, binding, command = _shared_snapshot(args)
+            _, graph, context, binding, check, command = _shared_snapshot(args)
             records = _quality.shared_records(graph)
             latest = [next((r for r in reversed(records) if r.get("check_id") == args.check_id
                             and tid in r["context"]["covers"]), None) for tid in context["covers"]]
-            if not args.again and all(r and r["context_key"] == binding[0] and r["result"] == "pass"
+            if not args.again and all(r and r["context_key"] == binding[0]
+                                      and _quality._strict_shared_result(r, check)["result"] == "pass"
                                       for r in latest):
                 print("%s: already verified" % latest[0]["id"])
                 return 0
@@ -2779,7 +2795,7 @@ def _run_shared(args):
         return report_errors([str(exc)])
     with plan_lock(args.plan):
         try:
-            text, graph, _, current, _ = _shared_snapshot(args, recheck=True)
+            text, graph, _, current, _, _ = _shared_snapshot(args, recheck=True)
         except (PlanError, ValueError, OSError, OverflowError):
             current = None
         if current != binding or record["policy_sha256"] != context["policy_sha256"] \
@@ -3636,7 +3652,7 @@ def main(argv=None, *, scheduled=None):
     runv.add_argument("--lock-dir", default=None,
                       help="shared machine-lock directory (default: ~/.local/share/jstack)")
     runv.add_argument("--env", action="append", default=[],
-                      help="extra environment KEY=VALUE for the command (repeatable); values are never stored")
+                      help="extra command KEY=VALUE (repeatable). Git checkout overrides are refused")
     runv.add_argument("--environment", default=None,
                       help="environment label for the record (default: cli-run)")
     runv.add_argument("--check-id", default=None,
@@ -4396,8 +4412,7 @@ def _run_quality(args, text, graph, repo):
             return 0
         # record-review: structured result file -> task.quality_reviews
         try:
-            with open(args.result_file, "r", encoding="utf-8") as handle:
-                result = json.load(handle)
+            result = _quality.read_review_file(args.result_file)
         except (OSError, ValueError) as exc:
             print("error: %s: cannot read review result file: %s (malformed result records nothing)"
                   % (task["id"], exc))
@@ -4492,8 +4507,7 @@ def _run_quality(args, text, graph, repo):
         return 0
     if sub == "bind-evidence":
         try:
-            with open(args.result_file, "r", encoding="utf-8") as handle:
-                result = json.load(handle)
+            result = _quality.read_review_file(args.result_file)
         except (OSError, ValueError) as exc:
             print("error: cannot read review result file: %s" % exc)
             return 1

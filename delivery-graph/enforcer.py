@@ -18,10 +18,12 @@ Standard library only.
 
 import hashlib
 import json
+import re
+import secrets
 
 OUTCOMES = ("pass", "fail", "missing", "invalid")
 STATUSES = ("pass", "fail", "missing")
-RESULT_FIELDS = ("exit_codes", "format", "require", "require_pass")
+RESULT_FIELDS = ("exit_codes", "format", "require", "require_pass", "bind_run")
 MAX_OUTPUT_BYTES = 1024 * 1024
 
 
@@ -53,6 +55,10 @@ def validate_result(result, prefix="check.result"):
         errors.append("%s.require_pass must be a boolean" % prefix)
     if result.get("require_pass") and (fmt != "json" or not require):
         errors.append("%s.require_pass needs JSON and at least one required rule" % prefix)
+    if "bind_run" in result and not isinstance(result["bind_run"], bool):
+        errors.append("%s.bind_run must be a boolean" % prefix)
+    if result.get("bind_run") and not result.get("require_pass"):
+        errors.append("%s.bind_run needs require_pass" % prefix)
     if require is not None:
         if not isinstance(require, list) or not require \
                 or not all(isinstance(r, str) and r.strip() for r in require):
@@ -102,7 +108,22 @@ def _invalid_constant(value):
     raise ValueError("non-JSON constant")
 
 
-def evaluate(result, exit_code, stdout, truncated=False):
+def parse_strict_json(text):
+    """Reject ambiguous fields in policy and evidence at every nesting level."""
+    try:
+        return json.loads(text, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+
+
+def new_invocation(check_id, revision):
+    """Public correlation data. A trusted runner must still verify the actual work."""
+    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("bind_run requires a checked-out commit")
+    return {"id": secrets.token_hex(16), "check": check_id, "revision": revision}
+
+
+def evaluate(result, exit_code, stdout, truncated=False, invocation=None):
     """Evaluate one run. ``stdout`` is bytes (at most MAX_OUTPUT_BYTES kept).
 
     Returns {outcome, exit_outcome, rules: {rule: status|duplicate},
@@ -122,9 +143,8 @@ def evaluate(result, exit_code, stdout, truncated=False):
         out["outcome"] = "invalid"
         return out
     try:
-        data = json.loads(stdout.decode("utf-8"), object_pairs_hook=_unique_object,
-                          parse_constant=_invalid_constant)
-    except (ValueError, RecursionError):
+        data = parse_strict_json(stdout.decode("utf-8"))
+    except ValueError:
         out["problems"].append("output is not valid JSON")
         out["outcome"] = "invalid"
         return out
@@ -137,6 +157,12 @@ def evaluate(result, exit_code, stdout, truncated=False):
             out["problems"].append("expected explicit PASS with an empty blockers list")
             out["outcome"] = "fail"
             return out
+        if result.get("bind_run"):
+            if not invocation or data.get("invocation") != invocation:
+                out["problems"].append("report does not match this command invocation")
+                out["outcome"] = "invalid"
+                return out
+            out["invocation"] = invocation
         out.update(verdict="PASS", blockers=[])
     seen, problem = _assessments(data)
     if seen is None:
@@ -179,8 +205,23 @@ def enforcer_problem(check, record):
         return "recorded exit code does not map to pass"
     if ev.get("outcome") != "pass":
         return "enforcer outcome is %s" % ev.get("outcome")
-    if result.get("require_pass") and (ev.get("verdict") != "PASS" or ev.get("blockers") != []):
-        return "missing explicit PASS with empty blockers"
+    if result.get("require_pass"):
+        if ev.get("verdict") != "PASS" or ev.get("blockers") != []:
+            return "missing explicit PASS with empty blockers"
+        if ev.get("exit_outcome") != "pass":
+            return "missing or contradictory exit outcome"
+        if ev.get("problems") != []:
+            return "expected an empty evaluation problems list"
+        if result.get("bind_run"):
+            run_id = record.get("invocation_id")
+            if (not isinstance(run_id, str) or not re.fullmatch("[0-9a-f]{32}", run_id)
+                    or ev.get("invocation") != {"id": run_id, "check": check["id"],
+                                                "revision": record.get("revision")}):
+                return "missing or inconsistent invocation"
+        digest = record.get("output_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) \
+                or ev.get("output_sha256") != digest:
+            return "missing or inconsistent output digest"
     required = ev.get("required", [])
     if not isinstance(required, list) or not all(isinstance(r, str) for r in required) \
             or sorted(required) != sorted(result.get("require") or []):

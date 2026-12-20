@@ -7,8 +7,10 @@ formatter example. Run:
 python3 -m unittest discover -s delivery-graph/tests -p 'test_quality*.py'
 """
 
+import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -48,6 +50,28 @@ class DiffListing(tq.CiBase):
         code, out = self.gate("--no-rerun")
         self.assertEqual(code, 1, out)
         self.assertIn("rev", {b["check"] for b in json.loads(out)["blockers"]})
+
+
+class CommittedInputs(tq.TempRepo):
+    def test_local_replacement_cannot_rewrite_quality_inputs(self):
+        path = os.path.join(self.repo, "decision.md")
+        write(path, "initial")
+        base = self.commit_all("initial")
+        self.write_policy_file()
+        write(path, "revised")
+        head = self.commit_all("revised")
+        git(self.repo, "replace", head, base)
+
+        with self.subTest("policy at revision"):
+            resolved = q.resolve_policy(self.repo, base_sha=head, environ={})
+            self.assertEqual(resolved["state"], "ok", resolved)
+        with self.subTest("source at revision"):
+            policy = {"sources": {"decisions": ["decision.md"]}}
+            self.assertEqual(q.source_hashes(self.repo, policy, head),
+                             {"decision.md": hashlib.sha256(b"revised").hexdigest()})
+        with self.subTest("changed files"):
+            self.assertCountEqual(q.diff_files(self.repo, base, head),
+                                  [q.POLICY_REL_PATH, "decision.md"])
 
 
 class PlanningRename(tq.TempRepo):
@@ -179,6 +203,15 @@ class RecordReviewBinding(LocalBase):
     def record(self, run_id, **kw):
         return self.cli("quality", "record-review", "T2", "--result-file",
                         self.result_file(run_id, **kw))
+
+    def test_ambiguous_verdict_leaves_plan_unchanged(self):
+        path = Path(self.result_file(make_run(self.repo, head=self.head)))
+        path.write_text('{"verdict":"fail",' + path.read_text()[1:])
+        before = Path(self.plan).read_bytes()
+        code, out = self.cli("quality", "record-review", "T2", "--result-file", str(path))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ambiguous JSON", out)
+        self.assertEqual(Path(self.plan).read_bytes(), before)
 
     def test_valid_reviewer_run_is_recorded(self):
         code, out = self.record(make_run(self.repo, head=self.head))
@@ -399,6 +432,47 @@ class ExampleCi(tq.TempRepo):
 # ----------------------------------------------------------------------
 
 class CiTrust(tq.CiBase):
+    def test_conflicting_mandatory_flags_cannot_make_review_advisory(self):
+        path = Path(self.repo, q.POLICY_REL_PATH)
+        review = json.dumps(self.pol["checks"][1])
+        ambiguous = review[:-1] + ', "mandatory": false}'
+        path.write_text(json.dumps(self.pol).replace(review, ambiguous))
+        self.base = self.commit_all("conflicting mandatory flags")
+        self.change("src/new.py")
+        for options in ({"policy_arg": str(path)}, {}, {"base_sha": self.base}):
+            with self.subTest(options=options):
+                result = q.resolve_policy(self.repo, environ={}, **options)
+                self.assertEqual(result["state"], "invalid")
+                self.assertIn("ambiguous JSON", " ".join(result["errors"]))
+                self.assertIsNone(result["hash"])
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("invalid policy at trusted base", self.reasons(out))
+
+    def test_binding_and_gate_refuse_repeated_verdict(self):
+        head = self.change("src/new.py")
+        code, out = self.bind(head)
+        self.assertEqual(code, 0, out)
+        path, = Path(self.evidence).glob("*.json")
+        original = path.read_text()
+        path.write_text('{"verdict":"fail",' + original[1:])
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("no review evidence", self.reasons(out))
+        self.assertTrue(any(a["kind"] == "evidence" and "ambiguous JSON" in a["reason"]
+                            for a in json.loads(out)["advisory"]), out)
+
+        path.unlink()
+        source = Path(self.dir, "result.json")
+        source.write_text('{"verdict":"fail",' + source.read_text()[1:])
+        code, out = run_cli("--plan", self.plan, "quality", "bind-evidence",
+                            "--result-file", str(source), "--base", self.base,
+                            "--out-dir", self.evidence)
+        self.assertEqual(code, 1, out)
+        self.assertIn("ambiguous JSON", out)
+        self.assertEqual(list(Path(self.evidence).iterdir()), [])
+
+
     def test_authorization_ignores_tasks_added_by_the_pr_plan(self):
         pol = ci_policy(authorization={"default_scope": "planning",
                                        "tasks": {"T9": "implementation"}}, checks=[])

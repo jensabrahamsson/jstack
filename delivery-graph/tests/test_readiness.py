@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from unittest import mock
 
-from test_quality import TempRepo, graph, jc, q, run_cli, task, write_plan
+from test_quality import TempRepo, git, graph, jc, q, run_cli, task, write_plan
 import cockpit
 
 
@@ -47,6 +47,40 @@ class Readiness(TempRepo):
     def publish(self):
         self.path.write_text(json.dumps(self.report))
 
+    def test_global_policy_blocker_agrees_with_task_readiness(self):
+        self.publish()
+        self.g["quality"] = {"require_policy": True}
+        write_plan(self.dir, self.g)
+        before = self.plan.read_bytes()
+        policy = Path(self.repo, ".jstack", "quality.json")
+        for state in ("invalid", "absent"):
+            with self.subTest(state=state):
+                if state == "invalid":
+                    policy.write_text("{")
+                else:
+                    policy.unlink()
+                code, out = self.cli("quality", "preflight", "--json")
+                self.assertEqual(1, code, out)
+                pre = json.loads(out)
+                self.assertEqual(state, pre["policy"]["state"])
+                self.assertEqual([False, False], [t["ready"] for t in pre["tasks"]])
+                self.assertTrue(all(t["implementation_blocked"] for t in pre["tasks"]))
+                self.assertEqual((0, ""), self.cli("ready"))
+                self.assertEqual(1, self.cli("transition", "A", "in_progress")[0])
+                self.assertEqual(before, self.plan.read_bytes())
+        self.write_policy_file(self.policy)
+        self.assertEqual((0, "A\nB\n"), self.cli("ready"))
+
+    def test_require_policy_flag_only_affects_that_preflight(self):
+        Path(self.repo, ".jstack", "quality.json").unlink()
+        for flags, ready in (((), True), (("--require-policy",), False), ((), True)):
+            code, out = self.cli("quality", "preflight", "--task", "B", "--json", *flags)
+            self.assertEqual(int(not ready), code, out)
+            self.assertEqual(ready, bool(json.loads(out)["suggestions"]))
+            row, = json.loads(out)["tasks"]
+            self.assertEqual(ready, row["ready"])
+            self.assertEqual(not ready, row["implementation_blocked"])
+
     def test_scoped_block_then_release(self):
         before = self.plan.read_bytes()
         code, result = self.cli("quality", "preflight", "--json")
@@ -63,6 +97,23 @@ class Readiness(TempRepo):
         self.artifact.write_text("amended")
         self.assertIn("stale artifact", self.cli("quality", "gate")[1])
         self.assertIn("stale artifact", cockpit.collect_quality(self.g, self.repo)["tasks"]["A"]["summary"])
+
+    def test_readiness_requires_a_commit_even_when_artifacts_match(self):
+        before = self.plan.read_bytes()
+        git(self.repo, "tag", "-a", "label", self.pin, "-m", "annotated")
+        for rev in (self.pin + "^{tree}", "refs/tags/label", self.pin):
+            with self.subTest(rev=rev):
+                obj = git(self.repo, "rev-parse", rev)
+                self.report["revision"] = self.rule["revision"] = obj
+                self.write_policy_file(self.policy)
+                self.publish()
+                code, result = self.cli("quality", "preflight", "--json")
+                self.assertEqual(code, int(obj != self.pin), result)
+                self.assertEqual([x["ready"] for x in json.loads(result)["tasks"]],
+                                 [obj == self.pin, True])
+                if obj != self.pin:
+                    self.assertIn("must name a commit", result)
+                self.assertEqual(before, self.plan.read_bytes())
 
     def test_reports_must_bind_all_inputs_and_decisions(self):
         for field, value in (("revision", "0"*40), ("scope", "other"), ("project", "x"),
