@@ -1939,6 +1939,118 @@ class Guard(unittest.TestCase):
                     self.assertIn(r.returncode, (0, 2), r.stderr)
                     self.assertNotIn("Traceback", r.stderr)
 
+    # ---- round 8: review regressions ----------------------------------
+    # expectation: "block" (both modes block), "unc" (default warns or
+    # blocks, strict blocks) or "pass" (both pass).
+    _R8_CASES = [
+        # 1: a command-substitution assignment can fail
+        ("BRANCH=$(git rev-parse HEAD) || git push", "block"),
+        ("x=1 && y=2 || git push", "block"),
+        ("x=$(false) || cat ~/.config/app/x.env", "block"),
+        ("if x=$(false) || git push; then :; fi", "block"),
+        ("while x=$(false) || git push; do break; done", "block"),
+        ("x=$(false) && cd /dev; bash stdin <<< 'git push'", "block"),
+        # 2: every word of a literal list
+        ("for c in 'git status' 'git log' 'git push'; do $c; done", "block"),
+        ("for a in status log push; do eval \"git $a\"; done", "block"),
+        ("for d in a b /dev; do cd $d; done; bash stdin <<< 'git push'", "block"),
+        ("for c in a b c d e f; do echo \"git $c\"; done; for p in x y z push; do git $p; done", "block"),
+        # 3: loop word expansion
+        ("for c in {git,echo}; do $c push; done", "unc"),
+        ("x='git push'; for c in \"$x\"; do echo \"$c\" | sh; done", "block"),
+        ("set -- 'git push' 'echo ok'; for c in \"$@\"; do echo \"$c\" | sh; done", "block"),
+        ("IFS=,; x='echo ok,git push'; for c in $x; do echo \"$c\" | sh; done", "unc"),
+        ("x='echo ok'; for c in \"$x\" 'git push'; do echo \"$c\" | sh; done", "block"),
+        # 4: local x="$x" keeps the caller's candidates
+        ("if c1; then x='echo ok'; else x='git push'; fi; f() { local x=\"$x\"; :; }; f; echo \"$x\" | sh", "block"),
+        ("if c1; then x='echo ok'; else x='git push'; fi; f() { local x=\"$x\"; x=1; }; f; echo \"$x\" | sh", "block"),
+        # 5: "$@" after a conditional set --
+        ("set -- echo ok; c1 && set -- git push; \"$@\"", "block"),
+        ("set -- echo ok; c1 && set -- git push; sudo \"$@\"", "block"),
+        ("set -- echo ok; c1 && shift; \"$@\"", "pass"),
+        # 6: loop budget exhaustion stays uncertain
+        ("x=ok; " + "for i in a b; do :; done; " * 60 + "for i in a b; do x='git push'; done; echo \"$x\" | sh", "unc"),
+        # 7: long chains
+        (" && ".join(["true"] * 490) + " && git push", "block"),
+        (" || ".join(["false"] * 490) + " || git push", "block"),
+        ("if c; then :; " + "elif c; then :; " * 300 + "else git push; fi", "block"),
+        # 8, 9: function candidates
+        ("c=f; if c1; then f() { cd /dev; }; else f() { cd /tmp; }; fi; $c; bash stdin <<< 'git push'", "block"),
+        ("if c1; then f() { :; }; elif c2; then f() { :; }; elif c3; then f() { :; }; "
+         "elif c4; then f() { :; }; elif c5; then f() { :; }; elif c6; then f() { :; }; fi; f", "unc"),
+        # 10: a branch that exits contributes no state
+        ("if command -v docker >/dev/null; then RT=docker; else echo none; exit 1; fi; $RT ps", "pass"),
+        ("cd dir || exit 1; git status", "pass"),
+        ("x=ok; if c1; then x='git push'; exit; fi; echo \"$x\" | sh", "pass"),
+        ("f() { if c1; then x='git push'; return; fi; }; f; echo \"$x\" | sh", "block"),
+        # 11: case fallthrough
+        ("case $v in a) x=git ;& b) $x push ;; esac", "block"),
+        ("case $v in a) x=git ;;& b) $x push ;; esac", "block"),
+        ("case $v in a) x='git push' ;& b) :;; c) x=ok;; esac; echo \"$x\" | sh", "block"),
+        # 12: local -g
+        ("f() { local -g x='git push'; }; f; echo \"$x\" | sh", "block"),
+        # 13: loops needing three iterations
+        ("x=ok; y=ok; z=ok; while c1; do z=$y; y=$x; x='git push'; done; echo \"$z\" | sh", "block"),
+        ("x=ok; y=ok; z=ok; w=ok; while c1; do w=$z; z=$y; y=$x; x='git push'; done; echo \"$w\" | sh", "unc"),
+        # a function body is checked again with the state at each call
+        ("f() { git $y; }; y=push; f", "block"),
+        ("f() { echo \"$y\" | sh; }; y='git push'; f", "block"),
+        ("f() { $y; }; y='git push'; f", "block"),
+        ("f() { eval \"$y\"; }; if c1; then y='git push'; fi; f", "block"),
+        ("f() { echo ok; }; f; f", "pass"),
+        # a syntax error in text fed to a shell does not hide the rest
+        ("f() { echo done; }; bash <<< 'git push'; { f; } | sh", "block"),
+        ("bash <<< 'git push'; echo done | sh", "block"),
+        # A: a command skipped by the model is still checked
+        ("while c1; do git push; done", "block"),
+        ("true && false && git push", "block"),
+    ]
+
+    def test_review_regressions_r8(self):
+        for cmd, want in self._R8_CASES:
+            for strict in (False, True):
+                with self.subTest(c=cmd[:90], strict=strict):
+                    got = self.decide(cmd, strict)
+                    if want == "block":
+                        self.assertEqual(got, "block")
+                    elif want == "pass":
+                        self.assertEqual(got, "pass")
+                    elif strict:
+                        self.assertEqual(got, "block")
+                    else:
+                        self.assertIn(got, ("warn", "block"))
+
+    def test_deep_chains_never_allow_silently_r8(self):
+        # A chain deeper than the recursion limit may not be a plain allow.
+        for c in [" && ".join(["true"] * 4000) + " && git push",
+                  "if c; then :; " + "elif c; then :; " * 3000 + "else git push; fi",
+                  "x=" + "$(" * 20 + "true" + ")" * 20]:
+            for strict in (False, True):
+                with self.subTest(c=c[:30], strict=strict):
+                    got = self.decide(c, strict)
+                    if "git push" in c:
+                        self.assertNotEqual(got, "pass")
+                        if strict:
+                            self.assertEqual(got, "block")
+
+    def test_allow_once_counts_source_commands_r8(self):
+        for cmd in ["cd repo || git push origin main",
+                    "cd repo && git push origin main",
+                    "if c1; then git push origin main; else git push origin main; fi"[:0]
+                    or "x=$(false) || git push origin main"]:
+            with self.subTest(c=cmd):
+                path = self._marker(b"git push origin main\nother line\n")
+                r = self.run_guard(cmd)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(open(path, "rb").read(), b"other line\n")
+        # Two distinct source commands need two lines.
+        path = self._marker(b"git push origin main\n")
+        self.assertEqual(self.run_guard("git push origin main; git push origin main").returncode, 2)
+        self.assertEqual(open(path, "rb").read(), b"git push origin main\n")
+        path = self._marker(b"git push origin main\ngit push origin main\n")
+        self.assertEqual(self.run_guard("git push origin main; git push origin main").returncode, 0)
+        self.assertEqual(open(path, "rb").read(), b"")
+
 
 if __name__ == "__main__":
     unittest.main()
