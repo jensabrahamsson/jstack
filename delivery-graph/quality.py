@@ -148,6 +148,12 @@ def diff_files(repo, base, head):
     """
     if not repo or not base or not head:
         return None
+    # Plan-controlled revisions must never be parsed as git-diff options
+    # (e.g. base="--output=/path" would write an arbitrary file and hide
+    # the real diff): fail closed on any dash-leading revision.
+    if not isinstance(base, str) or not isinstance(head, str) \
+            or base.startswith("-") or head.startswith("-"):
+        return None
     try:
         proc = subprocess.run(_git_command(repo) + [
             "-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames",
@@ -702,8 +708,11 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
             ok, missing_crit = _criteria_covered(check.get("criteria"), record.get("criteria"))
             if ok:
                 return "pass", ""
-            usable_pass_missing = missing_crit
-            break
+            # Keep searching later passes: an earlier pass that missed
+            # criteria must not hide a later pass that covers them.
+            if usable_pass_missing is None or len(missing_crit) < len(usable_pass_missing):
+                usable_pass_missing = missing_crit
+            continue
     passes = [v for v in usable if v.get("result") == "pass" and not v.get("timed_out")]
     if passes and all(v.get("kind") != "cli-run" for v in passes):
         return "untrusted", ("evidence for %s is attested only (self-authored); "
@@ -714,12 +723,14 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
     if sources_stale:
         return "stale", ("evidence for %s is not bound to the current requirement/decision "
                          "sources (a source changed or the binding is missing)" % check.get("id"))
+    if usable_pass_missing:
+        # A pass that reached the criteria check was policy-bound; report
+        # the real missing-criteria reason, not a hash claim.
+        return "stale", ("pass evidence for %s does not cover criteria %s"
+                         % (check.get("id"), ", ".join(usable_pass_missing)))
     if passes and current_hash:
         return "stale", ("pass evidence for %s is not bound to the current policy "
                          "hash %s" % (check.get("id"), current_hash))
-    if usable_pass_missing:
-        return "stale", ("pass evidence for %s does not cover criteria %s"
-                         % (check.get("id"), ", ".join(usable_pass_missing)))
     if any(v.get("timed_out") for v in usable):
         return "fail", "evidence for %s timed out" % check.get("id")
     return "fail", "evidence for %s at this revision failed" % check.get("id")
@@ -1370,10 +1381,13 @@ def load_evidence_dir(directory):
 
 def workspace_snapshot(repo, base, evidence_dir=None):
     """Everything a rerun of the change's code could tamper with, read now:
-    HEAD, the diff, all refs (incl. refs/replace) and the evidence store."""
+    HEAD, the diff, all refs (incl. refs/replace), the worktree status
+    (untracked/dirty files such as a planted conftest.py are invisible to
+    the committed diff alone) and the evidence store."""
     return {"head": git_head(repo),
             "diff": diff_files(repo, base, git_head(repo)),
             "refs": _git_text(repo, ["for-each-ref", "--format=%(refname) %(objectname)"]),
+            "status": _git_text(repo, ["status", "--porcelain", "--untracked-files=all"]),
             "evidence": evidence_listing(evidence_dir) if evidence_dir else None}
 
 
@@ -1387,29 +1401,63 @@ def bind_review_evidence(result, repo, base, head, policy, policy_sha):
     return bound
 
 
-def _ci_review_state(check, records, ctx):
+def _ci_review_problems(check, rec, ctx, run):
+    """Why one evidence record is not a usable CI review (registry-backed)."""
+    why = []
+    if rec.get("sha") != ctx["head"]:
+        why.append("reviewed sha %s is not HEAD %s" % (rec.get("sha"), ctx["head"]))
+    if rec.get("base_sha") != ctx["base"]:
+        why.append("base sha %s is not %s" % (rec.get("base_sha"), ctx["base"]))
+    if rec.get("policy_sha256") != ctx["policy_sha"]:
+        why.append("policy hash does not match the base policy")
+    if check.get("skill") and rec.get("skill") != check.get("skill"):
+        why.append("skill %r is not %r" % (rec.get("skill"), check.get("skill")))
+    if rec.get("sources") != ctx["sources"]:
+        why.append("requirement/decision sources changed or are not bound")
+    if not rec.get("runner") or not rec.get("run_id"):
+        why.append("runner identity or run_id missing")
+        return why
+    allowed = ([check["runner"]] if check.get("runner") else []) + list(check.get("runners") or [])
+    if allowed and rec.get("runner") not in allowed:
+        why.append("runner %r is not an allowed runner" % rec.get("runner"))
+    # A bare run_id string is not evidence: the run must exist in the
+    # registry and match the local record-review verification (finished
+    # reviewer run that declared the skill and reviewed this SHA). CI
+    # reviews are check-level, so no single task is bound here. Fail
+    # closed, naming why, when the registry cannot back the run.
+    if not isinstance(run, dict):
+        why.append("run_id %s is not a registered run" % rec.get("run_id"))
+    else:
+        if run.get("role") != "reviewer":
+            why.append("run %s has role %s, not reviewer" % (rec.get("run_id"), run.get("role")))
+        if run.get("status") != "exited":
+            why.append("run %s is %s, not finished with exit 0"
+                       % (rec.get("run_id"), run.get("status")))
+        skill = check.get("skill")
+        if skill and skill not in (run.get("skills_declared") or []):
+            why.append("run %s did not declare the required skill %s" % (rec.get("run_id"), skill))
+        if run.get("head_sha") != rec.get("sha"):
+            why.append("run %s reviewed head %s, not %s"
+                       % (rec.get("run_id"), run.get("head_sha"), rec.get("sha")))
+    return why
+
+
+def _ci_review_state(check, records, ctx, run_lookup=None):
     """(state, reason, advisory_findings) from the trusted evidence store only."""
     mine = [r for r in records if r.get("check_id") == check.get("id")]
     if not mine:
         return "missing", "no review evidence for %s in the trusted evidence dir" % check.get("id"), []
     passes, fails, stale = [], [], []
-    allowed = ([check["runner"]] if check.get("runner") else []) + list(check.get("runners") or [])
+    uses = {}
+    for rec in records:
+        if isinstance(rec, dict) and rec.get("run_id"):
+            uses[rec["run_id"]] = uses.get(rec["run_id"], 0) + 1
     for rec in mine:
-        why = []
-        if rec.get("sha") != ctx["head"]:
-            why.append("reviewed sha %s is not HEAD %s" % (rec.get("sha"), ctx["head"]))
-        if rec.get("base_sha") != ctx["base"]:
-            why.append("base sha %s is not %s" % (rec.get("base_sha"), ctx["base"]))
-        if rec.get("policy_sha256") != ctx["policy_sha"]:
-            why.append("policy hash does not match the base policy")
-        if check.get("skill") and rec.get("skill") != check.get("skill"):
-            why.append("skill %r is not %r" % (rec.get("skill"), check.get("skill")))
-        if rec.get("sources") != ctx["sources"]:
-            why.append("requirement/decision sources changed or are not bound")
-        if not rec.get("runner") or not rec.get("run_id"):
-            why.append("runner identity or run_id missing")
-        elif allowed and rec.get("runner") not in allowed:
-            why.append("runner %r is not an allowed runner" % rec.get("runner"))
+        run = run_lookup(rec.get("run_id")) if run_lookup is not None and rec.get("run_id") else None
+        why = _ci_review_problems(check, rec, ctx, run)
+        if rec.get("run_id") and uses.get(rec["run_id"], 0) > 1:
+            why.append("cites run %s, which backs %d review records; one reviewer run "
+                       "evidences one review" % (rec["run_id"], uses[rec["run_id"]]))
         ok, missing = _criteria_covered(check.get("criteria"), rec.get("criteria"))
         if not ok:
             why.append("does not cover criteria %s" % ", ".join(missing))
@@ -1437,7 +1485,7 @@ def protected_paths(policy):
 
 def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=None,
                      require_flag=False, task_id=None, rerun_fn=None, rerun_mode="both",
-                     base_graph=None):
+                     base_graph=None, run_lookup=None):
     """CI gate. Trusts only the base policy, the real diff base..head, commands it
     reruns itself and review evidence from a store the change cannot write.
     The change's plan (tasks, recorded evidence, authorized_scope) is never
@@ -1450,7 +1498,13 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
     reruns commands; reads no evidence)."""
     blockers, advisory, satisfied, rerun_results = [], [], [], []
     policy = base_res.get("policy") if base_res else None
+    if run_lookup is None and repo:
+        try:
+            run_lookup = registry_lookup(repo)
+        except Exception:  # no usable registry here: reviews fail closed below
+            run_lookup = None
     gate = {"mode": "ci", "candidate_sha": head, "base_sha": base,
+            "rerun_mode": rerun_mode,
             "policy": {"state": base_res.get("state") if base_res else "absent",
                        "hash": base_res.get("hash") if base_res else None,
                        "version": base_res.get("version") if base_res else None,
@@ -1468,6 +1522,11 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
         entry.update(extra)
         blockers.append(entry)
 
+    if task_id is not None:
+        # The CI gate is whole-graph; a --task filter must never be silently
+        # ignored here (the CLI rejects it as a usage error in CI mode).
+        block("policy", "--task %s is not supported in CI mode: the CI gate evaluates "
+             "the whole graph, not one task" % (task_id,))
     if base_res.get("state") == "invalid":
         block("policy", "invalid policy at trusted base: %s" % "; ".join(base_res.get("errors") or []))
     if base_res.get("state") == "absent":
@@ -1503,7 +1562,13 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
     if policy.get("readiness") and use_evidence:
         trusted = {t["id"]: t for t in base_tasks}
         for tid in sorted({tid for r in policy["readiness"] for tid in r["tasks"]}):
-            blockers.extend(readiness_blockers(policy, trusted.get(tid, {"id": tid}), repo, ci=True))
+            if tid not in trusted:
+                # A fabricated {"id": tid} task has no requirements/cases of
+                # its own and would vacuously satisfy readiness coverage.
+                block("readiness", "readiness task %s is not in the trusted base plan "
+                     "(fail closed)" % (tid,), task=tid)
+                continue
+            blockers.extend(readiness_blockers(policy, trusted[tid], repo, ci=True))
     scopes = [policy_authorized_scope(policy, t) for t in base_tasks] \
         or [policy_authorized_scope(policy, {})]
     auth = policy.get("authorization") or {}
@@ -1515,7 +1580,9 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
             block("diff", problem)
             gate.update(ok=False, blockers=blockers, advisory=advisory, satisfied=[], rerun=[])
             return gate
-    if max(scopes, key=_scope_rank) == "planning":
+    # Any planning-scoped base task constrains the whole (unattributable)
+    # combined diff, not only graphs where every task is planning-scoped.
+    if "planning" in scopes:
         outside = [p for p in changed if not _path_matches(p, planning_paths(policy))]
         if outside:
             block("diff", "planning-only authorization: changed implementation files: %s"
@@ -1587,13 +1654,21 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
            "sources": policy_sources}
     review_states = {}
     for check in reviews:
-        review_states[check.get("id")] = _ci_review_state(check, records, ctx)
+        review_states[check.get("id")] = _ci_review_state(check, records, ctx, run_lookup=run_lookup)
     # Protected paths (tests, shadowable modules): the reruns execute the
     # change's own code, so touching them needs a passing mandatory review
-    # whose applies_to covers the path.
+    # whose applies_to covers the path. A tasks-only selector applies to
+    # its tasks in CI selection but covers no path, so it must not satisfy
+    # protected-path coverage; only an absent selector or globs matching
+    # the path cover it.
     for path in [p for p in changed if _path_matches(p, protected_paths(policy))]:
+        def _covers_protected(check, path=path):
+            applies = check.get("applies_to")
+            if not isinstance(applies, dict) or not applies:
+                return True
+            return any(_glob_match(path, pattern) for pattern in applies.get("globs") or [])
         covering = [c for c in policy.get("checks") or [] if c.get("kind") == "review"
-                    and c.get("mandatory") and ci_check_applies(c, [path])]
+                    and c.get("mandatory") and _covers_protected(c)]
         if rerun_mode == "only":
             advisory.append({"task": None, "check": None, "kind": "protected", "state": "delegated",
                              "reason": "%s is a protected path; the evidence job decides" % path})

@@ -171,12 +171,16 @@ answers bind with a context hash and resume does not re-ask), dispatch
 prints the applicable-check brief lines, mandatory command evidence must
 be `cli-run` made by `run-verification --check-id` with the policy argv,
 mandatory review evidence must be a completed structured result recorded
-with `quality record-review` and backed by its reviewer run
+with `quality record-review` naming its reviewer run
 (declared/loaded/attempted skills never count), and `review ->
 integrated`, `integrated -> verified` and `done` re-check that evidence
-against revision, policy hash, skill version, criteria and the run
-registry. This local evidence is attestation-level; CI is the trust
-boundary.
+against revision, policy hash, skill version and criteria. The local run
+registry is a local, self-authored record: matching a record against it
+catches mismatched or hand-edited records, but it does not prove that an
+independent reviewer ran the skill, and a local reviewer run can be
+registered by the same operator who recorded the result. All of this
+local evidence is therefore attestation-level only, never proof of an
+independent review; CI is the trust boundary.
 `quality gate --ci --base B --evidence-dir D` is the CI form (exit 1
 blockers, 2 usage; only base policy and plan, real diff, reruns and a
 trusted evidence dir are trusted, and `protected_paths` such as tests

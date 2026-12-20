@@ -4066,8 +4066,18 @@ def _gate_emit(args, gate, rerun_results):
         print(json.dumps(gate, indent=2, sort_keys=True))
     else:
         if gate["ok"]:
-            print("quality gate: pass (policy %s, candidate %s)"
-                  % (gate["policy"].get("state"), gate.get("candidate_sha") or "-"))
+            mode = gate.get("rerun_mode")
+            if mode == "none":
+                print("quality gate: pass (partial: --no-rerun, command reruns delegated "
+                      "to the --rerun-only job; policy %s, candidate %s)"
+                      % (gate["policy"].get("state"), gate.get("candidate_sha") or "-"))
+            elif mode == "only":
+                print("quality gate: pass (partial: --rerun-only, reviews and evidence "
+                      "delegated to the --no-rerun evidence job; policy %s, candidate %s)"
+                      % (gate["policy"].get("state"), gate.get("candidate_sha") or "-"))
+            else:
+                print("quality gate: pass (policy %s, candidate %s)"
+                      % (gate["policy"].get("state"), gate.get("candidate_sha") or "-"))
         else:
             print("quality gate: FAIL (%d blocker(s))" % len(gate["blockers"]))
             for b in gate["blockers"]:
@@ -4121,6 +4131,9 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
     graph_errors = [{"task": None, "check": None, "kind": "graph", "reason": e}
                     for e in validate(graph)]
     if ci:
+        if getattr(args, "task", None):
+            return _gate_usage_error(args, "--task is not supported in CI mode: the CI "
+                                     "gate evaluates the whole graph, not one task")
         if not base_sha or not _valid_sha(base_sha):
             return _gate_usage_error(args, "CI mode requires --base <40-hex SHA>: the policy is "
                                            "read from the protected base, never from the PR")
@@ -4157,7 +4170,6 @@ def _run_quality_gate(args, graph, repo, resolved, require_flag):
         head_res = _quality.resolve_policy(repo, base_sha=head, environ={})
         gate = _quality.evaluate_ci_gate(graph, base_res, head_res, repo, base_sha, head,
                                          evidence_dir=evidence_dir, require_flag=require_flag,
-                                         task_id=getattr(args, "task", None),
                                          rerun_mode=rerun_mode,
                                          base_graph=_plan_graph_at(repo, args.plan, base_sha))
         gate["blockers"] = graph_errors + gate["blockers"]
@@ -4525,7 +4537,15 @@ def _run_quality(args, text, graph, repo):
             return report_errors(errors)
         bound = _quality.bind_review_evidence(result, repo, args.base, head,
                                               base_res["policy"], base_res["hash"])
-        dest = os.path.join(args.out_dir, "%s-%s.json" % (result["check_id"], head[:12]))
+        check_id = result["check_id"]
+        # check_id becomes a file name: reject separators/traversal outright
+        # instead of letting it escape the evidence directory.
+        if not isinstance(check_id, str) or not check_id or check_id in (".", "..") \
+                or "/" in check_id or "\\" in check_id or "\x00" in check_id \
+                or os.path.basename(check_id) != check_id:
+            return report_errors(["review result check_id %r is not a safe file name"
+                                  % (check_id,)])
+        dest = os.path.join(args.out_dir, "%s-%s.json" % (check_id, head[:12]))
         with open(dest, "w", encoding="utf-8") as handle:
             json.dump(bound, handle, indent=2, sort_keys=True)
         print("bound review evidence for %s at %s -> %s" % (result["check_id"], head, dest))

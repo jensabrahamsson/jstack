@@ -608,5 +608,169 @@ class ProposePolicy(tq.TempRepo):
         self.assertEqual([p["check"]["id"] for p in json.loads(out)["proposals"]], ["lint"])
 
 
+# ----------------------------------------------------------------------
+# Release-review findings: dash revisions, snapshot status, split CI
+# modes, registry-backed CI reviews, bind-evidence traversal, later
+# command passes, protected-path coverage, planning guard, --task in CI
+# ----------------------------------------------------------------------
+
+class DashLeadingDiff(tq.TempRepo):
+    def test_dash_leading_revisions_are_rejected_and_write_nothing(self):
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        self.commit_all("base")
+        target = os.path.join(self.dir, "pwned.txt")
+        self.assertIsNone(q.diff_files(self.repo, "--output=" + target, "HEAD"))
+        self.assertIsNone(q.diff_files(self.repo, "HEAD", "--output=" + target))
+        self.assertIsNone(q.diff_files(self.repo, "-h", "HEAD"))
+        self.assertFalse(os.path.exists(target))
+
+
+class WorkspaceSnapshotStatus(tq.TempRepo):
+    def test_untracked_files_are_part_of_the_snapshot(self):
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        base = self.commit_all("base")
+        clean = q.workspace_snapshot(self.repo, base)
+        write(os.path.join(self.repo, "conftest.py"), "import evil\n")
+        dirty = q.workspace_snapshot(self.repo, base)
+        self.assertIn("conftest.py", dirty["status"])
+        self.assertNotEqual(clean["status"], dirty["status"])
+
+    def test_untracked_plant_during_rerun_is_tamper(self):
+        pol = ci_policy(checks=[])
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        head = self.commit_all("work")
+
+        def plant(repo, commands):
+            write(os.path.join(repo, "conftest.py"), "import evil\n")
+            return []
+
+        res = resolved_ok(pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, base, head,
+                                  rerun_fn=plant)
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any(b["kind"] == "tamper" and "status" in b["reason"]
+                            for b in gate["blockers"]), gate)
+
+
+class PlanningMixedGraph(tq.TempRepo):
+    def test_any_planning_base_task_constrains_the_combined_diff(self):
+        pol = ci_policy(authorization={"tasks": {"PLAN": "planning",
+                                                 "IMPL": "implementation"}},
+                        checks=[])
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "new.py"), "x = 1\n")
+        head = self.commit_all("work")
+        res = resolved_ok(pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, base, head,
+                                  base_graph=graph(task("PLAN"), task("IMPL")),
+                                  rerun_mode="none", rerun_fn=lambda *_: [])
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any("planning-only" in b["reason"] and "src/new.py" in b["reason"]
+                            for b in gate["blockers"]), gate)
+
+
+class SplitCiModes(tq.CiBase):
+    def test_rerun_mode_is_recorded_and_stated_in_text(self):
+        head = self.change("src/new.py")
+        self.bind(head)
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["rerun_mode"], "none")
+        argv = ["--plan", self.plan, "quality", "gate", "--ci", "--base", self.base,
+                "--evidence-dir", self.evidence, "--no-rerun"]
+        code, out = run_cli(*argv)
+        self.assertEqual(code, 0, out)
+        self.assertIn("partial: --no-rerun", out.splitlines()[0])
+        self.assertIn("delegated to the --rerun-only job", out.splitlines()[0])
+        code, out = self.gate("--rerun-only", evidence=False)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["rerun_mode"], "only")
+        argv = ["--plan", self.plan, "quality", "gate", "--ci", "--base", self.base,
+                "--rerun-only"]
+        code, out = run_cli(*argv)
+        self.assertEqual(code, 0, out)
+        self.assertIn("partial: --rerun-only", out.splitlines()[0])
+
+
+class CiReviewRegistry(tq.CiBase):
+    def test_fabricated_run_id_fails_closed_with_reason(self):
+        head = self.change("src/new.py")
+        code, out = self.bind(head, run_id="fabricated-run-1")
+        self.assertEqual(code, 0, out)
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("not a registered run", self.reasons(out))
+
+
+class BindEvidenceTraversal(tq.CiBase):
+    def test_check_id_with_traversal_is_rejected(self):
+        head = self.change("src/new.py")
+        code, out = self.bind(head, check_id="../evil")
+        self.assertEqual(code, 1, out)
+        self.assertIn("safe file name", out)
+        escaped = os.path.join(os.path.dirname(self.evidence),
+                               "evil-%s.json" % head[:12])
+        self.assertFalse(os.path.exists(escaped))
+
+
+class LaterCommandPass(unittest.TestCase):
+    def test_later_pass_covering_criteria_wins_over_earlier_miss(self):
+        check = {"id": "unit", "kind": "command", "mandatory": True, "stage": "task",
+                 "criteria": ["AC1", "AC2"], "command": ["python3", "-m", "unittest"]}
+        pol = {"version": 1, "checks": [check]}
+        early = cli_run("unit", SHA_A, pol, criteria=["AC1"])
+        late = cli_run("unit", SHA_A, pol, criteria=["AC1", "AC2"])
+        state, reason = q._command_evidence(
+            task("T", verifications=[early, late]), check, SHA_A, q.policy_hash(pol))
+        self.assertEqual((state, reason), ("pass", ""))
+        state, reason = q._command_evidence(
+            task("T", verifications=[early]), check, SHA_A, q.policy_hash(pol))
+        self.assertNotEqual(state, "pass")
+        self.assertIn("AC2", reason)
+
+
+class ProtectedTasksSelector(tq.CiBase):
+    def test_tasks_only_review_does_not_cover_protected_path(self):
+        pol = ci_policy(protected_paths=["tests/**", "unittest/**"])
+        pol["checks"][1]["applies_to"] = {"tasks": ["T2"]}
+        self.write_policy_file(pol)
+        self.pol = pol
+        self.base = self.commit_all("protected paths")
+        head = self.change("tests/test_x.py", "import unittest\n")
+        code, out = self.bind(head)
+        self.assertEqual(code, 0, out)
+        code, out = self.gate("--no-rerun")
+        self.assertEqual(code, 1, out)
+        self.assertIn("touches protected path tests/test_x.py", self.reasons(out))
+
+
+class TaskInCiMode(tq.CiBase):
+    def test_task_filter_is_a_usage_error_in_ci_mode(self):
+        self.change("src/new.py")
+        code, out = run_cli("--plan", self.plan, "quality", "gate", "--ci", "--json",
+                            "--base", self.base, "--task", "T2", "--no-rerun")
+        self.assertEqual(code, 2, out)
+        self.assertIn("--task", json.loads(out)["error"])
+
+    def test_evaluate_ci_gate_blocks_on_task_id(self):
+        head = self.change("src/new.py")
+        res = resolved_ok(self.pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, self.base, head,
+                                  task_id="T2", rerun_mode="none",
+                                  rerun_fn=lambda *_: [])
+        self.assertTrue(any("--task" in b["reason"] for b in gate["blockers"]), gate)
+
+
+class SkillAttestationClaims(unittest.TestCase):
+    def test_skill_doc_does_not_overclaim_local_review_backing(self):
+        text = Path(tq.SKILL, "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("does not prove that an", text)
+        self.assertIn("never proof of an", text)
+        self.assertNotIn("backed by its reviewer run", text)
+
+
 if __name__ == "__main__":
     unittest.main()

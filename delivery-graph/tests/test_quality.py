@@ -775,6 +775,8 @@ class CiBase(TempRepo):
     def bind(self, head, **over):
         result = review_rec("rev", head, self.pol)
         result.update(over)
+        if "run_id" not in over:
+            result["run_id"] = make_run(self.repo, head=head)
         result.pop("policy_sha256", None)
         result.pop("policy_version", None)
         path = os.path.join(self.dir, "result.json")

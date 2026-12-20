@@ -140,6 +140,16 @@ class Readiness(TempRepo):
         self.path.write_text('{"scope":"x","scope":"y"}')
         self.assertIn("duplicate report key", self.cli("quality", "preflight")[1])
 
+    def test_missing_base_plan_task_fails_closed_not_vacuously(self):
+        self.publish()
+        res = q.resolve_policy(self.repo)
+        gate = q.evaluate_ci_gate(graph(task("B")), res, res, self.repo, self.head,
+                                  self.head, base_graph=graph(task("B")),
+                                  rerun_mode="none")
+        self.assertFalse(gate["ok"], gate)
+        self.assertTrue(any("not in the trusted base plan" in b["reason"]
+                            for b in gate["blockers"]), gate)
+
     def test_policy_and_ci_ignore_forged_plan(self):
         res = q.resolve_policy(self.repo)
         self.assertEqual(res["state"], "ok", res)
