@@ -69,6 +69,73 @@ def write_plan(directory, graph):
     return path
 
 
+_PAGE_RUNNER_JS = r"""
+"use strict";
+const fs = require("fs");
+const vm = require("vm");
+const [scriptPath, expr] = process.argv.slice(2);
+const SCRIPT = fs.readFileSync(scriptPath, "utf8");
+function makeEl(id) {
+  const el = {
+    id, _html: "", dataset: {}, style: {}, value: "", textContent: "",
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    addEventListener() {}, setAttribute() {}, focus() {}, scrollTo() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+  };
+  Object.defineProperty(el, "innerHTML", {
+    get() { return el._html; },
+    set(v) { el._html = v; },
+  });
+  return el;
+}
+const els = {};
+const document = {
+  hidden: false,
+  activeElement: null,
+  getElementById: (id) => els[id] || (els[id] = makeEl(id)),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: () => {},
+  body: makeEl("body"),
+};
+const ctx = {
+  document,
+  window: { scrollTo() {}, addEventListener() {} },
+  location: {},
+  console, Math, JSON, Number, String, Array, Object, Promise, Error, isNaN, Date,
+  setTimeout: () => 0, clearTimeout: () => {},
+  setInterval: () => 0, clearInterval: () => {},
+  fetch: () => new Promise(() => {}),
+};
+vm.createContext(ctx);
+vm.runInContext(SCRIPT, ctx);
+process.stdout.write(String(vm.runInContext(expr, ctx)));
+"""
+
+
+def render_page_js(snapshot, expression):
+    """Run the rendered page script under node; return the rendered
+    output of `expression` (actual HTML/strings, not JS source text)."""
+    import subprocess as _sp
+    page = cockpit.render_html(snapshot, static=True)
+    start = page.index("<script nonce=")
+    end = page.rindex("</script>")
+    script = page[page.index(">", start) + 1:end]
+    with tempfile.TemporaryDirectory() as tmp:
+        script_path = os.path.join(tmp, "page.js")
+        runner_path = os.path.join(tmp, "runner.js")
+        with open(script_path, "w") as handle:
+            handle.write(script)
+        with open(runner_path, "w") as handle:
+            handle.write(_PAGE_RUNNER_JS)
+        result = _sp.run([shutil.which("node"), runner_path, script_path,
+                          expression],
+                         capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        raise AssertionError(result.stdout + result.stderr)
+    return result.stdout
+
+
 def run_record(**kw):
     rec = {
         "v": 1,
@@ -440,6 +507,49 @@ class TestLampsAndAgents(CockpitCase):
         lamps = {l["id"]: l for l in cockpit.warning_lights(base)}
         self.assertEqual(lamps["mandate"]["level"], "unknown")
 
+    def test_quota_lamps_only_for_vendors_in_use(self):
+        # Meters and lamps exist only for used subscription vendors:
+        # a codex-only (API) project gets no muse/agy quota lamps.
+        base = {"tasks": [], "warnings": {"restart": []},
+                "runs": [{"vendor": "codex", "liveness": "dead"}],
+                "worktrees": [], "heartbeat": {}, "questions": [],
+                "mandate": {}, "validation_errors": [],
+                "quota": {"muse": {"status": "ok", "weekly_used_percent": 96.0,
+                                   "window_used_percent": 10.0},
+                          "agy": {"status": "ok", "min_remaining_fraction": 0.0}}}
+        ids = [l["id"] for l in cockpit.warning_lights(base)]
+        self.assertNotIn("muse_quota", ids)
+        self.assertNotIn("agy_quota", ids)
+        base["runs"] = [{"vendor": "muse", "liveness": "live"}]
+        ids = [l["id"] for l in cockpit.warning_lights(base)]
+        self.assertIn("muse_quota", ids)
+        self.assertNotIn("agy_quota", ids)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_quota_panel_shows_cost_not_gauges_for_api_vendors(self):
+        # Used API vendor (no subscription quota returned): no gauges,
+        # cost is the headline meter with its source named.
+        snap = {"project": {"name": "x"}, "tasks": [], "frontier": [],
+                "lamps": [], "generated_at": NOW.isoformat(),
+                "poll_seconds": 300,
+                "runs": [{"vendor": "codex", "model_requested": "gpt-x"}],
+                "quota": {"muse": {"status": "ok", "window_used_percent": 5.0,
+                                   "weekly_used_percent": 5.0},
+                          "agy": {"status": "ok", "min_remaining_fraction": 0.5,
+                                  "buckets": []}}}
+        rendered = render_page_js(snap, "panelQuota(SNAPSHOT)")
+        self.assertNotIn("Muse account", rendered)
+        self.assertNotIn("Agy quota · tightest", rendered)
+        self.assertNotIn("Claude quota", rendered)
+        self.assertNotIn("Codex quota", rendered)
+        self.assertIn("Cost (API billing)", rendered)
+        self.assertIn("openai-usage", rendered)
+        # Used subscription vendor: its gauge returns, cost stays for codex.
+        snap["runs"] = [{"vendor": "muse"}, {"vendor": "codex"}]
+        rendered = render_page_js(snap, "panelQuota(SNAPSHOT)")
+        self.assertIn("Muse account · window", rendered)
+        self.assertIn("Cost (API billing)", rendered)
+
     def test_autopilot_red_when_expired_or_not_loaded(self):
         self.write_heartbeat(cfg_until="2026-12-11T09:00:00+00:00")
         self.runner.scheduler_rc = 0
@@ -517,16 +627,71 @@ class TestUnknownStates(CockpitCase):
         self.assertIs(info["merged"], False)
         self.assertTrue(info["merged_reason"])
 
+    @unittest.skipUnless(shutil.which("node"), "node not available")
     def test_review_chip_unknown_when_tip_unknown(self):
-        """Major 3 (chip): no real tip means the review chip is unknown."""
+        """Major 3 (chip): no real tip means the review chip is unknown.
+
+        Asserts the rendered panelGraph output, not a JS source literal
+        that would be present in the page even if never rendered."""
         snap = {"project": {"name": "x"}, "tasks": [
             {"id": "T1", "title": "t", "status": "review", "blocked_by": [],
              "branch": "feat/t1", "real_tip": None,
              "review": {"sha": REVIEW_SHA, "verdict": "pass"},
              "gate": "unknown - not run by the cockpit"}],
-            "frontier": [], "lamps": []}
-        page = cockpit.render_html(snap)
-        self.assertIn("real tip unknown", page)
+            "frontier": [], "lamps": [], "runs": [],
+            "generated_at": NOW.isoformat(), "poll_seconds": 300}
+        rendered = render_page_js(snap, "panelGraph(SNAPSHOT)")
+        self.assertIn("real tip unknown", rendered)
+        self.assertIn('class="chip unknown"', rendered)
+        self.assertNotIn("covers the tip", rendered)
+
+    def test_gate_text_non_string_sha_degrades_to_unknown(self):
+        # A non-string review SHA or real tip must never raise TypeError
+        # from slicing; the gate degrades to unknown instead of ok/red.
+        for bad_sha in (1234567, ["d" * 40], {"sha": "d" * 40}):
+            text = cockpit._gate_text(
+                {"status": "review",
+                 "review": {"sha": bad_sha, "verdict": "pass"},
+                 "verifications": [], "acceptance_criteria": ["T1-AC1"]},
+                {"real_tip": TIP_SHA})
+            self.assertTrue(text.startswith("unknown"), (bad_sha, text))
+        text = cockpit._gate_text(
+            {"status": "review",
+             "review": {"sha": REVIEW_SHA, "verdict": "pass"},
+             "verifications": [], "acceptance_criteria": ["T1-AC1"]},
+            {"real_tip": 987654})
+        self.assertTrue(text.startswith("unknown"), text)
+        # String SHAs still gate as before: stale review is RED.
+        text = cockpit._gate_text(
+            {"status": "review",
+             "review": {"sha": REVIEW_SHA, "verdict": "pass"},
+             "verifications": []},
+            {"real_tip": TIP_SHA})
+        self.assertTrue(text.startswith("RED stale review"), text)
+
+    def test_restart_warnings_non_string_base_sha(self):
+        graph = make_graph(task("T1", status="ready", branch="feat/t1",
+                                base_sha=12345678))
+        git = {"available": True, "branch_heads": {"feat/t1": TIP_SHA},
+               "worktrees": [], "tasks": {"T1": {}}}
+        warnings = cockpit._restart_warnings(graph, git, self.repo)
+        self.assertTrue(any("feat/t1" in w for w in warnings), warnings)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_chip_and_lamp_level_cannot_break_out_of_class(self):
+        # A hostile/unknown level must fall back to "unknown" in the
+        # class attribute instead of being interpolated raw.
+        snap = {"project": {"name": "x"}, "tasks": [], "lamps": [],
+                "frontier": [], "runs": [],
+                "generated_at": NOW.isoformat(), "poll_seconds": 300}
+        expr = ("chip('bad\" onmouseover=\"alert(1)', 'hi') + "
+                "lampHtml({level: 'bad\" onmouseover=\"alert(2)', "
+                "label: 'Lamp', detail: 'detail'})")
+        rendered = render_page_js(snap, expr)
+        self.assertIn('class="chip unknown"', rendered)
+        self.assertIn('class="lamp unknown"', rendered)
+        self.assertNotIn("onmouseover", rendered)
+        self.assertIn(">hi</span>", rendered)
 
 
 class TestHeartbeatExpiry(CockpitCase):
@@ -1658,6 +1823,7 @@ class TestAgyObservedContext(CockpitCase):
         self.assertEqual(snap["runs"][0]["agy"]["status"], "unknown")
         self.assertIn("unknown", cockpit.render_html(snap))
 
+    @unittest.skipUnless(shutil.which("node"), "node not available")
     def test_unknown_file_lists_render_unknown_not_none(self):
         fixture, agy_dir, plan = self._agy_setup()
         import sqlite3 as _s3
@@ -1672,10 +1838,12 @@ class TestAgyObservedContext(CockpitCase):
         self.assertEqual(obs["status"], "ok")
         self.assertIsNone(obs["files_read"])
         self.assertIsNone(obs["skills_loaded"])
-        page = cockpit.render_html(snap)
-        self.assertIn('list==null?"unknown"', page)
-        self.assertIn('a.skills_loaded==null?"unknown"', page)
-        self.assertNotIn('(a.skills_loaded||[]).join', page)
+        # Assert the rendered agySection output for this run, not JS
+        # source literals that sit in the page whether rendered or not.
+        rendered = render_page_js(snap, "agySection(SNAPSHOT.runs[0])")
+        self.assertEqual(rendered.count('<p class="mono">unknown</p>'), 2)
+        self.assertIn('<p class="muted">unknown</p>', rendered)
+        self.assertNotIn("null", rendered)
 
     def test_inner_id_path_lookup_cached_per_run(self):
         fixture, agy_dir, plan = self._agy_setup()

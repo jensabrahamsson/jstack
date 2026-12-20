@@ -366,6 +366,7 @@ def handle_request(request, plan_path, repo, role, runs_dir=None,
         # version gets our default, never an echo of its own value.
         protocol = DEFAULT_PROTOCOL
         if isinstance(params, dict) \
+                and isinstance(params.get("protocolVersion"), str) \
                 and params.get("protocolVersion") in SUPPORTED_PROTOCOLS:
             protocol = params["protocolVersion"]
         return _result(request_id, {

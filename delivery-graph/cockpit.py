@@ -765,7 +765,9 @@ def _restart_warnings(graph, git, repo):
                                         "changes; do not start a duplicate"
                                         % (tid, status, wt, branch))
                     continue
-                base_label = ("base " + task["base_sha"][:8] if task.get("base_sha")
+                base_label = ("base " + task["base_sha"][:8]
+                              if isinstance(task.get("base_sha"), str)
+                              and task.get("base_sha")
                               else _integration_branch(graph, task))
                 warnings.append("%s: %s but branch %s already exists "
                                 "(%s commits beyond %s); do not start a duplicate"
@@ -1434,18 +1436,19 @@ def _project_task(task, git_info):
 
 
 def _gate_text(task, git_info):
-    real_tip = (git_info or {}).get("real_tip")
+    real_tip = _clean_str((git_info or {}).get("real_tip"))
     review = task.get("review") if isinstance(task.get("review"), dict) else {}
-    if review.get("sha") and real_tip and review["sha"] != real_tip:
+    review_sha = _clean_str(review.get("sha"))
+    if review_sha and real_tip and review_sha != real_tip:
         return "RED stale review (attested evidence on %s, tip %s)" \
-            % (review["sha"][:7], real_tip[:7])
+            % (review_sha[:7], real_tip[:7])
     for ver in _as_list(task.get("verifications")):
         if isinstance(ver, dict) and ver.get("result") == "fail" \
                 and (not real_tip or ver.get("revision") == real_tip):
             return "RED verification failed"
     if task.get("status") == "review" and not review.get("sha"):
         return "AMBER no review recorded"
-    if review.get("sha") and real_tip and review["sha"] == real_tip \
+    if review_sha and real_tip and review_sha == real_tip \
             and review.get("verdict") == "pass":
         covered = set()
         for ver in _as_list(task.get("verifications")):
@@ -1671,8 +1674,15 @@ def warning_lights(snapshot):
                            "no unanswered questions"))
 
     quota = snapshot.get("quota") or {}
+    # Quota lamps exist only for vendors in use: a subscription lamp for
+    # an account nobody is running is noise, and API-billed vendors have
+    # no quota to lamp (cost is their meter, shown in the quota panel).
+    used_vendors = {str(r.get("vendor") or "").lower()
+                    for r in runs if isinstance(r, dict)}
     muse = quota.get("muse") or {}
-    if muse.get("status") != "ok":
+    if used_vendors and "muse" not in used_vendors:
+        pass
+    elif muse.get("status") != "ok":
         lamps.append(_lamp("muse_quota", "unknown", "Muse quota",
                            "collection failed - unknown, not zero"))
     else:
@@ -1696,7 +1706,9 @@ def warning_lights(snapshot):
                                "%.0f%% of the weekly window used" % weekly))
 
     agy = quota.get("agy") or {}
-    if agy.get("status") != "ok" or agy.get("min_remaining_fraction") is None:
+    if used_vendors and "agy" not in used_vendors:
+        pass
+    elif agy.get("status") != "ok" or agy.get("min_remaining_fraction") is None:
         lamps.append(_lamp("agy_quota", "unknown", "Agy quota",
                            "collection failed - unknown, not zero"))
     else:
@@ -1784,7 +1796,8 @@ def _blockers(snapshot_tasks, snapshot):
                 "id": "B%d" % n, "level": "red", "task": task.get("id"),
                 "title": "Stale review on %s" % task.get("id"),
                 "detail": "reviewed %s, branch tip %s - attested evidence does not cover the tip"
-                          % (review["sha"][:7], task["real_tip"][:7]),
+                          % (_short(review.get("sha")) or "unknown",
+                             _short(task.get("real_tip")) or "unknown"),
             })
     return out
 
@@ -2858,9 +2871,9 @@ function fmtAge(sec){ if(sec==null) return "unknown"; if(sec<60) return sec+" s"
 /* Shape + colour + word: never colour alone. ● ok, ▲ amber, ◆ red, □ unknown, ◐ info */
 const SHAPE = {ok:"●", green:"●", amber:"▲", red:"◆", unknown:"□", info:"◐"};
 const LWORD = {ok:"OK", green:"GREEN", amber:"AMBER", red:"RED", unknown:"UNKNOWN", info:"INFO"};
-function chip(level, text){ return '<span class="chip '+level+'"><span aria-hidden="true">'+(SHAPE[level]||"□")+'</span><span class="t">'+esc(text)+"</span></span>"; }
-function lampHtml(l){ return '<span class="lamp '+l.level+'" title="'+esc(l.detail)+'"><span class="shape" aria-hidden="true">'+SHAPE[l.level]+
-  '</span><span class="nm">'+esc(l.label)+'</span><span class="lvl">'+LWORD[l.level]+"</span></span>"; }
+function chip(level, text){ const lvl=SHAPE[level]?level:"unknown"; return '<span class="chip '+lvl+'"><span aria-hidden="true">'+SHAPE[lvl]+'</span><span class="t">'+esc(text)+"</span></span>"; }
+function lampHtml(l){ const o=l||{}, lvl=SHAPE[o.level]?o.level:"unknown"; return '<span class="lamp '+lvl+'" title="'+esc(o.detail)+'"><span class="shape" aria-hidden="true">'+SHAPE[lvl]+
+  '</span><span class="nm">'+esc(o.label)+'</span><span class="lvl">'+LWORD[lvl]+"</span></span>"; }
 function toast(msg){ toastEl.textContent=msg; toastEl.classList.add("show"); clearTimeout(toast._t); toast._t=setTimeout(()=>toastEl.classList.remove("show"),4200); }
 /* Instrument gauge: semicircular SVG arc. pct=null renders an honest "unknown" dial. */
 function gauge(pct, label, sub, valueText, level){
@@ -2909,15 +2922,39 @@ function graphSvg(p){
   return '<svg viewBox="0 0 '+svgW+" "+svgH+'" height="'+svgH+'" role="group" aria-label="Task graph"><defs>' +
     '<marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="#3d5069"/></marker></defs>' + edges + nodes + "</svg>";
 }
+function usedVendors(p){
+  const seen=[]; (p.runs||[]).forEach(r=>{ const v=String(r.vendor||"").toLowerCase(); if(v && !seen.includes(v)) seen.push(v); });
+  return seen;
+}
+function subscriptionVendors(p){
+  // A subscription gauge exists only when the vendor is in use AND its
+  // usage command actually returned quota data: returned allowance/quota
+  // is the subscription evidence. API-billed vendors return none.
+  const q=p.quota||{}, used=usedVendors(p), out=[];
+  const muse=q.muse||{}, agy=q.agy||{};
+  if((!used.length || used.includes("muse")) && (muse.window_used_percent!=null || muse.weekly_used_percent!=null)) out.push("muse");
+  if((!used.length || used.includes("agy")) && agy.min_remaining_fraction!=null) out.push("agy");
+  return out;
+}
 function quotaGauges(p){
   const q=p.quota||{}; const muse=q.muse||{}, agy=q.agy||{};
-  const wP = muse.window_used_percent, wkP = muse.weekly_used_percent;
-  const fr = agy.min_remaining_fraction;
-  return gauge(wP,"Muse account · window","resets "+fmtTime(muse.window_resets_at)+" · source: muse usage", wP==null?"unknown":wP.toFixed(0)+" % used") +
-    gauge(wkP,"Muse account · week","resets "+fmtTime(muse.weekly_resets_at)+" · red at 95 %, amber at 80 %", wkP==null?"unknown":wkP.toFixed(0)+" % used") +
-    gauge(fr==null?null:Math.round((1-fr)*100),"Agy quota · tightest group","remaining share per group · source: agy usage", fr==null?"unknown":Math.round(fr*100)+" % left") +
-    gauge(null,"Claude quota","no local usage command — unknown, not zero","unknown") +
-    gauge(null,"Codex quota","no local usage command; cost is measured separately (openai-usage)","unknown");
+  const sub=subscriptionVendors(p); let out="";
+  if(sub.includes("muse")){
+    const wP = muse.window_used_percent, wkP = muse.weekly_used_percent;
+    out += gauge(wP,"Muse account · window","resets "+fmtTime(muse.window_resets_at)+" · source: muse usage", wP==null?"unknown":wP.toFixed(0)+" % used") +
+      gauge(wkP,"Muse account · week","resets "+fmtTime(muse.weekly_resets_at)+" · red at 95 %, amber at 80 %", wkP==null?"unknown":wkP.toFixed(0)+" % used");
+  }
+  if(sub.includes("agy")){
+    const fr = agy.min_remaining_fraction;
+    out += gauge(fr==null?null:Math.round((1-fr)*100),"Agy quota · tightest group","remaining share per group · source: agy usage", fr==null?"unknown":Math.round(fr*100)+" % left");
+  }
+  return out;
+}
+function costRows(p){
+  const used=usedVendors(p), sub=subscriptionVendors(p);
+  const api=used.filter(v=>!sub.includes(v));
+  const rows=api.map(v=>"<dt>"+esc(v)+" cost</dt><dd>"+(v==="codex" ? "measured by openai-usage (source: Codex ledgers) — not shown here" : "unknown — no cost source connected")+"</dd>").join("");
+  return rows;
 }
 function mandateGauge(p){
   const m=p.mandate||{};
@@ -3024,12 +3061,14 @@ function panelAgents(p){
 }
 function panelQuota(p){
   const agy=(p.quota||{}).agy||{};
-  const bucketRows = (agy.buckets||[]).map(b=>"<tr><td>"+esc(b.name||"unknown")+"</td><td class='num'>"+(b.remaining_fraction==null?"unknown":Math.round(b.remaining_fraction*100)+" %")+"</td><td>"+esc(b.reset_time||"unknown")+"</td></tr>").join("");
+  const gauges=quotaGauges(p), costs=costRows(p), used=usedVendors(p);
+  const bucketRows = subscriptionVendors(p).includes("agy") ? (agy.buckets||[]).map(b=>"<tr><td>"+esc(b.name||"unknown")+"</td><td class='num'>"+(b.remaining_fraction==null?"unknown":Math.round(b.remaining_fraction*100)+" %")+"</td><td>"+esc(b.reset_time||"unknown")+"</td></tr>").join("") : "";
   return '<section class="panel span5"><header><h2>Quota and cost</h2><span class="src">muse usage · agy usage</span></header>' +
-    '<div class="gauges">'+quotaGauges(p)+"</div>" +
+    (gauges? '<div class="gauges">'+gauges+"</div>" : "") +
     (bucketRows? '<h3 class="mt12">Agy groups</h3><div class="tablewrap"><table class="minw280"><thead><tr><th>Group</th><th>Left</th><th>Resets</th></tr></thead><tbody>'+bucketRows+"</tbody></table></div>" : "") +
-    '<dl class="kv mt10"><dt>Muse cost per agent</dt><dd>unknown</dd><dt>Claude cost per agent</dt><dd>unknown</dd><dt>Agy cost per agent</dt><dd>unknown</dd><dt>Codex cost</dt><dd>measured by openai-usage, not shown here</dd></dl>' +
-    '<p class="faint">'+esc(p.quota_shared_note||"")+" The quota gauges show the account state and can never price an individual agent.</p></section>";
+    (costs? '<h3 class="mt12">Cost (API billing)</h3><dl class="kv mt10">'+costs+"</dl>" : "") +
+    (used.length && !gauges ? '<p class="faint">No subscription quota applies to the vendors in use. For API billing, cost is the meter that matters.</p>' : "") +
+    '<p class="faint">'+esc(p.quota_shared_note||"")+" Quota gauges show subscription account state only, and can never price an individual agent.</p></section>";
 }
 function panelEvidence(p){
   const ev = p.tasks.filter(t=>t.review||(t.verifications||[]).length||t.landed||t.repair).map(t=>{
@@ -3212,8 +3251,8 @@ function renderOverview(p){
     ((p.registry&&p.registry.error)? '<p class="muted">Registry error: '+esc(p.registry.error)+' Never overwrite a broken registry — fix or unregister the entry in the terminal.</p>' : "") +
     '<div class="cards">'+projectCards(p)+"</div>" +
     '<div class="grid"><section class="panel span12"><header><h2>Shared quota per account</h2><span class="src">quota is fetched once per account for all projects</span></header>' +
-    '<div class="gauges">'+quotaGauges(p)+"</div>" +
-    '<p class="faint">'+esc(p.quota_shared_note||"")+" The Muse gauges show the account state and can never price an individual agent.</p></section></div>" +
+    (quotaGauges(p)? '<div class="gauges">'+quotaGauges(p)+"</div>" : '<p class="faint">No subscription quota data for any account.</p>') +
+    '<p class="faint">'+esc(p.quota_shared_note||"")+" Quota gauges show subscription account state only, and can never price an individual agent.</p></section></div>" +
     (p.errors&&p.errors.length? '<p class="faint">Source errors: '+esc(p.errors.join("; "))+"</p>" : "") +
     '<footer>One cockpit server for the whole machine on one port. The cockpit is never a second source of truth: the plan and the CLI gates decide status, and nothing on the page can change the plan, the registry or the repo.</footer></main>';
   const rb=document.getElementById("refreshBtn");

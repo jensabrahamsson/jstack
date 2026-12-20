@@ -715,6 +715,23 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(result["protocolVersion"],
                          mcp_server.DEFAULT_PROTOCOL)
 
+    def test_initialize_unhashable_protocol_version_falls_back(self):
+        # A list/dict protocolVersion is unhashable: membership in the
+        # supported frozenset must not raise TypeError, and the client
+        # gets the default version instead of an echo.
+        for bad in (["2024-11-05"], {"version": "2024-11-05"}):
+            response = mcp_server.handle_request(
+                {"jsonrpc": "2.0", "id": 7, "method": "initialize",
+                 "params": {"protocolVersion": bad}},
+                "plan.md", ".", "builder")
+            self.assertEqual(response["result"]["protocolVersion"],
+                             mcp_server.DEFAULT_PROTOCOL)
+        client = self.client()
+        result = client.request("initialize", {
+            "protocolVersion": ["2024-11-05"]})["result"]
+        self.assertEqual(result["protocolVersion"],
+                         mcp_server.DEFAULT_PROTOCOL)
+
     # Round 2, m3: the line bound measures content bytes, excluding
     # the newline, so exactly 1 MiB of content is accepted.
     def test_m3_exact_line_bound_excludes_newline(self):

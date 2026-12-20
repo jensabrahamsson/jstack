@@ -163,17 +163,19 @@ def _secret_path_reason(path):
     parts = [p for p in re.split(r"[\\/]", os.path.normpath(path)) if p not in ("", ".", "..")]
     for part in parts[:-1]:
         lowered = part.lower()
-        if lowered in _SECRET_DIR_NAMES or lowered.startswith(".env"):
+        if (lowered in _SECRET_DIR_NAMES or lowered.startswith(".env")
+                or lowered.lstrip(".") in ("secret", "secrets")):
             return "under secret directory %s" % part
     base = parts[-1].lower() if parts else ""
-    if base == ".env" or base.startswith(".env."):
+    if "env" in base.split("."):
         return "env file"
     for prefix in _SECRET_BASENAME_PREFIXES:
         if base.startswith(prefix) and not base.endswith(".pub"):
             return "key file name"
     if base.endswith(_SECRET_SUFFIXES):
         return "key file suffix"
-    if "credential" in base or "secret" in base:
+    if ("credential" in base or "secret" in base
+            or "password" in base or "token" in base):
         return "secret-like file name"
     return None
 
@@ -280,6 +282,8 @@ def validate_run(record, graph):
     if record.get("status") not in STATUSES:
         errors.append("unknown status %r (want one of %s)"
                       % (record.get("status"), ", ".join(STATUSES)))
+    if record.get("status") == "lost":
+        errors.append("status 'lost' is derived at reading time and is never stored")
     if not _is_int(record.get("attempt")) or record.get("attempt", 0) < 1:
         errors.append("attempt must be a positive integer, not %r" % (record.get("attempt"),))
     run_id = record.get("run_id")

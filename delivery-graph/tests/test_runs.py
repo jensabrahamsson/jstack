@@ -195,6 +195,14 @@ class TestValidation(unittest.TestCase):
         for rec in cases:
             self.assertTrue(runs.validate_run(rec, g), rec)
 
+    def test_lost_status_rejected_by_validate_run(self):
+        # 'lost' is derived at reading time; a stored record must never
+        # validate with it, so validate_run itself (not only the write
+        # path) refuses it.
+        errors = runs.validate_run(record(status="lost"), graph(task("T1")))
+        self.assertTrue(errors)
+        self.assertTrue(any("lost" in e for e in errors), errors)
+
     def test_finished_shape(self):
         bad = record(status="failed")
         self.assertTrue(runs.validate_run(bad, graph(task("T1"))))
@@ -225,6 +233,22 @@ class TestHashDeclared(unittest.TestCase):
                "aws/credentials.json", ".aws/config", "my_secret_token.txt",
                ".ssh/id_ed25519", "../outside.env"]
         for rel in bad:
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared(rel, self.repo)
+
+    def test_secret_paths_refused_even_when_files_exist(self):
+        # Real files on disk: refusal must come from the secret-path
+        # check, not from a missing-file error.
+        bad = ["secrets/api.txt", "config/secrets/app.json",
+               ".secrets/api.txt", "SECRETS/api.txt",
+               "prod.env", "deploy.env.local", "app.env",
+               "db_password.txt", "password.txt",
+               "api_token.txt", "token.txt"]
+        for rel in bad:
+            part = os.path.join(self.repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(part), exist_ok=True)
+            with open(part, "w") as handle:
+                handle.write("sentinel\n")
             with self.assertRaises(runs.RunError, msg=rel):
                 runs.hash_file_declared(rel, self.repo)
 
@@ -291,6 +315,18 @@ class TestStorage(unittest.TestCase):
     def test_write_refuses_lost_status(self):
         with self.assertRaises(runs.RunError):
             runs.write_run(self.runs_dir, record(status="lost"))
+
+    def test_stored_lost_record_reads_as_corrupt(self):
+        # A hand-written stored 'lost' file never went through the
+        # write path; reading it must count it corrupt, not return it.
+        os.makedirs(self.runs_dir)
+        rec = record(status="lost")
+        with open(os.path.join(self.runs_dir, rec["run_id"] + ".json"),
+                  "w") as handle:
+            json.dump(rec, handle)
+        records, corrupt = runs.read_runs(self.runs_dir)
+        self.assertEqual(records, [])
+        self.assertEqual(corrupt, 1)
 
     def test_finish_idempotent(self):
         runs.write_run(self.runs_dir, record())

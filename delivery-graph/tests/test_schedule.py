@@ -145,6 +145,18 @@ class Next(tq.TempRepo):
                               "--task", "nope"])
         self.assertEqual(code, 2)
 
+    def test_build_without_tasks_list_is_empty(self):
+        # A graph with no tasks list (missing, null or not a list at
+        # all) schedules nothing instead of raising KeyError/TypeError.
+        for g in ({}, {"tasks": None}, {"tasks": "nope"}, {"tasks": 5},
+                  {"tasks": {"T1": {}}}):
+            data = schedule.build(g, None, None, self.plan, self.repo,
+                                  lambda dep, task: True)
+            self.assertEqual(data["tasks"], [], g)
+            self.assertEqual(data["parallel"], [], g)
+            self.assertEqual(data["start_wave"], [], g)
+            self.assertFalse(data["remaining"], g)
+
     def test_missing_plan_exit_2(self):
         code, _ = tq.run_cli(*["--plan", os.path.join(self.repo, "none.md"), "quality", "next"])
         self.assertEqual(code, 2)

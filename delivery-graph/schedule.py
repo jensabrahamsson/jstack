@@ -182,18 +182,24 @@ def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_error
 def build(graph, policy, resolved, plan, repo, satisfied, repair_errors=None,
           max_review_rounds=None, task_id=None, checkout=None, start_errors=None):
     """Read-only schedule: {"tasks": [...], "actionable": [...], "remaining": bool}."""
+    raw_tasks = graph.get("tasks") if isinstance(graph, dict) else None
+    tasks = raw_tasks if isinstance(raw_tasks, list) else []
+    if not isinstance(graph, dict) or graph.get("tasks") is not tasks:
+        graph = dict(graph, tasks=tasks) if isinstance(graph, dict) \
+            else {"tasks": tasks}
     opted = quality.opted_in(graph, resolved)
     entries = []
-    for task in graph.get("tasks") or []:
-        if not isinstance(task, dict) or (task_id and task.get("id") != task_id):
+    for task in tasks:
+        if not isinstance(task, dict) or not task.get("id") \
+                or (task_id and task.get("id") != task_id):
             continue
         acts = plan_task(graph, policy, resolved, task, plan, repo, satisfied,
                          repair_errors, max_review_rounds, opted, checkout)
         entries.append({"task": task["id"], "status": task.get("status"), "actions": acts})
     # Simulate the real start guards in stable task order without mutating
     # the caller's graph. Reserve shared artifacts as well as write scopes.
-    reserved = dict(graph, tasks=[dict(t) for t in graph["tasks"]])
-    by_id = {t["id"]: t for t in reserved["tasks"]}
+    reserved = dict(graph, tasks=[dict(t) for t in tasks if isinstance(t, dict)])
+    by_id = {t["id"]: t for t in reserved["tasks"] if t.get("id")}
     wave, deferred, checks, seen = [], {}, [], set()
     for entry in sorted(entries, key=lambda e: e["task"]):
         tid = entry["task"]
