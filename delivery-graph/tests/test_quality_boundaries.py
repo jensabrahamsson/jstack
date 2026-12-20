@@ -201,7 +201,7 @@ class TestPaths(TempRepo):
             self.assertTrue(any("main.py" in b["reason"] for b in gate["blockers"]))
 
     def test_ci_reruns_strict_command_at_the_candidate(self):
-        cmd = [sys.executable, "-I", "-c",
+        cmd = [sys.executable, "-c",
                "from pathlib import Path; print(Path('tests/a test.py').read_text())"]
         check = {"id": "probe", "kind": "command", "mandatory": True, "stage": "candidate",
                  "criteria": ["C1"], "command": cmd, "result": STRICT}

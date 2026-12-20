@@ -23,6 +23,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1387,13 +1388,49 @@ def _snapshot_status(repo):
     each entry is XY + space + path, and a rename/copy entry is followed by
     its source path as the next field. Names are never quoted in this
     format, so a path containing " -> " cannot be misread as a rename.
-    Only untracked (XY == "??") entries whose path has a __pycache__
-    component are excluded: any Python rerun may create those, and the
-    rerun environment redirect (see rerun_commands) keeps them out of the
-    tree anyway. Everything else stays verbatim (planted conftest.py,
+    Only untracked (XY == "??") bytecode files (*.pyc / *.pyo) directly in
+    a __pycache__ directory are excluded: any Python rerun may create
+    those, and the rerun environment redirect (see rerun_commands) keeps
+    them out of the tree anyway. Everything else stays verbatim (planted
+    conftest.py or evil.py under __pycache__, a file named __pycache__,
     modified tracked .pyc, staged rename .py -> .pyc, a loose sourceless
-    .pyc outside __pycache__, ...), so real tampering still trips. None
-    when the status cannot be read (fail closed, as before)."""
+    .pyc outside __pycache__, ...), so real tampering still trips.
+
+    git collapses a dirty submodule to one " M sub" line, so each
+    initialised submodule (nested ones included) is also snapshotted: its
+    own status and HEAD, keyed by its path. Uninitialised submodules have
+    no work tree to tamper with and are skipped. None when any status
+    cannot be read (fail closed, as before)."""
+    return _status_snapshot(repo, "", 0)
+
+
+_MAX_SUBMODULE_DEPTH = 8
+
+
+def _is_rerun_bytecode(path):
+    parts = path.split(b"/")
+    return len(parts) >= 2 and parts[-2] == b"__pycache__" \
+        and parts[-1].endswith((b".pyc", b".pyo"))
+
+
+def _submodule_paths(repo):
+    """Gitlink paths in the index of ``repo`` (None when unreadable)."""
+    try:
+        proc = subprocess.run(_git_command(repo) + ["ls-files", "--stage", "-z"],
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    paths = []
+    for record in proc.stdout.split(b"\0"):
+        meta, _, name = record.partition(b"\t")
+        if meta.startswith(b"160000 ") and name:
+            paths.append(name.decode("utf-8", "surrogateescape"))
+    return paths
+
+
+def _status_snapshot(repo, label, depth):
     try:
         proc = subprocess.run(_git_command(repo) + [
             "status", "--porcelain", "-z", "--untracked-files=all"],
@@ -1402,8 +1439,6 @@ def _snapshot_status(repo):
         return None
     if proc.returncode != 0:
         return None
-    if not proc.stdout:
-        return ""
     fields = proc.stdout.split(b"\0")
     if fields and fields[-1] == b"":
         fields.pop()  # artifact of the trailing NUL terminator
@@ -1420,11 +1455,25 @@ def _snapshot_status(repo):
         if (b"R" in xy or b"C" in xy) and index < len(fields):
             source = fields[index]
             index += 1
-        if xy == b"??" and b"__pycache__" in path.split(b"/"):
+        if xy == b"??" and _is_rerun_bytecode(path):
             continue
-        kept.append(entry.decode("utf-8", "surrogateescape") + "\0")
+        kept.append(label + entry.decode("utf-8", "surrogateescape") + "\0")
         if source is not None:
-            kept.append(source.decode("utf-8", "surrogateescape") + "\0")
+            kept.append(label + source.decode("utf-8", "surrogateescape") + "\0")
+    submodules = _submodule_paths(repo)
+    if submodules is None:
+        return None
+    for name in submodules:
+        subdir = os.path.join(repo, name)
+        if not os.path.exists(os.path.join(subdir, ".git")):
+            continue  # not initialised: nothing to tamper with
+        if depth >= _MAX_SUBMODULE_DEPTH:
+            return None
+        head = _git_text(subdir, ["rev-parse", "HEAD"])
+        inner = _status_snapshot(subdir, label + name + "/", depth + 1)
+        if head is None or inner is None:
+            return None
+        kept.append("%s%s HEAD %s\0%s" % (label, name, head.strip(), inner))
     return "".join(kept)
 
 
@@ -1432,8 +1481,8 @@ def workspace_snapshot(repo, base, evidence_dir=None):
     """Everything a rerun of the change's code could tamper with, read now:
     HEAD, the diff, all refs (incl. refs/replace), the worktree status
     (untracked/dirty files such as a planted conftest.py are invisible to
-    the committed diff alone; untracked __pycache__ noise is excluded, see
-    _snapshot_status) and the evidence store."""
+    the committed diff alone; untracked bytecode noise is excluded and
+    submodules are included, see _snapshot_status) and the evidence store."""
     return {"head": git_head(repo),
             "diff": diff_files(repo, base, git_head(repo)),
             "refs": _git_text(repo, ["for-each-ref", "--format=%(refname) %(objectname)"]),
@@ -1813,10 +1862,177 @@ def weakening_blockers(base_policy, head_policy):
     return blockers
 
 
+_PYTHON_NAME_RE = re.compile(r"^(python|pypy)[0-9.]*(d|m|t)?(\.exe)?$")
+# Wrappers that exec their argument vector; option letters that take a
+# separate value are listed so the value is not mistaken for the command.
+_EXEC_WRAPPERS = {"nice": "n", "nohup": "", "command": "", "exec": "", "time": "",
+                  "timeout": "sk", "stdbuf": "ioe", "setsid": "", "ionice": "cnp"}
+_PYTHON_VALUE_SHORT = "cmWXQ"  # -c/-m end the options; -W/-X/-Q take a value
+_CACHE_ENV_NAMES = ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")
+
+
+def _env_wrapper_problem(args):
+    """(problem, index of the wrapped command) for ``env`` arguments."""
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if arg.startswith("--"):
+            name = arg[2:].split("=", 1)[0]
+            if name == "ignore-environment":
+                return "env --ignore-environment", None
+            if name == "unset":
+                value = arg.split("=", 1)[1] if "=" in arg else (
+                    args[index + 1] if index + 1 < len(args) else "")
+                if value.startswith("PYTHON"):
+                    return "env --unset %s" % value, None
+                index += 1 if "=" in arg else 2
+                continue
+            if name in ("chdir", "split-string", "argv0", "block-signal",
+                        "default-signal", "ignore-signal") and "=" not in arg:
+                index += 2
+                continue
+            index += 1
+            continue
+        if arg.startswith("-") and len(arg) > 1:
+            letters = arg[1:]
+            pos = 0
+            while pos < len(letters):
+                ch = letters[pos]
+                if ch == "i":
+                    return "env -i", None
+                if ch in "uCSa":
+                    value = letters[pos + 1:] or (
+                        args[index + 1] if index + 1 < len(args) else "")
+                    if ch == "u" and value.startswith("PYTHON"):
+                        return "env -u %s" % value, None
+                    if ch == "S":
+                        return "env -S (split string, not analysed)", None
+                    if not letters[pos + 1:]:
+                        index += 1
+                    break
+                pos += 1
+            index += 1
+            continue
+        if "=" in arg:
+            name = arg.split("=", 1)[0]
+            if name in _CACHE_ENV_NAMES:
+                return "env %s=... overrides the bytecode protection" % name, None
+            index += 1
+            continue
+        break
+    return None, index
+
+
+def _python_option_problem(args):
+    """Why the python options in ``args`` (after the interpreter) ignore the
+    environment, or None. Stops where the program starts, so -E/-I given to
+    a script or after -c/-m belong to that program, not to Python."""
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--" or arg == "-" or not arg.startswith("-"):
+            return None
+        if arg.startswith("--"):  # --version, --help, ...
+            index += 1
+            continue
+        letters = arg[1:]
+        for pos, ch in enumerate(letters):
+            if ch in "EI":
+                return "python -%s" % ch
+            if ch in "cm":
+                return None
+            if ch in _PYTHON_VALUE_SHORT:
+                if pos == len(letters) - 1:
+                    index += 1  # the value is the next argument
+                break
+        index += 1
+    return None
+
+
+def env_ignoring_argv(argv):
+    """Reason when ``argv`` would run Python without the rerun's bytecode
+    environment (PYTHONPYCACHEPREFIX / PYTHONDONTWRITEBYTECODE), else None.
+
+    Recognises python -E / -I (also inside combined short flags such as
+    -BE), ``env -i`` / ``-u PYTHON*`` / ``--unset`` / ``-S`` / assignments
+    to the two variables, through ``env``, nice, timeout and similar
+    wrappers. -E or -I that belongs to a script, to -c/-m arguments or to
+    another tool is not a match. A shell string or a wrapper this does not
+    know (``sh -c "python -E ..."``) is not analysed."""
+    args = [a for a in argv if isinstance(a, str)]
+    index = 0
+    while index < len(args):
+        name = os.path.basename(args[index])
+        if _PYTHON_NAME_RE.match(name):
+            problem = _python_option_problem(args[index + 1:])
+            return "%s ignores the environment" % problem if problem else None
+        rest = args[index + 1:]
+        if name == "env":
+            problem, offset = _env_wrapper_problem(rest)
+            if problem:
+                return "%s drops the environment the rerun relies on" % problem
+            index += 1 + offset
+            continue
+        if name in _EXEC_WRAPPERS:
+            valued = _EXEC_WRAPPERS[name]
+            pos = 0
+            seen_duration = name != "timeout"
+            while pos < len(rest):
+                arg = rest[pos]
+                if arg.startswith("-") and len(arg) > 1 and not arg.lstrip("-").isdigit():
+                    pos += 2 if len(arg) == 2 and arg[1] in valued else 1
+                elif not seen_duration:
+                    seen_duration = True
+                    pos += 1
+                else:
+                    break
+            index += 1 + pos
+            continue
+        return None
+    return None
+
+
+def _outside_cache_dir_candidates():
+    seen = []
+    for path in (tempfile.gettempdir(), "/var/tmp", "/tmp", "/dev/shm"):
+        if path not in seen:
+            seen.append(path)
+    return seen
+
+
+def _make_cache_dir(repo):
+    """A fresh bytecode cache directory, provably outside ``repo``.
+
+    TMPDIR may point inside the tree, which would put the cache back under
+    the tamper snapshot's blind spot; symlinks are resolved before the
+    comparison. OSError when no location outside the repo can be had."""
+    real_repo = os.path.realpath(repo)
+    for base in _outside_cache_dir_candidates():
+        try:
+            path = tempfile.mkdtemp(prefix="jstack-pycache-", dir=base)
+        except OSError:
+            continue
+        real = os.path.realpath(path)
+        try:
+            inside = os.path.commonpath([real, real_repo]) == real_repo
+        except ValueError:
+            inside = False
+        if not inside:
+            return path
+        shutil.rmtree(path, ignore_errors=True)
+    raise OSError("no bytecode cache directory outside the repository is available "
+                  "(set TMPDIR to a location outside it)")
+
+
 def rerun_commands(repo, checks, timeout_default=600):
     """Run mandatory command checks now in ``repo`` (cleaned environment).
 
     Returns [{check, result, exit_code, timed_out}]. Never a shell string.
+    A check whose argv makes Python ignore that environment is reported as
+    a failed rerun with a ``reason`` (fail closed) and is not run.
     """
     results = []
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ")
@@ -1825,20 +2041,29 @@ def rerun_commands(repo, checks, timeout_default=600):
     # snapshot audits: PYTHONDONTWRITEBYTECODE stops Python children from
     # writing __pycache__/*.pyc into it, but does not stop them reading a
     # planted tree __pycache__/*.pyc; PYTHONPYCACHEPREFIX redirecting the
-    # cache to a fresh temp dir stops both reads and writes there.
+    # cache to a fresh per-check temp dir outside the repo stops both reads
+    # and writes there, and keeps one check from poisoning the next.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPYCACHEPREFIX"] = tempfile.mkdtemp(prefix="jstack-pycache-")
     for check in checks:
         if check.get("kind") != "command" or not check.get("mandatory"):
             continue
         argv = list(check.get("command") or [])
         timeout = check.get("timeout_seconds") or timeout_default
         invocation = None
-        command_env = env
+        problem = env_ignoring_argv(argv)
+        if problem:
+            results.append({"check": check.get("id"), "result": "fail", "exit_code": None,
+                            "timed_out": False,
+                            "reason": "not run: %s, so the environment-based bytecode "
+                                      "protection would not apply" % problem})
+            continue
+        cache_dir = None
         try:
+            cache_dir = _make_cache_dir(repo)
+            command_env = dict(env, PYTHONPYCACHEPREFIX=cache_dir)
             if (check.get("result") or {}).get("bind_run"):
                 invocation = enforcer.new_invocation(check["id"], git_head(repo))
-                command_env = dict(env, JSTACK_INVOCATION=json.dumps(invocation))
+                command_env = dict(command_env, JSTACK_INVOCATION=json.dumps(invocation))
             # A descendant retaining stdout cannot keep a pipe open on timeout.
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                 proc = subprocess.run(argv, cwd=repo, env=command_env, stdin=subprocess.DEVNULL,
@@ -1862,6 +2087,9 @@ def rerun_commands(repo, checks, timeout_default=600):
         except (OSError, ValueError) as exc:
             results.append({"check": check.get("id"), "result": "fail",
                             "exit_code": None, "timed_out": False, "reason": str(exc)})
+        finally:
+            if cache_dir:
+                shutil.rmtree(cache_dir, ignore_errors=True)
     return results
 
 
