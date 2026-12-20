@@ -282,7 +282,7 @@ class _Budget:
     """
 
     __slots__ = ("tokens", "nodes", "records", "resolved_chars", "func_cache",
-                 "lit_steps", "fx_steps")
+                 "lit_steps", "fx_steps", "loop_walks")
 
     def __init__(self):
         self.tokens = 0
@@ -292,6 +292,7 @@ class _Budget:
         self.func_cache = {}
         self.lit_steps = 0
         self.fx_steps = 0
+        self.loop_walks = 0
 
     def charge_tokens(self):
         self.tokens += 1
@@ -902,16 +903,8 @@ class _Parser:
     def parse_list(self, stop_ops, stop_words, depth):
         items = []
         while True:
-            while self.peek()[0] == "OP" and self.peek()[1] in (";", "&", "\n", "&&", "||"):
-                op = self.take()[1]
-                if op == "&&":
-                    # What follows may not run: effects after this point
-                    # are uncertain in a function call's effects.
-                    items.append(("cond",))
-                elif op == "||":
-                    # An alternative: the previous command's effects may
-                    # or may not have happened.
-                    items.append(("cond", "alt"))
+            while self.peek()[0] == "OP" and self.peek()[1] in (";", "&", "\n"):
+                self.take()
             t = self.peek()
             if t[0] == "EOF":
                 break
@@ -921,14 +914,35 @@ class _Parser:
                 raise ShellParseError(f"unmatched {t[1]!r}")
             if self.word_text(t) in stop_words:
                 break
-            elems, piped = self.parse_pipeline(depth)
-            node_items = [("pipeline", elems)] if piped else elems
-            if self.peek() == ("OP", "&"):
-                # A background command runs in a subshell: its state
-                # changes do not reach the rest of the list.
-                node_items = [("subshell", node_items, [])]
-            items.extend(node_items)
+            items.extend(self.parse_andor(stop_ops, stop_words, depth))
         return items
+
+    def parse_item(self, depth):
+        elems, piped = self.parse_pipeline(depth)
+        node_items = [("pipeline", elems)] if piped else elems
+        if self.peek() == ("OP", "&"):
+            # A background command runs in a subshell: its state
+            # changes do not reach the rest of the list.
+            node_items = [("subshell", node_items, [])]
+        return node_items
+
+    def parse_andor(self, stop_ops, stop_words, depth):
+        """One and-or list `a && b || c`, left-associative, as nested
+        ("andor", op, left items, right items) nodes: the right side only
+        runs depending on the left's status."""
+        left = self.parse_item(depth)
+        while self.peek()[0] == "OP" and self.peek()[1] in ("&&", "||"):
+            op = self.take()[1]
+            while self.peek() == ("OP", "\n"):
+                self.take()
+            t = self.peek()
+            if t[0] == "EOF" or (t[0] == "OP" and t[1] in stop_ops
+                                 or self.word_text(t) in stop_words):
+                right = []
+            else:
+                right = self.parse_item(depth)
+            left = [("andor", op, left, right)]
+        return left
 
     def parse_pipeline(self, depth):
         elems = self.parse_command(depth)
@@ -944,17 +958,32 @@ class _Parser:
     def parse_command(self, depth):
         if depth > _MAX_DEPTH:
             raise ShellParseError("nesting too deep")
+        coproc = False
         while self.word_text(self.peek()) in ("!", "time", "coproc"):
             kw = self.word_text(self.peek())
             self.take()
+            if kw == "coproc":
+                coproc = True
             if kw == "time":
                 wt = self.word_text(self.peek())
                 if wt is not None and wt.startswith("-"):
                     self.take()
             elif kw == "coproc":
-                if self.peek()[0] == "WORD" and self.peek(1)[0] == "OP" \
-                        and self.peek(1)[1] in ("{", "("):
+                nxt = self.peek(1)
+                if self.peek()[0] == "WORD" and (
+                        nxt[0] == "OP" and nxt[1] in ("{", "(")
+                        or nxt[0] == "WORD" and self.word_text(nxt) == "{"):
                     self.take()
+                    if nxt[0] == "WORD":
+                        # `{` after the coprocess name opens a group.
+                        self.toks[self.pos] = ("OP", "{")
+        nodes = self.parse_command_rest(depth)
+        if coproc:
+            # A coprocess runs in a subshell: its state changes stay there.
+            return [("subshell", nodes, [])]
+        return nodes
+
+    def parse_command_rest(self, depth):
         t = self.peek()
         if t[0] == "EOF":
             raise ShellParseError("unexpected end of input")
@@ -981,9 +1010,9 @@ class _Parser:
             self.take()
             nodes = self.parse_list(set(), {"do"}, depth + 1)
             self.expect_word("do")
-            nodes += [("cond",)] + self.parse_list(set(), {"done"}, depth + 1)
+            body = self.parse_list(set(), {"done"}, depth + 1)
             self.expect_word("done")
-            return nodes
+            return nodes + [("loop", None, None, body)]
         if lit in ("for", "select"):
             return self.parse_for(depth)
         if lit == "case":
@@ -1026,21 +1055,28 @@ class _Parser:
         return [self.parse_simple()]
 
     def parse_if(self, depth):
-        self.take()  # if / elif handled by caller loop below
-        nodes = self.parse_list(set(), {"then", "elif", "else", "fi"}, depth + 1)
+        self.take()  # if
+        chain = []
+        cond = self.parse_list(set(), {"then", "elif", "else", "fi"}, depth + 1)
         self.expect_word("then")
-        nodes += [("cond",)] + self.parse_list(set(), {"elif", "else", "fi"}, depth + 1)
+        body = self.parse_list(set(), {"elif", "else", "fi"}, depth + 1)
+        chain.append((cond, body))
         while self.word_text(self.peek()) == "elif":
             self.take()
-            nodes += [("cond", "alt")] + self.parse_list(
-                set(), {"then", "elif", "else", "fi"}, depth + 1)
+            cond = self.parse_list(set(), {"then", "elif", "else", "fi"}, depth + 1)
             self.expect_word("then")
-            nodes += self.parse_list(set(), {"elif", "else", "fi"}, depth + 1)
+            body = self.parse_list(set(), {"elif", "else", "fi"}, depth + 1)
+            chain.append((cond, body))
+        tail = []
         if self.word_text(self.peek()) == "else":
             self.take()
-            nodes += [("cond", "alt")] + self.parse_list(set(), {"fi"}, depth + 1)
+            tail = self.parse_list(set(), {"fi"}, depth + 1)
         self.expect_word("fi")
-        return nodes
+        # Each condition runs only if the earlier ones failed; exactly
+        # one body (or none, without else) runs.
+        for cond, body in reversed(chain):
+            tail = cond + [("branch", [body, tail])]
+        return tail
 
     def parse_for(self, depth):
         self.take()  # for / select
@@ -1061,19 +1097,20 @@ class _Parser:
             while self.peek()[0] == "OP" and self.peek()[1] in (";", "\n", "&"):
                 self.take()
             self.expect_word("do")
-            nodes += [("cond",)] + self.parse_list(set(), {"done"}, depth + 1)
+            body = self.parse_list(set(), {"done"}, depth + 1)
             self.expect_word("done")
-            return nodes
+            return nodes + [("loop", None, None, body)]
         data = [self.take()[1]]
         while self.peek()[0] == "WORD":
             data.append(self.take()[1])
         while self.peek()[0] == "OP" and self.peek()[1] in (";", "\n", "&"):
             self.take()
         self.expect_word("do")
-        nodes = [("forvar", data[0]), ("datawords", data), ("cond",)]
-        nodes += self.parse_list(set(), {"done"}, depth + 1)
+        nodes = [("forvar", data[0]), ("datawords", data)]
+        body = self.parse_list(set(), {"done"}, depth + 1)
         self.expect_word("done")
-        return nodes
+        words = data[2:] if len(data) > 1 and _lit_text(data[1]) == "in" else None
+        return nodes + [("loop", data[0], words, body)]
 
     def parse_case(self, depth):
         self.take()  # case
@@ -1081,6 +1118,7 @@ class _Parser:
         if self.peek()[0] != "WORD":
             raise ShellParseError("case needs a subject word")
         nodes = [("datawords", [self.take()[1]])]
+        alts, catch_all = [], False
         if self.word_text(self.peek()) == "in":
             self.take()
         while True:
@@ -1104,11 +1142,14 @@ class _Parser:
                     pat.append([("lit", t[1])])
             self.expect_op(")")
             nodes.append(("datawords", pat))
-            nodes.append(("cond", "alt"))
-            nodes += self.parse_list({";;", ";&", ";;&"}, {"esac"}, depth + 1)
+            if len(pat) == 1 and _lit_text(pat[0]) == "*":
+                catch_all = True
+            alts.append(self.parse_list({";;", ";&", ";;&"}, {"esac"}, depth + 1))
             if self.peek()[0] == "OP" and self.peek()[1] in (";;", ";&", ";;&"):
                 self.take()
-        return nodes
+        if not catch_all:
+            alts.append([])
+        return nodes + [("branch", alts)]
 
     def parse_test(self):
         self.take()  # [[
@@ -1187,9 +1228,109 @@ def _parse_only(text, base_depth=0, budget=None):
     return _Parser(tokenize(text, base_depth, budget), base_depth, budget).parse_program()
 
 
+class _Unc:
+    """The explicit "uncertain" alternative: a value that cannot be
+    enumerated. Unlike a name that was never assigned it is never silent:
+    reaching an interpreter or command word follows the unresolved-input
+    policy (warn by default, block in strict mode)."""
+    __slots__ = ()
+
+    def __repr__(self):
+        return "<uncertain>"
+
+
+_UNC = _Unc()
+_MAX_ALTS = 4
+_MAX_VARIANTS = 16
+
+
+class _Cand(tuple):
+    """A small bounded set of possible values (str, None for unset or
+    unresolvable, _UNC; function bodies for function tables) of a
+    variable, cwd or function after a conditional region."""
+    __slots__ = ()
+
+
+class _UncStr(str):
+    """A collapsed _UNC inside a single-valued variant env."""
+    __slots__ = ()
+
+
+_UNC_STR = _UncStr("")
+# Set when a resolution met an uncertain value (checked by output threading).
+_unc_hit = [False]
+
+
+class _UncText(str):
+    """Known literal text that is accompanied by uncertain alternatives:
+    the text is checked and the consumer is also flagged unresolvable."""
+    __slots__ = ()
+
+
+def _alt_same(a, b):
+    if a is b:
+        return True
+    return isinstance(a, str) and isinstance(b, str) and not isinstance(a, _Unc) \
+        and str(a) == str(b)
+
+
+def _join_values(vals):
+    """Join the values of one name across alternative worlds into a
+    single value, a _Cand of at most _MAX_ALTS alternatives, or _Cand((_UNC,))
+    beyond the bound. None (absent) is an alternative of its own."""
+    alts = []
+    for v in vals:
+        for a in (v if isinstance(v, _Cand) else (v,)):
+            if isinstance(a, _UncStr):
+                a = _UNC
+            if not any(_alt_same(a, b) for b in alts):
+                alts.append(a)
+    if len(alts) == 1:
+        return _Cand((_UNC,)) if alts[0] is _UNC else alts[0]
+    if len(alts) > _MAX_ALTS:
+        return _Cand((_UNC,))
+    return _Cand(tuple(alts))
+
+
+def _join_envs(base, envs):
+    """base env joined with alternative world envs (each derived from it)."""
+    names = set()
+    for e in envs:
+        names.update(k for k, _v in (base.items() ^ e.items()))
+    out = dict(base)
+    for name in names:
+        val = _join_values([e.get(name) for e in envs])
+        if val is None:
+            out.pop(name, None)
+        else:
+            out[name] = val
+    return out
+
+
+def _join_funcs(base, tables):
+    """base function table joined with alternative tables."""
+    names = set()
+    for t in tables:
+        names.update(k for k, v in t.items() if base.get(k) is not v)
+        names.update(k for k in base if k not in t)
+    out = dict(base)
+    for name in names:
+        val = _join_values([t.get(name) for t in tables])
+        if val is None:
+            out.pop(name, None)
+        else:
+            out[name] = val
+    return out
+
+
+def _collapse(value):
+    """Single-valued stand-in of a collapsed alternative."""
+    return _UNC_STR if value is _UNC else value
+
+
 class _State:
     __slots__ = ("env", "jcwd", "funcs", "func_meta", "ifs_changed", "stdin_pending",
-                 "pipe_literal", "cwd", "cwd_unsure")
+                 "pipe_literal", "cwd", "in_func", "fd_sinks")
 
     def __init__(self, env, jcwd, funcs=None, func_meta=None, ifs_changed=False,
                  stdin_pending=None, pipe_literal=None, cwd=None):
@@ -1197,9 +1338,11 @@ class _State:
         # Tracked working directory (absolute, normalised); None once a
         # `cd` target cannot be resolved.
         self.cwd = cwd
-        # True once a conditional/short-circuit region was passed: later
-        # cd targets are no longer certain.
-        self.cwd_unsure = False
+        # True while walking a function body (`local` is only valid there).
+        self.in_func = False
+        # fd number -> output process substitution programs it feeds
+        # (persistent `exec N> >(...)`).
+        self.fd_sinks = {}
         self.funcs = funcs if funcs is not None else {}
         # name -> (ifs_changed at definition, body has unquoted expansion)
         self.func_meta = func_meta if func_meta is not None else {}
@@ -1218,12 +1361,19 @@ class _State:
         new = _State(dict(self.env), self.jcwd, dict(self.funcs),
                      dict(self.func_meta), self.ifs_changed, self.stdin_pending,
                      self.pipe_literal, self.cwd)
-        new.cwd_unsure = self.cwd_unsure
+        new.in_func = self.in_func
+        new.fd_sinks = dict(self.fd_sinks)
         return new
 
 
 _POSITIONAL_RE = re.compile(r"^\$(?:\{([0-9]+|[@*#])\}|([0-9@*#]))$")
 _ARGS_KEY = "\0args"
+
+
+def _plain_value(val):
+    """True for a definite value; a _Cand or collapsed uncertain value is
+    not (and marks the resolution as having met an uncertain value)."""
+    return not isinstance(val, (_Cand, _UncStr))
 
 
 def _exp_value(p, env):
@@ -1234,7 +1384,11 @@ def _exp_value(p, env):
     m = _POSITIONAL_RE.match(p[1])
     if not m:
         return None
-    return env.get(m.group(1) or m.group(2))
+    val = env.get(m.group(1) or m.group(2))
+    if val is not None and not _plain_value(val):
+        _unc_hit[0] = True
+        return None
+    return val
 
 
 def _set_positional(env, args):
@@ -1259,12 +1413,19 @@ def _set_positional(env, args):
 def _shift_positional(env, count):
     """Apply `shift COUNT` to the positional parameters in env."""
     try:
+        if not _plain_value(env[_ARGS_KEY]):
+            raise KeyError
         args = json.loads(env[_ARGS_KEY])
         n = int(count) if count is not None else 1
         if n < 0:
             raise ValueError
     except (KeyError, ValueError, TypeError):
+        # The shifted parameters cannot be told: explicitly uncertain.
+        had = _ARGS_KEY in env
         _set_positional(env, None)
+        if had:
+            for k in [str(i) for i in range(1, 10)] + ["@", "*", "#"]:
+                env[k] = _Cand((_UNC,))
         return
     _set_positional(env, args[n:])
 
@@ -1305,6 +1466,9 @@ def _resolve_word(parts, env, budget=None):
             total += len(p[1])
         elif p[0] == "var":
             if p[1] not in env:
+                return None
+            if not _plain_value(env[p[1]]):
+                _unc_hit[0] = True
                 return None
             out.append(env[p[1]])
             total += len(env[p[1]])
@@ -1349,6 +1513,9 @@ def _split_resolved(parts, env):
             if p[1] not in env:
                 return None
             val = env[p[1]]
+            if not _plain_value(val):
+                _unc_hit[0] = True
+                return None
             if _part_quoted(p):
                 cur.append(val)
                 has = True
@@ -2126,10 +2293,12 @@ def _procsub_output(parts, env, budget=None, funcs=None, nest=0):
     if funcs is None:
         funcs = getattr(env, "funcs", None)
     out = _node_literal_output(prog, env, budget, None, funcs, 0, nest + 1)
-    return None if out is _OUT_UNRESOLVED and nest == 0 else out
+    if nest == 0 and isinstance(out, _UncText) and not out:
+        return None
+    return out
 
 
-_OUT_UNRESOLVED = object()
+_OUT_UNRESOLVED = _UncText("")
 _MAX_LIT_DEPTH = 6
 _MAX_LIT_STEPS = 256
 
@@ -2137,8 +2306,8 @@ _MAX_LIT_STEPS = 256
 def _lit_pending(literal, env):
     """Pending stdin entry for an upstream literal output; an
     unresolvable output (_OUT_UNRESOLVED) yields an unresolvable one."""
-    if literal is _OUT_UNRESOLVED:
-        return ([("lit", "")], None, "here")
+    if isinstance(literal, _UncText):
+        return ([("lit", str(literal))], dict(env), "here_unc")
     return ([("lit", literal)], dict(env), "here")
 
 
@@ -2149,16 +2318,18 @@ def _consume_stdin(pending, state, records, mark, raw_text, res_text,
     if penv is None:
         return True
     hs_val = _procsub_output(target, penv, budget) if kind == "procsub" \
-        else _resolve_word(target, penv, budget)
-    if hs_val is _OUT_UNRESOLVED:
-        return True
+        else _resolve_text_cands(target, penv, budget)
     if hs_val is None or code_depth >= 3:
         return True
-    _walk_program(_parse_only(hs_val, nest_depth, budget), state.copy(),
-                  records, code_depth + 1, nest_depth, budget)
-    for rec in records[mark:]:
-        rec["extra"] += [raw_text, res_text]
-    return False
+    # Every alternative is its own script; an uncertain alternative also
+    # leaves the feed unresolvable.
+    unc = kind == "here_unc" or isinstance(hs_val, _UncText)
+    if hs_val:
+        _walk_program(_parse_only(str(hs_val), nest_depth, budget), state.copy(),
+                      records, code_depth + 1, nest_depth, budget)
+        for rec in records[mark:]:
+            rec["extra"] += [raw_text, res_text]
+    return unc
 
 
 def _pending_literal(pending, budget):
@@ -2167,7 +2338,7 @@ def _pending_literal(pending, budget):
     if penv is None:
         return None
     return _procsub_output(target, penv, budget) if kind == "procsub" \
-        else _resolve_word(target, penv, budget)
+        else _resolve_text_cands(target, penv, budget)
 
 
 _STDIN_PATH_RE = re.compile(
@@ -2185,6 +2356,9 @@ def _is_stdin_path(text, cwd=_NOCWD):
     stdin from /dev, /dev/fd or /proc; `_NOCWD` ignores relative paths."""
     if not text:
         return False
+    if isinstance(cwd, _Cand):
+        return any(_is_stdin_path(text, c) for c in cwd if not c is _UNC) \
+            or _UNC in cwd and _is_stdin_path(text, None)
     if not text.startswith("/"):
         if cwd is _NOCWD:
             return False
@@ -2199,7 +2373,11 @@ def _is_stdin_path(text, cwd=_NOCWD):
 
 def _cd_cwd(cwd, cd_args, is_cd):
     """Working directory after `cd ARGS` (`pushd` and the rest give
-    None, unknown); None when the target cannot be resolved."""
+    None, unknown); None when the target cannot be resolved. A candidate
+    cwd maps each alternative."""
+    if isinstance(cwd, _Cand):
+        return _join_cwd([_cd_cwd(None if c is _UNC else c, cd_args, is_cd)
+                          for c in cwd])
     if not is_cd or len(cd_args) != 1 or cd_args[0]["res"] is None:
         return None
     target = cd_args[0]["res"]
@@ -2225,17 +2403,103 @@ def _entry_is_stdin_script(entry, cwd=_NOCWD):
 
 
 def _join_out(outs):
-    result = None
+    """Sequential output: the concatenation of the known pieces. Any
+    uncertain piece makes the whole an _UncText (text plus a flag)."""
+    result, unc = None, False
     for o in outs:
         if o is None:
             continue
-        if o is _OUT_UNRESOLVED or result is _OUT_UNRESOLVED:
-            result = _OUT_UNRESOLVED
-        else:
-            result = o if result is None else result + o
-    if isinstance(result, str) and len(result) > _MAX_RESOLVED:
+        if isinstance(o, _UncText):
+            unc = True
+        result = str(o) if result is None else result + str(o)
+    if result is None:
+        return None
+    if len(result) > _MAX_RESOLVED:
         return _OUT_UNRESOLVED
-    return result
+    return _UncText(result) if unc else result
+
+
+def _join_alt_outs(outs):
+    """Alternative outputs (different possible worlds): each is its own
+    script, joined by newlines so a consumer checks every one."""
+    texts, unc, seen = [], False, False
+    for o in outs:
+        if o is None:
+            continue
+        seen = True
+        if isinstance(o, _UncText):
+            unc = True
+        t = str(o)
+        if t and t not in texts:
+            texts.append(t)
+    if not seen:
+        return None
+    result = "\n".join(texts)
+    if len(result) > _MAX_RESOLVED:
+        return _OUT_UNRESOLVED
+    return _UncText(result) if unc else result
+
+
+def _resolve_text_cands(parts, env, budget):
+    """Text of a word over all its candidate values (newline-joined
+    alternatives); an _UncText when some alternative is uncertain; None
+    when no alternative resolves."""
+    names = set()
+    _parts_names(parts, names)
+    ov = _variant_overrides(names, env, {})
+    if ov is None:
+        _unc_hit[0] = False
+        val = _resolve_word(parts, env, budget)
+        if val is None and _unc_hit[0]:
+            return _OUT_UNRESOLVED
+        return val
+    texts, unc = [], False
+    for o in ov:
+        venv = dict(env)
+        _apply_override(venv, {}, o)
+        _unc_hit[0] = False
+        val = _resolve_word(parts, venv, budget)
+        if val is None:
+            unc = unc or _unc_hit[0]
+        elif val not in texts:
+            texts.append(val)
+    if not texts:
+        return _OUT_UNRESOLVED if unc else None
+    text = "\n".join(texts)
+    return _UncText(text) if unc else text
+
+
+def _resolve_assign_value(vparts, env, budget):
+    """Value to assign: the resolved text, None if unresolvable (the name
+    becomes unknown, like a name never assigned), or _UNC_STR when the
+    value depends on an uncertain value (which stays uncertain)."""
+    _unc_hit[0] = False
+    val = _resolve_word(vparts, env, budget)
+    if val is None and _unc_hit[0]:
+        return _UNC_STR
+    return val
+
+
+def _store(env, name, val, plus):
+    """Assign val (see _resolve_assign_value) to name in env; `+=` appends
+    to every alternative of the old value."""
+    if not plus:
+        if val is None:
+            env.pop(name, None)
+        else:
+            env[name] = val
+        return
+    old = env.get(name)
+    if val is None or old is None:
+        env.pop(name, None)
+    elif not _plain_value(val) or (not _plain_value(old) and not isinstance(old, _Cand)):
+        env[name] = _Cand((_UNC,))
+    elif isinstance(old, _Cand):
+        env[name] = _join_values([
+            (a + val) if isinstance(a, str) and not isinstance(a, _UncStr)
+            else (_UNC if a is _UNC else None) for a in old])
+    else:
+        env[name] = old + val
 
 
 def _apply_assign_env(env, assign, budget):
@@ -2243,15 +2507,7 @@ def _apply_assign_env(env, assign, budget):
     if assign[0] != "assign":
         return
     name, vparts, plus = assign[1]
-    val = _resolve_word(vparts, env, budget)
-    if val is None:
-        env.pop(name, None)
-    elif plus and name in env:
-        env[name] = env[name] + val
-    elif plus:
-        env.pop(name, None)
-    else:
-        env[name] = val
+    _store(env, name, _resolve_assign_value(vparts, env, budget), plus)
 
 
 def _call_args(words, env, budget):
@@ -2274,7 +2530,7 @@ def _at_fields(parts, env):
     """The separate arguments of a lone `"$@"` word, else None."""
     parts = [p for p in parts if p != ("lit", "")]
     if len(parts) == 1 and parts[0][0] == "exp" and parts[0][1] in ("$@", "${@}") \
-            and _ARGS_KEY in env:
+            and _ARGS_KEY in env and _plain_value(env[_ARGS_KEY]):
         try:
             args = json.loads(env[_ARGS_KEY])
         except ValueError:
@@ -2292,16 +2548,6 @@ def _redir_split(op):
     """(fd digits, operator) of a redirect operator spelling."""
     base = op.lstrip("0123456789")
     return op[:len(op) - len(base)], base
-
-
-def _is_stdout_procsub(redir):
-    """True for a stdout redirect to an output process substitution."""
-    op, target, _fused = redir
-    if target is None:
-        return False
-    fd, base = _redir_split(op)
-    return base in (">", ">>", ">|", "&>", "&>>") and fd in ("", "1") \
-        and len(target) == 1 and target[0][0] == "procsub" and target[0][1] == ">"
 
 
 def _redir_io(redirs, env, budget, funcs, depth, nest):
@@ -2327,43 +2573,12 @@ def _redir_io(redirs, env, budget, funcs, depth, nest):
                 lit = None
         elif base == "<<<" and fd in ("", "0"):
             overridden = True
-            val = _resolve_word(target, env, budget)
-            lit = None if val is None else val + "\n"
+            val = _resolve_text_cands(target, env, budget)
+            if val is None:
+                lit = None
+            else:
+                lit = (_UncText if isinstance(val, _UncText) else str)(str(val) + "\n")
     return diverted, overridden, lit
-
-
-def _apply_decl(env, words, budget, local_saved):
-    """Apply a local/declare/typeset/export/readonly command's
-    assignments to env. Names declared local are saved (once) in
-    `local_saved` (name -> (had, value)) so the caller can restore them
-    when the function returns; `declare -g` and export/readonly assign
-    globals. Unresolvable values leave the name unknown."""
-    head = _lit_text(words[0])
-    flags = []
-    for w in words[1:]:
-        lit = _lit_text(w)
-        if lit is not None and lit.startswith("-") and len(lit) > 1:
-            flags.append(lit)
-    is_local = head in ("local", "declare", "typeset") \
-        and not any("g" in f[1:] for f in flags)
-    for w in words[1:]:
-        lit = _lit_text(w)
-        if lit is not None and lit.startswith(("-", "+")) and len(lit) > 1:
-            continue
-        sp = split_assignment(w)
-        if sp:
-            name = sp[0]
-        elif lit is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lit):
-            name = lit
-        else:
-            continue
-        if is_local and local_saved is not None and name not in local_saved:
-            local_saved[name] = (name in env, env.get(name))
-        if sp:
-            _apply_assign_env(env, ("assign", sp), budget)
-        elif is_local:
-            env[name] = ""
-    return None
 
 
 def _cat_words_output(words, env, budget, funcs, depth, nest, stdin):
@@ -2390,77 +2605,254 @@ def _cat_words_output(words, env, budget, funcs, depth, nest, stdin):
     return _join_out(pieces)
 
 
-def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0, nest=0,
-                         inplace=False):
+_MAX_FX_STEPS = 4000
+_MAX_FX_DEPTH = 6
+_POSITIONAL_KEYS = ("@", "*", "#", _ARGS_KEY)
+
+
+def _decl_items(words, env, budget, in_func):
+    """The assignments of a local/declare/typeset/export/readonly command
+    as [(name, value, plus, mode)], values resolved before any applies.
+    mode: "local" (`local`; declare/typeset in a function without -g),
+    "global" (`-g`) or "plain". `local` outside a function is an error in
+    bash and assigns nothing."""
+    head = _lit_text(words[0])
+    if head == "local" and not in_func:
+        return []
+    flags = [f for f in (_lit_text(w) for w in words[1:])
+             if f is not None and f.startswith("-") and len(f) > 1]
+    glob = any("g" in f[1:] for f in flags)
+    if head == "local" or (head in ("declare", "typeset") and in_func and not glob):
+        mode = "local"
+    elif glob:
+        mode = "global"
+    else:
+        mode = "plain"
+    items = []
+    for w in words[1:]:
+        lit = _lit_text(w)
+        if lit is not None and lit.startswith(("-", "+")) and len(lit) > 1:
+            continue
+        sp = split_assignment(w)
+        if sp:
+            items.append((sp[0], _resolve_assign_value(sp[1], env, budget), sp[2], mode))
+        elif mode == "local" and lit is not None \
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", lit):
+            items.append((lit, "", False, mode))
+    return items
+
+
+def _apply_decl_items(env, frames, items):
+    """Apply _decl_items to env. `frames` is the stack of per-call saved
+    values of locals (name -> (had, old value)); a local saves the value
+    it shadows in the innermost frame, `-g` writes the value the
+    outermost shadowing frame will restore (or env if nothing shadows)."""
+    for name, val, plus, mode in items:
+        if mode == "local" and frames:
+            if name not in frames[-1]:
+                frames[-1][name] = (name in env, env.get(name))
+            _store(env, name, val, plus)
+        elif mode == "global" and any(name in f for f in frames):
+            frame = next(f for f in frames if name in f)
+            tmp = {}
+            if frame[name][0]:
+                tmp[name] = frame[name][1]
+            _store(tmp, name, val, plus)
+            frame[name] = (name in tmp, tmp.get(name))
+        else:
+            _store(env, name, val, plus)
+
+
+def _restore_frame(env, frame):
+    for name, (had, val) in frame.items():
+        if had:
+            env[name] = val
+        else:
+            env.pop(name, None)
+
+
+def _merge_frames(base, worlds):
+    """Union the saved-local frames of alternative worlds into base."""
+    for i, frame in enumerate(base):
+        for w in worlds:
+            if i < len(w):
+                for name, st in w[i].items():
+                    frame.setdefault(name, st)
+
+
+class _LitWorld:
+    """One possible state while evaluating the literal output of a
+    command list: variables, function table, saved locals, and the
+    output produced since the enclosing conditional region began."""
+    __slots__ = ("env", "funcs", "frames", "out")
+
+    def __init__(self, env, funcs, frames, out=None):
+        self.env, self.funcs, self.frames, self.out = env, funcs, frames, out
+
+    def clone(self):
+        return _LitWorld(dict(self.env), dict(self.funcs),
+                         [dict(f) for f in self.frames], self.out)
+
+
+def _merge_world_state(base, worlds):
+    new = _join_envs(base.env, [w.env for w in worlds])
+    base.env.clear()
+    base.env.update(new)
+    newf = _join_funcs(base.funcs, [w.funcs for w in worlds])
+    base.funcs.clear()
+    base.funcs.update(newf)
+    _merge_frames(base.frames, [w.frames for w in worlds])
+
+
+class _LitOps:
+    def __init__(self, prev, budget, depth, nest):
+        self.prev, self.budget, self.depth, self.nest = prev, budget, depth, nest
+
+    def copy(self, w):
+        return w.clone()
+
+    def run(self, items, w):
+        w.out = _join_out([w.out, _lit_items(items, w, self.prev, self.budget,
+                                             self.depth, self.nest)])
+
+    def same(self, a, b):
+        return a.env == b.env and a.out == b.out and a.funcs.keys() == b.funcs.keys() \
+            and all(a.funcs[k] is b.funcs[k] for k in a.funcs)
+
+    def merge(self, base, worlds):
+        _merge_world_state(base, worlds)
+        base.out = _join_alt_outs([w.out for w in worlds])
+
+    def fold(self, worlds):
+        w = worlds[0].clone()
+        self.merge(w, worlds)
+        return w
+
+    def known_funcs(self, w):
+        return w.funcs
+
+    def loop_words(self, w, words):
+        return _loop_word_values(words, w.env, self.budget)
+
+    def set_var(self, w, name, val):
+        _store(w.env, name, val, False)
+
+    def forget(self, w, names):
+        for n in names:
+            w.env[n] = _Cand((_UNC,))
+
+
+def _lit_items(items, w, prev, budget, depth, nest):
+    outs = [_lit_child(child, w, prev, budget, depth, nest) for child in items]
+    return _join_out(outs)
+
+
+def _lit_child(child, w, prev, budget, depth, nest):
+    if not (isinstance(child, tuple) and child):
+        return None
+    kind = child[0]
+    if kind == "func":
+        if len(child) == 3 and child[1]:
+            w.funcs[child[1]] = child[2]
+        return None
+    if kind == "forvar":
+        name = _lit_text(child[1])
+        if name:
+            w.env.pop(name, None)
+        return None
+    if kind in ("branch", "andor", "loop"):
+        bw = _LitWorld(dict(w.env), dict(w.funcs), [dict(f) for f in w.frames], None)
+        ops = _LitOps(prev, budget, depth, nest)
+        if kind == "branch":
+            _flow_branch(child, bw, ops)
+        elif kind == "andor":
+            _flow_andor(child, bw, ops)
+        else:
+            _flow_loop(child, bw, ops, budget,
+                       lambda: _collected_assigned(child[3], set()))
+        w.env.clear()
+        w.env.update(bw.env)
+        w.funcs.clear()
+        w.funcs.update(bw.funcs)
+        w.frames[:] = bw.frames
+        return bw.out
+    if kind == "brace" and len(child) == 3 and not child[2]:
+        return _lit_items(child[1], w, prev, budget, depth, nest)
+    out = _node_literal_output(child, w.env, budget, prev, w.funcs, depth, nest)
+    if kind == "cmd":
+        _lit_effects(child, w, budget, depth)
+    return out
+
+
+def _lit_effects(child, w, budget, depth):
+    """Apply a simple command's state effects to world w, once per
+    candidate value of what it uses, joined."""
+    head = _lit_text(child[2][0]) if child[2] else None
+    ov = _variant_overrides(_node_ref_names(child), w.env, w.funcs, head)
+    if ov is None:
+        _lit_effects_one(child, w, budget, depth)
+        return
+    worlds = []
+    for o in ov:
+        x = w.clone()
+        _apply_override(x.env, x.funcs, o)
+        _lit_effects_one(child, x, budget, depth)
+        worlds.append(x)
+    _merge_world_state(w, worlds)
+
+
+def _lit_effects_one(child, w, budget, depth):
+    _k, assigns, words, _redirs = child
+    if not words:
+        for a in assigns:
+            if a[0] == "assign":
+                _apply_assign_env(w.env, a, budget)
+            else:
+                w.env.pop(a[1], None)
+        return
+    first = _lit_text(words[0])
+    if first == "shift":
+        count = None
+        if len(words) > 1:
+            count = _resolve_word(words[1], w.env, budget)
+            if count is None:
+                count = "x"
+        _shift_positional(w.env, count)
+    elif first in _DECL_BUILTINS:
+        _apply_decl_items(w.env, w.frames, _decl_items(words, w.env, budget, depth > 0))
+    elif first == "unset":
+        for word in words[1:]:
+            lit = _lit_text(word)
+            if lit and not lit.startswith("-"):
+                w.env.pop(lit, None)
+    elif first == "set":
+        args = _call_args(words[1:], w.env, budget)
+        if args and args[0] == "--":
+            _set_positional(w.env, args[1:])
+    else:
+        head = _resolve_word(words[0], w.env, budget)
+        body = w.funcs.get(head) if head is not None else None
+        if body is not None and not isinstance(body, _Cand):
+            fst = _State(w.env, False, w.funcs)
+            fst.in_func = depth > 0
+            _call_effects(fst, head, _call_args(words[1:], w.env, budget), budget)
+
+
+def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0, nest=0):
     """Literal stdout of a pipeline element or command list: echo/printf,
     a cat/tee pass-through of its stdin (cat also of file arguments that
     are `<(...)` substitutions), a group/subshell/sequence (the
     concatenation of its commands' output), a pipeline (threaded
     element to element), or a call of a known function (its body).
-    Within a sequence, assignments, declarations, shift, function
-    definitions and the side effects of function calls are applied to
-    env/funcs as they would run.
-    None if the output is not literally known; _OUT_UNRESOLVED if
-    function recursion/work limits stopped the evaluation."""
+    Within a command list, conditional regions (and-or lists, if/case/
+    loops) are evaluated as alternative worlds over the same bounded
+    candidate state the walk uses; the output of each alternative is a
+    separate script. None if the output is not literally known;
+    an _UncText (possibly empty) when work limits or uncertain values
+    stopped the evaluation."""
     if isinstance(node, list):
-        # A command list: sequential, so the outputs concatenate.
-        if not inplace:
-            env = dict(env)
-            funcs = dict(funcs) if funcs else {}
-        elif funcs is None:
-            funcs = {}
-        outs = []
-        local_saved = {}
-        for child in node:
-            if isinstance(child, tuple) and len(child) == 3 and child[0] == "func":
-                if child[1]:
-                    funcs[child[1]] = child[2]
-                continue
-            if isinstance(child, tuple) and len(child) == 2 and child[0] == "forvar":
-                name = _lit_text(child[1])
-                if name:
-                    env.pop(name, None)
-                continue
-            if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
-                    and not child[2] and child[1]:
-                for a in child[1]:
-                    _apply_assign_env(env, a, budget)
-                continue
-            if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
-                    and child[2] and not child[3]:
-                first = _lit_text(child[2][0])
-                if first == "shift":
-                    count = None
-                    if len(child[2]) > 1:
-                        count = _resolve_word(child[2][1], env, budget)
-                        if count is None:
-                            count = "x"
-                    _shift_positional(env, count)
-                    continue
-                if first in _DECL_BUILTINS:
-                    _apply_decl(env, child[2], budget, local_saved)
-                    continue
-                if first == "unset":
-                    for w in child[2][1:]:
-                        lit = _lit_text(w)
-                        if lit and not lit.startswith("-"):
-                            env.pop(lit, None)
-                    continue
-            if isinstance(child, tuple) and len(child) == 3 and child[0] == "brace" \
-                    and not child[2]:
-                outs.append(_node_literal_output(child[1], env, budget, prev, funcs,
-                                                 depth, nest, True))
-                continue
-            outs.append(_node_literal_output(child, env, budget, prev, funcs, depth,
-                                             nest))
-            if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
-                    and child[2]:
-                head = _resolve_word(child[2][0], env, budget)
-                if head is not None and head in funcs:
-                    fst = _State(env, False, funcs)
-                    _call_effects(fst, head, _call_args(child[2][1:], env, budget),
-                                  budget)
-        return _join_out(outs)
+        w = _LitWorld(dict(env), dict(funcs) if funcs else {}, [{}])
+        return _lit_items(node, w, prev, budget, depth, nest)
     if not (isinstance(node, tuple) and node):
         return None
     if node[0] == "pipeline" and len(node) == 2:
@@ -2476,33 +2868,52 @@ def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0, nest
             return None
         return _node_literal_output(node[1], env, budget, lit if over else prev,
                                     funcs, depth, nest)
+    if node[0] in ("branch", "andor", "loop"):
+        return _node_literal_output([node], env, budget, prev, funcs, depth, nest)
     if len(node) == 4 and node[0] == "cmd":
         _kind, assignments, words, redirs = node
         if not words:
             return None
+        head_lit = _lit_text(words[0])
+        ov = _variant_overrides(_node_ref_names(node), env, funcs or {}, head_lit)
+        if ov is not None:
+            outs = []
+            for o in ov:
+                venv, vfuncs = dict(env), dict(funcs or {})
+                _apply_override(venv, vfuncs, o)
+                outs.append(_node_literal_output(node, venv, budget, prev, vfuncs,
+                                                 depth, nest))
+            return _join_alt_outs(outs)
         div, over, lit = _redir_io(redirs, env, budget, funcs, depth, nest)
         if div:
             return None
         stdin = lit if over else prev
+        _unc_hit[0] = False
         head = _resolve_word(words[0], env, budget)
         if head is None:
-            return _OUT_UNRESOLVED if depth > 0 else None
+            return _OUT_UNRESOLVED if depth > 0 or _unc_hit[0] else None
         if funcs and head in funcs:
             budget.lit_steps += 1
-            if depth >= _MAX_LIT_DEPTH or budget.lit_steps > _MAX_LIT_STEPS:
+            body = funcs[head]
+            if depth >= _MAX_LIT_DEPTH or budget.lit_steps > _MAX_LIT_STEPS \
+                    or isinstance(body, _Cand):
                 return _OUT_UNRESOLVED
             fenv = dict(env)
             _set_positional(fenv, _call_args(words[1:], env, budget))
-            return _node_literal_output(funcs[head], fenv, budget, stdin, funcs,
+            return _node_literal_output(body, fenv, budget, stdin, funcs,
                                         depth + 1, nest)
         base = os.path.basename(head)
+        if base == "tee":
+            return stdin
         if base == "cat":
             return _cat_words_output(words[1:], env, budget, funcs, depth, nest, stdin)
+        _unc_hit[0] = False
         vals = [head] + [_resolve_word(w, env, budget) for w in words[1:]]
         if any(v is None for v in vals):
             # Inside a known function a literal echo/printf that cannot
-            # be resolved leaves the function's output unknown.
-            if depth > 0 and base in ("echo", "printf"):
+            # be resolved leaves the function's output unknown; so does
+            # one that used an uncertain value anywhere.
+            if base in ("echo", "printf") and (depth > 0 or _unc_hit[0]):
                 return _OUT_UNRESOLVED
             return None
         cmd, args = os.path.basename(vals[0]), vals[1:]
@@ -2512,74 +2923,119 @@ def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0, nest
     return None
 
 
-_MAX_FX_STEPS = 4000
-_MAX_FX_DEPTH = 6
-_POSITIONAL_KEYS = ("@", "*", "#", _ARGS_KEY)
-
+# ---- effects of a plain function call -----------------------------------
 
 class _FxLimit(Exception):
     """Effect evaluation of a function call hit a work/depth limit."""
 
 
 class _Fx:
-    __slots__ = ("env", "funcs", "cwd", "jcwd", "uncertain", "saved", "ifs", "new_funcs")
+    """The state a function call may change, as one world."""
+    __slots__ = ("env", "funcs", "cwd", "jcwd", "frames", "ifs", "fd_sinks")
 
     def __init__(self, state):
         self.env = dict(state.env)
         self.funcs = dict(state.funcs)
         self.cwd, self.jcwd = state.cwd, state.jcwd
-        self.uncertain = False
-        self.saved = {}
+        self.frames = []
         self.ifs = False
-        self.new_funcs = {}
+        self.fd_sinks = dict(state.fd_sinks)
+
+    def clone(self):
+        new = _Fx.__new__(_Fx)
+        new.env, new.funcs = dict(self.env), dict(self.funcs)
+        new.cwd, new.jcwd, new.ifs = self.cwd, self.jcwd, self.ifs
+        new.frames = [dict(f) for f in self.frames]
+        new.fd_sinks = dict(self.fd_sinks)
+        return new
 
 
 def _is_positional_key(k):
     return k.isdigit() or k in _POSITIONAL_KEYS
 
 
-def _fx_unset(cx, name):
-    cx.env.pop(name, None)
-    if name == "IFS":
-        cx.ifs = True
+def _merge_fx(base, worlds):
+    new = _join_envs(base.env, [w.env for w in worlds])
+    base.env.clear()
+    base.env.update(new)
+    newf = _join_funcs(base.funcs, [w.funcs for w in worlds])
+    base.funcs.clear()
+    base.funcs.update(newf)
+    base.cwd = _join_cwd([w.cwd for w in worlds])
+    base.jcwd = base.jcwd or any(w.jcwd for w in worlds)
+    base.ifs = base.ifs or any(w.ifs for w in worlds)
+    _merge_frames(base.frames, [w.frames for w in worlds])
+    sinks = {}
+    for w in worlds:
+        for fd, texts in w.fd_sinks.items():
+            sinks[fd] = tuple(dict.fromkeys(sinks.get(fd, ()) + tuple(texts)))
+    base.fd_sinks = sinks
 
 
-def _fx_assign(cx, name, val, plus, local=False):
-    """Assign (or make unknown) one variable of a call's effects."""
-    if local and name not in cx.saved:
-        cx.saved[name] = (name in cx.env, cx.env.get(name))
-    if name == "IFS":
-        cx.ifs = True
-    if cx.uncertain or val is None:
-        cx.env.pop(name, None)
-    elif plus:
-        if name in cx.env:
-            cx.env[name] = cx.env[name] + val
-        else:
-            cx.env.pop(name, None)
-    else:
-        cx.env[name] = val
+class _FxOps:
+    def __init__(self, budget, depth):
+        self.budget, self.depth = budget, depth
+
+    def copy(self, w):
+        return w.clone()
+
+    def run(self, items, w):
+        _fx_run(items, w, self.budget, self.depth)
+
+    def same(self, a, b):
+        return a.env == b.env and a.cwd == b.cwd and a.jcwd == b.jcwd \
+            and a.fd_sinks == b.fd_sinks and a.funcs.keys() == b.funcs.keys() \
+            and all(a.funcs[k] is b.funcs[k] for k in a.funcs)
+
+    def merge(self, base, worlds):
+        _merge_fx(base, worlds)
+
+    def fold(self, worlds):
+        w = worlds[0].clone()
+        _merge_fx(w, worlds)
+        return w
+
+    def known_funcs(self, w):
+        return w.funcs
+
+    def loop_words(self, w, words):
+        return _loop_word_values(words, w.env, self.budget)
+
+    def set_var(self, w, name, val):
+        if name == "IFS":
+            w.ifs = True
+        _store(w.env, name, val, False)
+
+    def forget(self, w, names):
+        for n in names:
+            if n == "IFS":
+                w.ifs = True
+            w.env[n] = _Cand((_UNC,))
+
+
+def _fx_unknown(cx):
+    """Anything in the state may have changed: every known variable
+    becomes explicitly uncertain, the cwd unknown."""
+    for k in list(cx.env):
+        if not _is_positional_key(k):
+            cx.env[k] = _Cand((_UNC,))
+    cx.cwd = None
+    cx.jcwd = True
+    cx.ifs = True
 
 
 def _fx_call(cx, body, args, budget, depth):
     """Run a function body's effects in cx with its own positional
     parameters and locals, restoring the caller's afterwards."""
-    if depth >= _MAX_FX_DEPTH:
+    if depth >= _MAX_FX_DEPTH or isinstance(body, _Cand):
         raise _FxLimit
     saved_pos = {k: v for k, v in cx.env.items() if _is_positional_key(k)}
-    saved_locals, saved_unc = cx.saved, cx.uncertain
-    cx.saved = {}
+    cx.frames.append({})
     _set_positional(cx.env, args)
     try:
         _fx_run(body, cx, budget, depth)
     finally:
-        for name, (had, val) in cx.saved.items():
-            if had:
-                cx.env[name] = val
-            else:
-                cx.env.pop(name, None)
-        cx.saved = saved_locals
-        cx.uncertain = saved_unc
+        _restore_frame(cx.env, cx.frames.pop())
         for k in [k for k in cx.env if _is_positional_key(k)]:
             del cx.env[k]
         cx.env.update(saved_pos)
@@ -2600,16 +3056,22 @@ def _fx_run(node, cx, budget, depth):
         _fx_run(node[1], cx, budget, depth)
     elif kind == "brace" and len(node) == 3:
         _fx_run(node[1], cx, budget, depth)
-    elif kind == "cond":
-        cx.uncertain = True
     elif kind == "func":
         if node[1]:
             cx.funcs[node[1]] = node[2]
-            cx.new_funcs[node[1]] = node[2]
     elif kind == "forvar":
         name = _lit_text(node[1])
         if name:
-            _fx_unset(cx, name)
+            cx.env.pop(name, None)
+            if name == "IFS":
+                cx.ifs = True
+    elif kind == "branch":
+        _flow_branch(node, cx, _FxOps(budget, depth))
+    elif kind == "andor":
+        _flow_andor(node, cx, _FxOps(budget, depth))
+    elif kind == "loop":
+        _flow_loop(node, cx, _FxOps(budget, depth), budget,
+                   lambda: _collected_assigned(node[3], set()))
     elif kind == "cmd" and len(node) == 4:
         _fx_cmd(node, cx, budget, depth)
     # subshell, pipeline (elements run in subshells) and data words have
@@ -2617,14 +3079,31 @@ def _fx_run(node, cx, budget, depth):
 
 
 def _fx_cmd(node, cx, budget, depth):
-    _k, assigns, words, _redirs = node
+    head = _lit_text(node[2][0]) if node[2] else None
+    ov = _variant_overrides(_node_ref_names(node), cx.env, cx.funcs, head)
+    if ov is None:
+        _fx_cmd_one(node, cx, budget, depth)
+        return
+    worlds = []
+    for o in ov:
+        x = cx.clone()
+        _apply_override(x.env, x.funcs, o)
+        _fx_cmd_one(node, x, budget, depth)
+        worlds.append(x)
+    _merge_fx(cx, worlds)
+
+
+def _fx_cmd_one(node, cx, budget, depth):
+    _k, assigns, words, redirs = node
     if not words:
         for a in assigns:
             if a[0] == "assign":
                 name, vparts, plus = a[1]
-                _fx_assign(cx, name, _resolve_word(vparts, cx.env, budget), plus)
+                if name == "IFS":
+                    cx.ifs = True
+                _store(cx.env, name, _resolve_assign_value(vparts, cx.env, budget), plus)
             else:
-                _fx_unset(cx, a[1])
+                cx.env.pop(a[1], None)
         return
     fields = _call_args(words, cx.env, budget)
     i = 0
@@ -2638,8 +3117,7 @@ def _fx_cmd(node, cx, budget, depth):
     if head is None:
         # An unresolvable command word may be a cd, an assignment, a
         # function: nothing about the state is known any more.
-        cx.cwd = None
-        cx.env.clear()
+        _fx_unknown(cx)
         return
     args = fields[i + 1:]
     lit_words = words[i:] if i < len(words) else words
@@ -2648,51 +3126,50 @@ def _fx_cmd(node, cx, budget, depth):
     elif head in ("cd", "pushd"):
         targets = [a for a in args if a is None or not a.startswith("-")]
         text = targets[0] if targets else None
-        if head == "cd" and "-" not in args and not cx.uncertain:
+        if head == "cd" and "-" not in args:
             cx.cwd = _cd_cwd(cx.cwd, [{"res": t} for t in targets], True)
         else:
             cx.cwd = None
-        jc = is_jstack(text) if text is not None else True
-        cx.jcwd = cx.jcwd or jc if cx.uncertain or head != "cd" else jc
+        cx.jcwd = is_jstack(text) if text is not None else True
     elif head == "popd":
         cx.cwd = None
     elif head == "shift":
-        if len(args) > 1 or (args and args[0] is None) or cx.uncertain:
+        if len(args) > 1 or (args and args[0] is None):
             _set_positional(cx.env, None)
         else:
             _shift_positional(cx.env, args[0] if args else None)
+    elif head == "set":
+        if args and args[0] == "--":
+            _set_positional(cx.env, args[1:])
     elif head in _DECL_BUILTINS:
-        env_before = dict(cx.env)
-        _apply_decl(cx.env, lit_words, budget, cx.saved)
-        for name in set(cx.env) | set(env_before):
-            if cx.env.get(name) != env_before.get(name):
-                if name == "IFS":
-                    cx.ifs = True
-                if cx.uncertain:
-                    cx.env.pop(name, None)
-        if any(_lit_text(w) == "IFS" or (split_assignment(w) or ("",))[0] == "IFS"
-               for w in lit_words[1:]):
+        items = _decl_items(lit_words, cx.env, budget, True)
+        _apply_decl_items(cx.env, cx.frames, items)
+        if any(it[0] == "IFS" for it in items):
             cx.ifs = True
     elif head == "unset":
         for a in args:
             if a and not a.startswith("-"):
-                _fx_unset(cx, a)
+                cx.env.pop(a, None)
+                if a == "IFS":
+                    cx.ifs = True
     elif head in ("read", "mapfile", "readarray", "printf", "getopts"):
         names = set()
         _collected_assigned(node, names)
-        for name in names:
-            _fx_unset(cx, name)
         if head in ("mapfile", "readarray"):
-            _fx_unset(cx, "MAPFILE")
+            names.add("MAPFILE")
+        for name in names:
+            cx.env.pop(name, None)
+            if name == "IFS":
+                cx.ifs = True
+    elif head == "exec" and len(args) == 0:
+        cx.fd_sinks = _apply_fd_redirs(redirs, cx.fd_sinks, cx.env, budget)
     elif head in ("eval", "source", ".", "exec"):
-        cx.cwd = None
-        cx.env.clear()
-        cx.ifs = True
+        _fx_unknown(cx)
 
 
 def _static_summary(body, cache):
-    """(may change cwd or run unknown code, names of nested function
-    definitions) of a function body, cached per definition node."""
+    """(may change cwd, may run unknown code, nested function
+    definitions, called names) of a function body, cached per definition."""
     key = ("fxsummary", id(body))
     hit = cache.get(key)
     if hit is not None and hit[0] is body:
@@ -2719,18 +3196,18 @@ def _static_summary(body, cache):
 
 
 def _fx_fallback(state, fname, budget):
-    """The effects of a call cannot be tracked: forget what the call
-    (and every function it may call) can change instead of keeping
-    stale values."""
+    """The effects of a call cannot be tracked: everything the call (and
+    every function it may call) can change becomes explicitly uncertain
+    instead of keeping stale values."""
     seen, queue = set(), [fname]
     while queue:
         name = queue.pop()
-        if name in seen or name not in state.funcs:
+        body = state.funcs.get(name)
+        if name in seen or body is None or isinstance(body, _Cand):
             continue
         seen.add(name)
-        body = state.funcs[name]
         for var in _func_assigned(body, budget):
-            state.env.pop(var, None)
+            state.env[var] = _Cand((_UNC,))
             if var == "IFS":
                 state.ifs_changed = True
         cwd_unk, env_unk, defs, calls = _static_summary(body, budget.func_cache)
@@ -2738,24 +3215,25 @@ def _fx_fallback(state, fname, budget):
             state.cwd = None
             state.jcwd = True
         if env_unk:
-            state.env.clear()
+            for k in list(state.env):
+                state.env[k] = _Cand((_UNC,))
         for dname, dbody in defs:
-            state.funcs[dname] = dbody
+            state.funcs[dname] = _join_values([state.funcs.get(dname), dbody])
             queue.append(dname)
         queue.extend(calls)
 
 
 def _call_effects(state, fname, args, budget):
     """Apply the side effects of a plain call of function `fname` to
-    state: cwd, variables, function definitions (locals and the
-    caller's positional parameters are restored). Effects that cannot
-    be tracked (limits, conditional bodies, unresolvable commands)
-    leave the affected state unknown, never stale."""
+    state: cwd, variables, function definitions, persistent redirects
+    (locals and the caller's positional parameters are restored).
+    Alternatives from conditional regions are kept as candidates;
+    effects that cannot be tracked (limits, unresolvable commands) leave
+    the affected state explicitly uncertain, never stale."""
     body = state.funcs.get(fname)
     if body is None:
         return
     cx = _Fx(state)
-    cx.uncertain = False
     budget.fx_steps += 1
     try:
         if budget.fx_steps > _MAX_FX_STEPS:
@@ -2766,12 +3244,14 @@ def _call_effects(state, fname, args, budget):
         return
     state.env.clear()
     state.env.update(cx.env)
-    for name, fbody in cx.new_funcs.items():
-        state.funcs[name] = fbody
-        state.func_meta[name] = (state.ifs_changed, _node_has_unquoted_expansion(fbody))
+    for name, fbody in cx.funcs.items():
+        if state.funcs.get(name) is not fbody:
+            state.funcs[name] = fbody
+            state.func_meta[name] = (state.ifs_changed, True)
+    for name in [n for n in state.funcs if n not in cx.funcs]:
+        del state.funcs[name]
     state.cwd, state.jcwd = cx.cwd, cx.jcwd
-    if state.cwd_unsure:
-        state.cwd = None
+    state.fd_sinks = cx.fd_sinks
     if cx.ifs:
         state.ifs_changed = True
 
@@ -2897,6 +3377,7 @@ def _feed_sink(text, literal, state, records, code_depth, nest_depth, budget,
     child = state.copy()
     child.stdin_pending = None
     child.pipe_literal = literal
+    child.fd_sinks = {}
     mark = len(records)
     _walk_program(_parse_only(text, nest_depth, budget), child, records,
                   code_depth + 1, nest_depth, budget)
@@ -2905,20 +3386,54 @@ def _feed_sink(text, literal, state, records, code_depth, nest_depth, budget,
 
 
 def _group_sinks(node, state, records, code_depth, nest_depth, budget):
-    """Feed a group/subshell's literal output to its `> >(...)` redirects."""
-    sinks = [r for r in node[2] if _is_stdout_procsub(r)]
-    if not sinks:
+    """Feed a group/subshell's literal output to the output process
+    substitutions its stdout redirects reach."""
+    texts = _apply_fd_redirs(node[2], state.fd_sinks, state.env, budget).get(1, ())
+    if not texts:
         return
     prev = state.pipe_literal
     if prev is None and state.stdin_pending is not None:
         prev = _pending_literal(state.stdin_pending, budget)
-    kept = [r for r in node[2] if not _is_stdout_procsub(r)]
-    literal = _node_literal_output((node[0], node[1], kept), state.env, budget, prev,
+    inputs = [r for r in node[2] if _is_input_redirect(r)]
+    literal = _node_literal_output((node[0], node[1], inputs), state.env, budget, prev,
                                    state.funcs)
     text = "(group)"
-    for r in sinks:
-        _feed_sink(r[1][0][2], literal, state, records, code_depth, nest_depth,
+    for t in dict.fromkeys(texts):
+        _feed_sink(t, literal, state, records, code_depth, nest_depth,
                    budget, text, text)
+
+
+def _is_input_redirect(redir):
+    op, target, _fused = redir
+    fd, base = _redir_split(op)
+    return target is not None and base in ("<", "<<<") and fd in ("", "0")
+
+
+def _apply_fd_redirs(redirs, fdmap, env, budget):
+    """Output-procsub programs each fd reaches after applying redirects
+    in order (`3> >(sh) >&3` makes fd 1 reach the sink)."""
+    m = dict(fdmap)
+    for op, target, _fused in redirs:
+        if target is None:
+            continue
+        fd, base = _redir_split(op)
+        if base in (">", ">>", ">|", "&>", "&>>"):
+            n = int(fd) if fd else 1
+            fds = (1, 2) if base.startswith("&") else (n,)
+            if len(target) == 1 and target[0][0] == "procsub" and target[0][1] == ">":
+                for k in fds:
+                    m[k] = (target[0][2],)
+            else:
+                for k in fds:
+                    m.pop(k, None)
+        elif base == ">&":
+            n = int(fd) if fd else 1
+            tv = _resolve_word(target, env, budget)
+            if tv is not None and tv.isdigit() and int(tv) in m:
+                m[n] = m[int(tv)]
+            else:
+                m.pop(n, None)
+    return m
 
 
 def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
@@ -2972,13 +3487,16 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
             state.funcs[node[1]] = node[2]
             state.func_meta[node[1]] = (
                 state.ifs_changed, _node_has_unquoted_expansion(node[2]))
-        _walk_node(node[2], state.copy(), records, code_depth, nest_depth, budget)
-    elif kind == "cond":
-        # An alternative branch (`||`, else/elif, case clause) follows:
-        # which cd ran, and so the cwd, is no longer certain.
-        if len(node) > 1:
-            state.cwd = None
-            state.cwd_unsure = True
+        fchild = state.copy()
+        fchild.in_func = True
+        _walk_node(node[2], fchild, records, code_depth, nest_depth, budget)
+    elif kind == "branch":
+        _flow_branch(node, state, _WalkOps(records, code_depth, nest_depth, budget))
+    elif kind == "andor":
+        _flow_andor(node, state, _WalkOps(records, code_depth, nest_depth, budget))
+    elif kind == "loop":
+        _flow_loop(node, state, _WalkOps(records, code_depth, nest_depth, budget),
+                   budget, lambda: _collected_assigned(node[3], set()))
     elif kind == "forvar":
         name = _lit_text(node[1])
         if name:
@@ -2988,6 +3506,295 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
     elif kind == "datawords":
         for w in node[1]:
             _recurse_parts(w, state, records, code_depth, nest_depth, budget)
+
+
+
+# ---- conditional regions: bounded worlds over one shared state model ----
+
+_MAX_WORLDS = 4
+_MAX_LOOP_WALKS = 48
+
+
+def _parts_names(parts, out):
+    for p in parts:
+        if p[0] == "var":
+            out.add(p[1])
+        elif p[0] == "exp":
+            m = _POSITIONAL_RE.match(p[1])
+            if m:
+                out.add(m.group(1) or m.group(2))
+
+
+def _node_ref_names(node):
+    """Variable names a simple command's words, assignments and redirect
+    targets expand."""
+    out = set()
+    _kind, assignments, words, redirs = node
+    for a in assignments:
+        if a[0] == "assign":
+            _parts_names(a[1][1], out)
+        else:
+            for elem in a[2]:
+                _parts_names(elem, out)
+    for w in words:
+        _parts_names(w, out)
+    for _op, target, _fused in redirs:
+        if target is not None:
+            _parts_names(target, out)
+    return out
+
+
+def _variant_overrides(names, env, funcs, head=None):
+    """Single-valued variants of the multi-valued names a command uses:
+    a list of {("v", name)|("f", name): value} overrides (at most
+    _MAX_VARIANTS; beyond that the later names become uncertain), or None
+    if every referenced value is definite."""
+    multi = [(("v", n), env[n]) for n in sorted(names)
+             if isinstance(env.get(n), _Cand)]
+    if head is not None and isinstance(funcs.get(head), _Cand):
+        multi.append((("f", head), funcs[head]))
+    if not multi:
+        return None
+    combos = [{}]
+    for key, cand in multi:
+        alts = tuple(cand)
+        if len(combos) * len(alts) > _MAX_VARIANTS:
+            alts = (_UNC,)
+        combos = [{**c, key: a} for c in combos for a in alts]
+    return combos
+
+
+def _apply_override(env, funcs, override):
+    for (kind, name), val in override.items():
+        if kind == "v":
+            val = _collapse(val)
+            if val is None:
+                env.pop(name, None)
+            else:
+                env[name] = val
+        else:
+            if val is None or val is _UNC:
+                funcs.pop(name, None)
+            else:
+                funcs[name] = val
+
+
+def _join_cwd(cwds):
+    val = _join_values(cwds)
+    if val is _UNC:
+        return None
+    if isinstance(val, _Cand):
+        if _UNC in val or len(val) > _MAX_ALTS:
+            return None
+        return val
+    return val
+
+
+def _merge_states(base, worlds):
+    """Join alternative worlds (copies derived from base's current state)
+    into base, in place."""
+    envs = [w.env for w in worlds]
+    new = _join_envs(base.env, envs)
+    base.env.clear()
+    base.env.update(new)
+    newf = _join_funcs(base.funcs, [w.funcs for w in worlds])
+    base.funcs.clear()
+    base.funcs.update(newf)
+    for w in worlds:
+        base.func_meta.update(w.func_meta)
+    base.cwd = _join_cwd([w.cwd for w in worlds])
+    base.jcwd = base.jcwd or any(w.jcwd for w in worlds)
+    base.ifs_changed = base.ifs_changed or any(w.ifs_changed for w in worlds)
+    sinks = {}
+    for w in worlds:
+        for fd, texts in w.fd_sinks.items():
+            sinks[fd] = tuple(dict.fromkeys(sinks.get(fd, ()) + tuple(texts)))
+    base.fd_sinks = sinks
+
+
+class _WalkOps:
+    """World operations for the top-level walk (worlds are _State copies)."""
+
+    def __init__(self, records, code_depth, nest_depth, budget):
+        self.records, self.code_depth = records, code_depth
+        self.nest_depth, self.budget = nest_depth, budget
+
+    def copy(self, w):
+        return w.copy()
+
+    def run(self, items, w):
+        _walk_program(items, w, self.records, self.code_depth, self.nest_depth,
+                      self.budget)
+
+    def same(self, a, b):
+        return a.env == b.env and a.cwd == b.cwd and a.jcwd == b.jcwd \
+            and a.ifs_changed == b.ifs_changed and a.fd_sinks == b.fd_sinks \
+            and a.funcs.keys() == b.funcs.keys() \
+            and all(a.funcs[k] is b.funcs[k] for k in a.funcs)
+
+    def merge(self, base, worlds):
+        _merge_states(base, worlds)
+
+    def fold(self, worlds):
+        w = worlds[0].copy()
+        _merge_states(w, worlds)
+        return w
+
+    def known_funcs(self, w):
+        return w.funcs
+
+    def loop_words(self, w, words):
+        return _loop_word_values(words, w.env, self.budget)
+
+    def set_var(self, w, name, val):
+        _store(w.env, name, val, False)
+
+    def forget(self, w, names):
+        for n in names:
+            w.env[n] = _Cand((_UNC,))
+
+
+def _loop_word_values(words, env, budget):
+    """(values, certainly non-empty) of a for loop's word list; values
+    None when any word cannot be resolved."""
+    if words is None:
+        return None, False
+    vals, certain = [], bool(words)
+    for w in words:
+        lit = _lit_text(w)
+        if lit is not None and not any(c in lit for c in "*?[{~"):
+            vals.append(lit)
+            continue
+        certain = False
+        val = _resolve_word(w, env, budget)
+        if val is None:
+            return None, False
+        vals.extend(val.split())
+    return vals, certain
+
+
+def _dedupe_worlds(ws, ops):
+    out = []
+    for w in ws:
+        if not any(ops.same(w, o) for o in out):
+            out.append(w)
+    return out
+
+
+def _cap_worlds(ws, ops):
+    ws = _dedupe_worlds(ws, ops)
+    if len(ws) > _MAX_WORLDS:
+        return [ops.fold(ws)]
+    return ws
+
+
+def _cannot_fail(items):
+    """Items that always succeed: plain assignments and definitions."""
+    for it in items:
+        if isinstance(it, tuple) and it and it[0] == "func":
+            continue
+        if isinstance(it, tuple) and len(it) == 4 and it[0] == "cmd" \
+                and not it[2] and not it[3] and it[1]:
+            continue
+        return False
+    return bool(items)
+
+
+_EFFECT_HEADS = ("cd", "pushd", "popd", "source", ".", "eval", "read", "mapfile",
+                 "readarray", "exec")
+
+
+def _may_fail_with_effect(items, known):
+    stack = list(items)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, tuple) and len(cur) == 4 and cur[0] == "cmd" and cur[2]:
+            head = _lit_text(cur[2][0])
+            if head is None or head in _EFFECT_HEADS or head in known:
+                return True
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _outcomes_items(items, w0, ops, left=False):
+    """(success worlds, failure worlds) of running an and-or operand
+    from world w0, which is not modified."""
+    if len(items) == 1 and isinstance(items[0], tuple) and items[0][0] == "andor":
+        return _outcomes(items[0], w0, ops)
+    w = ops.copy(w0)
+    ops.run(items, w)
+    if _cannot_fail(items):
+        return [w], []
+    fails = [w]
+    # A failing left operand may have changed nothing (a failed `cd`).
+    if left and _may_fail_with_effect(items, ops.known_funcs(w0)):
+        fails.append(ops.copy(w0))
+    return [w], fails
+
+
+def _outcomes(node, w0, ops):
+    _k, op, left, right = node
+    sl, fl = _outcomes_items(left, w0, ops, True)
+    sl, fl = _cap_worlds(sl, ops), _cap_worlds(fl, ops)
+    succ, fail = [], []
+    if op == "&&":
+        fail.extend(fl)
+        for w in sl:
+            s2, f2 = _outcomes_items(right, w, ops)
+            succ.extend(s2)
+            fail.extend(f2)
+    else:
+        succ.extend(sl)
+        for w in fl:
+            s2, f2 = _outcomes_items(right, w, ops)
+            succ.extend(s2)
+            fail.extend(f2)
+    return _cap_worlds(succ, ops), _cap_worlds(fail, ops)
+
+
+def _flow_andor(node, base, ops):
+    succ, fail = _outcomes(node, base, ops)
+    ops.merge(base, _cap_worlds(succ + fail, ops))
+
+
+def _flow_branch(node, base, ops):
+    worlds = []
+    for items in node[1]:
+        w = ops.copy(base)
+        ops.run(items, w)
+        worlds.append(w)
+    ops.merge(base, _cap_worlds(worlds, ops))
+
+
+def _flow_loop(node, base, ops, budget, body_names):
+    """A loop: zero iterations (unless the word list is certainly
+    non-empty), one, two; work beyond the loop budget leaves what the
+    body assigns uncertain instead."""
+    _k, var, words, body = node
+    vals, certain = (None, False)
+    if var is not None:
+        vals, certain = ops.loop_words(base, words)
+        name = _lit_text(var)
+    else:
+        name = None
+    worlds = [] if certain else [ops.copy(base)]
+    w = ops.copy(base)
+    total = 2 if vals is None else min(len(vals), 2)
+    total = max(total, 1)
+    for i in range(total):
+        if i > 0:
+            budget.loop_walks += 1
+            if budget.loop_walks > _MAX_LOOP_WALKS:
+                ops.forget(w, body_names())
+                break
+        if name:
+            ops.set_var(w, name, vals[i] if vals and i < len(vals) else None)
+        ops.run(body, w)
+        worlds.append(ops.copy(w))
+    if vals is not None and len(vals) > total:
+        ops.forget(worlds[-1], set(body_names()) | ({name} if name else set()))
+    ops.merge(base, _cap_worlds(worlds, ops))
 
 
 def _entry(raw, res, kind, parts=None):
@@ -3158,19 +3965,33 @@ _UNRESOLVED = object()
 def _apply_value(sp, state, budget=None, val=_UNRESOLVED):
     name, vparts, plus = sp
     if val is _UNRESOLVED:
-        val = _resolve_word(vparts, state.env, budget)
-    if plus:
-        if val is not None and name in state.env:
-            state.env[name] = state.env[name] + val
-        else:
-            state.env.pop(name, None)
-    elif val is not None:
-        state.env[name] = val
-    else:
-        state.env.pop(name, None)
+        val = _resolve_assign_value(vparts, state.env, budget)
+    _store(state.env, name, val, plus)
 
 
 def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
+    """Walk one simple command. A command that uses a variable (or calls
+    a function) with several possible values is walked once per
+    candidate, so each one is checked; the resulting states are joined."""
+    if budget is None:
+        budget = _Budget()
+    head = _lit_text(node[2][0]) if node[2] else None
+    overrides = _variant_overrides(_node_ref_names(node), state.env, state.funcs, head)
+    if overrides is None:
+        _walk_simple_one(node, state, records, code_depth, nest_depth, budget)
+        return
+    worlds = []
+    for ov in overrides:
+        w = state.copy()
+        _apply_override(w.env, w.funcs, ov)
+        _walk_simple_one(node, w, records, code_depth, nest_depth, budget)
+        worlds.append(w)
+    state.stdin_pending = worlds[0].stdin_pending
+    state.pipe_literal = worlds[0].pipe_literal
+    _merge_states(state, worlds)
+
+
+def _walk_simple_one(node, state, records, code_depth, nest_depth, budget=None):
     if budget is None:
         budget = _Budget()
     _, assignments, words, redirs = node
@@ -3193,8 +4014,9 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         if a[0] == "assign":
             name, vparts, plus = a[1]
             raw = f"{name}{'+' if plus else ''}={_raw_word(vparts)}"
-            val = _resolve_word(vparts, state.env, budget)
-            res = f"{name}{'+' if plus else ''}={val}" if val is not None else None
+            val = _resolve_assign_value(vparts, state.env, budget)
+            res = f"{name}{'+' if plus else ''}={val}" \
+                if val is not None and _plain_value(val) else None
             entries.append(_entry(raw, res, "assign", vparts))
             assign_info.append(a[1])
             assign_vals.append(val)
@@ -3465,11 +4287,15 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 state.stdin_pending = None
                 known = True
             elif state.pipe_literal is not None:
-                literal = None if state.pipe_literal is _OUT_UNRESOLVED \
-                    else state.pipe_literal
+                literal = state.pipe_literal
                 known = True
             else:
                 literal, known = None, False
+            if isinstance(literal, _UncText):
+                # Some alternative of the stdin is uncertain: the known
+                # text is still checked, the command is also flagged.
+                unres = True
+                literal = str(literal) or None
             repl = _xargs_replace_str(texts_all, xargs_idx + 1, eff_idx)
             if known and literal is not None:
                 state.pipe_literal = None
@@ -3529,7 +4355,12 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         for sp, val in zip(assign_info, assign_vals):
             if sp is not None:
                 _apply_value(sp, state, budget, val=val)
-    elif eff is not None and eff_base in ("export", "local", "declare", "typeset", "readonly"):
+    elif eff is not None and eff_base == "set":
+        set_args = [e for e in aw[eff_idx + 1:] if e["kind"] == "word"]
+        if set_args and set_args[0]["res"] == "--":
+            _set_positional(state.env, [e["res"] for e in set_args[1:]])
+    elif eff is not None and eff_base in ("export", "local", "declare", "typeset", "readonly") \
+            and (eff_base != "local" or state.in_func):
         for e in aw[eff_idx + 1:]:
             if e["kind"] != "word" or e["raw"].startswith(("-", "+")):
                 continue
@@ -3580,6 +4411,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 unres = True
             else:
                 fchild = state.copy()
+                fchild.in_func = True
                 fchild.stdin_pending = call_pending
                 fchild.pipe_literal = state.pipe_literal
                 _set_positional(fchild.env, call_args)
@@ -3594,42 +4426,33 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         cd_args = [e for e in aw[eff_idx + 1:]
                    if e["kind"] == "word" and not e["raw"].startswith("-")]
         state.jcwd = is_jstack(_emit_text(cd_args[0])) if cd_args else False
-        state.cwd = None if state.cwd_unsure \
-            else _cd_cwd(state.cwd, cd_args, eff_base == "cd")
+        state.cwd = _cd_cwd(state.cwd, cd_args, eff_base == "cd")
     if pending_call is not None:
         # A plain call's cwd, variable and function changes reach the
         # caller (pipeline elements and subshells run on state copies).
         _call_effects(state, pending_call, call_args, budget)
 
-    # Output process substitutions are code sinks: `cmd > >(sh)` and
-    # `... | tee >(sh)` feed the command's/the stream's literal stdout
-    # to the substitution's program.
-    sink_texts = []
-    for r in redirs:
-        if _is_stdout_procsub(r):
-            sink_texts.append((r[1][0][2], "redir"))
+    # Output process substitutions are code sinks: a stdout that reaches
+    # `>(sh)` (directly, through fd duplication, a persistent `exec`, or
+    # `tee >(sh)`) feeds the command's literal output to that program.
+    fdmap = _apply_fd_redirs(redirs, state.fd_sinks, state.env, budget)
+    if len(aw) == 1 and os.path.basename(aw_texts[0]) == "exec":
+        state.fd_sinks = fdmap
+        fdmap = {}
+    sink_texts = list(fdmap.get(1, ()))
     if eff is not None and eff_base == "tee":
         for w in words:
             parts = [q for q in w if q != ("lit", "")]
             if len(parts) == 1 and parts[0][0] == "procsub" and parts[0][1] == ">":
-                sink_texts.append((parts[0][2], "tee"))
+                sink_texts.append(parts[0][2])
     if sink_texts:
         stdin_lit = state.pipe_literal
         if stdin_lit is None and state.stdin_pending is not None:
             stdin_lit = _pending_literal(state.stdin_pending, budget)
-        kept = [r for r in redirs if not _is_stdout_procsub(r)]
-        if eff_base == "tee":
-            div, over, lit = _redir_io(kept, state.env, budget, state.funcs, 0, 0)
-            sink_lit = None if div else (lit if over else stdin_lit)
-            if any(kind == "redir" for _t, kind in sink_texts):
-                sink_lit = _node_literal_output(
-                    ("cmd", assignments, words, kept), state.env, budget, stdin_lit,
-                    state.funcs)
-        else:
-            sink_lit = _node_literal_output(
-                ("cmd", assignments, words, kept), state.env, budget, stdin_lit,
-                state.funcs)
-        for text, _kind in sink_texts:
+        inputs = [r for r in redirs if _is_input_redirect(r)]
+        sink_lit = _node_literal_output(("cmd", assignments, words, inputs), state.env,
+                                        budget, stdin_lit, state.funcs)
+        for text in dict.fromkeys(sink_texts):
             _feed_sink(text, sink_lit, state, records, code_depth, nest_depth, budget,
                        raw_text, res_text)
 

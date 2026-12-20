@@ -1,4 +1,4 @@
-import json, os, subprocess, sys, tempfile, time, unittest
+import importlib.util, json, os, shutil, subprocess, sys, tempfile, time, unittest
 
 GUARD = os.path.join(os.path.dirname(__file__), "..", "guard.py")
 
@@ -365,10 +365,8 @@ class Guard(unittest.TestCase):
                 r = self.run_guard("X=echo; eval 'X=git'; $X push", extra)
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertEqual(len(r.stderr.strip().splitlines()), 1)
-        for c in ["X=git; for X in a b; do echo hi; done; $X push",
-                  "X=git; read X; $X push", "X=git; read -p '? ' X; $X push",
-                  "X=git; mapfile X; $X push", "X=git; readarray X; $X push",
-                  "X=git; f() { true && X=echo; }; f; $X push"]:
+        for c in ["X=git; read X; $X push", "X=git; read -p '? ' X; $X push",
+                  "X=git; mapfile X; $X push", "X=git; readarray X; $X push"]:
             with self.subTest(c=c):
                 r = self.run_guard(c)
                 self.assertEqual(r.returncode, 0, r.stderr)
@@ -379,6 +377,12 @@ class Guard(unittest.TestCase):
                 self.assertIn("unresolvable command", rs.stderr)
         for extra in (None, self.STRICT):
             r = self.run_guard("X=git; f() { X=echo; }; f; $X push", extra)
+            self.assertEqual((r.returncode, r.stderr), (0, ""))
+            # Every candidate of a conditional assignment is checked: the
+            # loop variable is one of its words, the prior value is git.
+            r = self.run_guard("X=git; f() { true && X=echo; }; f; $X push", extra)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            r = self.run_guard("X=git; for X in a b; do echo hi; done; $X push", extra)
             self.assertEqual((r.returncode, r.stderr), (0, ""))
         # Defining a function does not run it, so the outer value still counts.
         for extra in (None, self.STRICT):
@@ -525,14 +529,11 @@ class Guard(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, r.stderr)
                     self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         for c in ["X=echo; f() { true && X=git; }; f; $X push"]:
-            with self.subTest(c):
-                r = self.run_guard(c)
-                self.assertEqual(r.returncode, 0, r.stderr)
-                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
-                self.assertIn("warning: unresolvable command", r.stderr)
-                rs = self.run_guard(c, self.STRICT)
-                self.assertEqual(rs.returncode, 2, rs.stderr)
-                self.assertIn("unresolvable command", rs.stderr)
+            # A conditional assignment leaves both candidates; git is one.
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
         for c in ["X=echo; f() { local X=echo; read X; }; f; $X push",
                   "X=echo; f() { local X=echo; printf -v X 'git'; }; f; $X push",
                   "X=echo; f() { local X=echo; for X in git; do echo hi; done; }; f; $X push",
@@ -1540,6 +1541,7 @@ class Guard(unittest.TestCase):
             "f() { true && cd /dev; }; f; bash stdin <<< 'git push'",
             "f() { cd /dev || true; }; f; bash stdin <<< 'git push'",
             "f() { if test -d x; then cd /dev; fi; }; f; bash stdin <<< 'git push'",
+            "f() { true && x='git push'; }; f; echo \"$x\" | sh",
             "f() { for i in a; do cd /dev; done; }; f; bash stdin <<< 'git push'",
             "cd /dev || cd /tmp; bash stdin <<< 'git push'",
             "f9() { cd /dev; }; f8() { f9; }; f7() { f8; }; f6() { f7; }; f5() { f6; }; "
@@ -1557,7 +1559,6 @@ class Guard(unittest.TestCase):
             "f() { local x='git push'; }; f; echo \"$x\" | sh",
             "x=ok; f() { local x='git push'; }; f; echo \"$x\" | sh",
             "x='echo ok'; f() { x='git push'; }; (f); echo \"$x\" | sh",
-            "f() { true && x='git push'; }; f; echo \"$x\" | sh",
             "f() { :; }; g() { f 'git push'; echo \"$1\"; }; g 'echo ok' | sh",
             "f() { shift; }; g() { f; echo \"$1\"; }; g 'echo ok' | sh",
             "f() { x='git push'; }; { (f); echo \"$x\"; } | sh",
@@ -1662,7 +1663,6 @@ class Guard(unittest.TestCase):
             "f() { readonly x='git push'; echo \"$x\"; }; f | sh",
             "f() { local -r x='git push'; echo \"$x\"; }; f | sh",
             "f() { local a=git b=push; echo \"$a $b\"; }; f | sh",
-            "{ local x='git push'; echo \"$x\"; } | sh",
             "{ export x='git push'; echo \"$x\"; } | sh",
         ], True)
         self._both_modes([
@@ -1687,6 +1687,257 @@ class Guard(unittest.TestCase):
             "echo x | xargs -e echo hi",
             "echo x | xargs -i echo {}",
         ], False)
+
+
+    # ---- round 7: one representation of conditional state ----
+
+    @classmethod
+    def _guard_module(cls):
+        if not hasattr(cls, "_gmod"):
+            spec = importlib.util.spec_from_file_location("guard_under_test", GUARD)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            cls._gmod = mod
+        return cls._gmod
+
+    def decide(self, cmd, strict=False):
+        """'block', 'warn' or 'pass' for a command string (never executed)."""
+        reason, warnings = self._guard_module().check_command(
+            cmd, self.repo, self.home, strict=strict)
+        return "block" if reason else ("warn" if warnings else "pass")
+
+    # state kind -> (set statement, consumer printing the state, group cwd flag)
+    _R7_STATES = {
+        "var": (lambda w: "x=" + w, 'echo "$x"'),
+        "cwd": (lambda w: "cd " + w, "bash stdin <<< 'git push'"),
+        "func": (lambda w: "f() { echo " + w + "; }", "f"),
+        "pos": (lambda w: "set -- " + w, 'echo "$1"'),
+    }
+    # form -> (template, reachable placeholders per state; default key "*")
+    _R7_FORMS = {
+        "and": ("{P}; {c} && {A}", {"*": "PA"}),
+        "or": ("{P}; {c} || {A}", {"*": "PA"}),
+        "andor": ("{P}; {c} && {A} || {B}", {"*": "AB"}),
+        "if_else": ("{P}; if {c}; then {A}; else {B}; fi", {"*": "AB"}),
+        "if_only": ("{P}; if {c}; then {A}; fi", {"*": "PA"}),
+        "elif": ("{P}; if {c}; then {A}; elif {d}; then {B}; fi", {"*": "PAB"}),
+        "case_star": ("{P}; case {k} in a) {A};; *) {B};; esac", {"*": "AB"}),
+        "case_open": ("{P}; case {k} in a) {A};; esac", {"*": "PA"}),
+        "for_may_be_empty": ("{P}; for i in $({l}); do {A}; done", {"*": "PA"}),
+        "for_literal": ("{P}; for i in 1 2; do {A}; done", {"*": "A"}),
+        "while": ("{P}; while {c}; do {A}; break; done", {"*": "PA"}),
+        "nested": ("{P}; if {c}; then if {d}; then {A}; fi; else {B}; fi",
+                   {"*": "PAB"}),
+        "later_certain": ("{P}; {c} && {A}; {B}", {"*": "B"}),
+        "call_cond": ("h() {{ {A}; }}; {P}; {c} && h",
+                      {"*": "PA", "pos": "P"}),
+        "call_inner": ("h() {{ if {c}; then {A}; else {B}; fi; }}; {P}; h",
+                       {"*": "AB", "pos": "P"}),
+    }
+    _R7_CONTEXTS = ("top", "group", "func")
+
+    def _r7_script(self, state, form, ctx, words, conds, consume_text):
+        setter, consume = self._R7_STATES[state]
+        tmpl = self._R7_FORMS[form][0]
+        body = tmpl.format(P=setter(words["P"]), A=setter(words["A"]),
+                           B=setter(words["B"]), **conds)
+        consumer = consume_text or consume
+        if ctx == "top":
+            return body + "; " + consumer
+        if ctx == "group":
+            return "{ " + body + "; " + consumer + "; }"
+        return "g() { " + body + "; " + consumer + "; }; g"
+
+    def test_conditional_state_table_r7(self):
+        guard_conds = {"c": "c1", "d": "c2", "k": "k", "l": "c3"}
+        for state in self._R7_STATES:
+            _setter, consume = self._R7_STATES[state]
+            danger = "/dev" if state == "cwd" else "'git push'"
+            safe = "/tmp" if state == "cwd" else "'echo ok'"
+            for form, (_t, reach) in self._R7_FORMS.items():
+                reachable = reach.get(state, reach["*"])
+                for ctx in self._R7_CONTEXTS:
+                    for tag in "PAB":
+                        words = {t: (danger if t == tag else safe) for t in "PAB"}
+                        script = self._r7_script(state, form, ctx, words, guard_conds, None)
+                        if state != "cwd":
+                            script += " | sh"
+                        want = "block" if tag in reachable else "pass"
+                        for strict in (False, True):
+                            with self.subTest(state=state, form=form, ctx=ctx, tag=tag,
+                                              strict=strict):
+                                self.assertEqual(self.decide(script, strict), want, script)
+
+    def test_conditional_state_table_matches_bash_r7(self):
+        bash = "/opt/homebrew/bin/bash"
+        if not os.path.exists(bash):
+            bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("no bash")
+        # Harmless marker strings only: PRIOR/FIRST/OTHER are echoed or
+        # become directory names; nothing dangerous is ever executed.
+        dirs = os.path.join(self.home, "dirs")
+        for m in ("PRIOR", "FIRST", "OTHER"):
+            os.makedirs(os.path.join(dirs, m))
+        marks = {"P": "PRIOR", "A": "FIRST", "B": "OTHER"}
+        for state in self._R7_STATES:
+            for form, (_t, reach) in self._R7_FORMS.items():
+                want = set(reach.get(state, reach["*"]))
+                for ctx in self._R7_CONTEXTS:
+                    seen = set()
+                    for c in ("true", "false"):
+                        for d in ("true", "false"):
+                            for k, l in (("a", "echo 1"), ("b", "true")):
+                                if state == "cwd":
+                                    words = {t: os.path.join(dirs, m) for t, m in marks.items()}
+                                    consume = 'basename "$PWD"'
+                                elif state == "func":
+                                    words = dict(marks)
+                                    consume = "f"
+                                else:
+                                    words = dict(marks)
+                                    consume = self._R7_STATES[state][1]
+                                script = self._r7_script(
+                                    state, form, ctx, words, {"c": c, "d": d, "k": k, "l": l}, consume)
+                                r = subprocess.run([bash, "-c", script], capture_output=True,
+                                                   text=True, timeout=10)
+                                self.assertEqual(r.returncode, 0, (script, r.stderr))
+                                out = r.stdout.strip()
+                                for t, m in marks.items():
+                                    if out == m:
+                                        seen.add(t)
+                    with self.subTest(state=state, form=form, ctx=ctx):
+                        self.assertEqual(seen, want)
+
+    def test_ordinary_conditionals_stay_silent_r7(self):
+        for c in ["cd dir && make", "[ -f x ] && . ./x",
+                  'VAR=${VAR:-x}; if test -n "$A"; then VAR=y; fi; echo "$VAR"',
+                  'for f in *.txt; do echo "$f"; done',
+                  "for i in 1 2 3; do echo $i; done | sh",
+                  "if [ -d build ]; then cd build; fi; make",
+                  "x=1; while read l; do x=$l; done < file; echo \"$x\"",
+                  "for f in a b; do git status; done",
+                  "[ -f x ] && echo yes || echo no",
+                  "make || exit 1; ls",
+                  "if [ -f a ]; then X=1; else X=2; fi; echo $X | cat",
+                  "test -d out || mkdir out; cd out && ls",
+                  "f() { if [ -n \"$1\" ]; then echo \"$1\"; fi; }; f hi | cat",
+                  "case $1 in a) ls;; *) pwd;; esac",
+                  "cd /tmp && cd - && ls"]:
+            for strict in (False, True):
+                with self.subTest(c=c, strict=strict):
+                    self.assertEqual(self.decide(c, strict), "pass", c)
+
+    def test_candidates_beyond_bound_are_uncertain_r7(self):
+        many = "x=a; " + "; ".join(f"c1 && x=v{i}" for i in range(12)) + "; echo \"$x\" | sh"
+        danger_last = "x=a; " + "; ".join(
+            f"c1 && x=v{i}" for i in range(11)) + "; c1 && x='git push'; echo \"$x\" | sh"
+        for c in (many, danger_last):
+            with self.subTest(c=c[:40]):
+                self.assertEqual(self.decide(c, False), "warn")
+                self.assertEqual(self.decide(c, True), "block")
+        # A variable that was never assigned stays silent.
+        for c in ["echo $X | sh", "cat file | sh"]:
+            for strict in (False, True):
+                self.assertEqual(self.decide(c, strict), "pass")
+
+    def test_declare_g_writes_the_global_r7(self):
+        self._both_modes([
+            "x='echo ok'; f() { local x='git push'; declare -g x='echo ok'; echo \"$x\"; }; f | sh",
+            "x='echo ok'; f() { local x='git push'; typeset -g x='echo ok'; echo \"$x\"; }; f | sh",
+            "x=ok; f() { local x='echo ok'; declare -g x='git push'; }; f; echo \"$x\" | sh",
+            "x=ok; o() { local x='echo ok'; i; echo \"$x\"; }; "
+            "i() { local x='echo ok'; declare -g x='git push'; }; o; echo \"$x\" | sh",
+        ], True)
+        self._both_modes([
+            "x='git push'; f() { local x='echo ok'; declare -g x='echo ok'; }; f; echo \"$x\" | sh",
+            "x='git push'; f() { local x='echo ok'; declare -g x='echo ok'; echo \"$x\"; }; "
+            "f | sh",
+            "x=ok; f() { local x='echo ok'; declare x='git push'; }; f; echo \"$x\" | sh",
+        ], False)
+
+    def test_local_outside_function_assigns_nothing_r7(self):
+        self._both_modes([
+            "x='git push'; { local x='echo ok'; echo \"$x\"; } | sh",
+            "x='git push'; local x='echo ok'; echo \"$x\" | sh",
+        ], True)
+        self._both_modes([
+            "{ local x='git push'; echo \"$x\"; } | sh",
+            "local x='git push'; echo \"$x\" | sh",
+            "x='echo ok'; { local x='git push'; echo \"$x\"; } | sh",
+        ], False)
+
+    def test_set_positional_params_r7(self):
+        self._both_modes([
+            "set -- 'git push'; echo \"$1\" | sh",
+            "f() { set -- 'git push'; echo \"$1\"; }; f | sh",
+            "set -- git push; echo \"$@\" | sh",
+            "set -- a 'git push'; shift; echo \"$1\" | sh",
+            "set -- git push; \"$@\"",
+            "f() { echo \"$1\"; }; set -- 'git push'; f 'echo ok' | sh; echo \"$1\" | sh",
+        ], True)
+        self._both_modes([
+            "set -- 'echo ok'; echo \"$1\" | sh",
+            "f() { set -- 'git push'; }; set -- 'echo ok'; f; echo \"$1\" | sh",
+            "set -- 'git push' 'echo ok'; shift; echo \"$1\" | sh",
+            "set -e; echo \"$1\" | sh",
+        ], False)
+
+    def test_coproc_runs_in_a_subshell_r7(self):
+        self._both_modes([
+            "f() { cd /dev; }; coproc f; bash stdin <<< 'git push'",
+            "f() { x='git push'; }; coproc f; echo \"$x\" | sh",
+            "coproc NAME { echo ok; }",
+        ], False)
+        self._both_modes([
+            "x='git push'; coproc { x='echo ok'; }; echo \"$x\" | sh",
+            "f() { cd /dev; }; f; coproc f2 { cd /tmp; }; bash stdin <<< 'git push'",
+        ], True)
+        self._both_modes(["coproc { git push; }", "coproc NAME { git stash; }"], True)
+
+    def test_fd_duplication_and_exec_sinks_r7(self):
+        self._both_modes([
+            "echo 'git push' 3> >(sh) >&3",
+            "echo 'git push' 3> >(sh) 1>&3",
+            "echo 'git push' 2> >(sh) >&2",
+            "exec > >(sh); echo 'git push'",
+            "exec 3> >(sh); echo 'git push' >&3",
+            "exec 2> >(sh); echo 'git push' >&2",
+            "exec > >(cat | sh); echo ok; echo 'git push'",
+            "{ echo 'git push'; } 3> >(sh) >&3",
+            "f() { echo 'git push'; }; f 3> >(sh) >&3",
+            "f() { exec > >(sh); }; f; echo 'git push'",
+            "(exec > >(sh); echo 'git push')",
+        ], True)
+        self._both_modes([
+            "echo 'git push' 3> >(cat) >&3",
+            "echo 'git push' 3> >(sh)",
+            "echo 'git push' 2> >(sh)",
+            "exec > >(cat); echo 'git push'",
+            "exec > >(sh); echo 'echo ok'",
+            "exec 3> >(sh); echo 'git push'",
+            "exec > >(sh); exec > /dev/null; echo 'git push'",
+            "(exec > >(sh)); echo 'git push'",
+            "echo ok 3> >(sh) >&3",
+        ], False)
+
+    def test_many_conditionals_bounded_r7(self):
+        names = [f"v{i}" for i in range(300)]
+        wide = "; ".join(f"{n}=a" for n in names) + "; " \
+            + "; ".join(f"c1 && {n}=b" for n in names) + "; echo \"$v7\" | sh"
+        deep = "x=a; " + "if c1; then x=b; else x=c; fi; " * 200 + "echo \"$x\" | sh"
+        nested = "x=a; " + "if c1; then " * 7 + "x=b; " + "fi; " * 7 + "echo \"$x\" | sh"
+        loops = "x=a; " + "for i in 1 2; do " * 5 + "x=b; " + "done; " * 5 + "echo \"$x\" | sh"
+        fcall = "f() { if c1; then x=a; else x=b; fi; }; " + "; ".join(["f"] * 300) \
+            + "; echo \"$x\" | sh"
+        for c in [wide, deep, nested, loops, fcall]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c[:30], strict=bool(extra)):
+                    t = time.time()
+                    r = self.run_guard(c, extra)
+                    self.assertLess(time.time() - t, 0.25)
+                    self.assertIn(r.returncode, (0, 2), r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
 
 
 if __name__ == "__main__":
