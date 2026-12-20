@@ -648,6 +648,19 @@ class TestNoLeaks(CockpitCase):
         blob = json.dumps(snap).lower()
         self.assertNotIn('"sandboxed": true', blob)
 
+    def test_no_future_version_promises_in_snapshot_or_html(self):
+        # 2.0.0 ships what earlier drafts deferred: user-facing text must
+        # not promise that a feature "arrives in v2" or "comes first in v2".
+        snap = self._leak_snapshot()
+        blob = json.dumps(snap)
+        self.assertNotIn("in v2", blob)
+        self.assertNotIn("cockpit v2", blob)
+        self.assertIn("Not observed", snap["runs"][0]["context_observed_note"])
+        html = cockpit.render_html(snap)
+        self.assertNotIn("in v2", html)
+        self.assertNotIn("come first in v2", html)
+        self.assertNotIn("in v1", html)
+
 
 class TestCadence(CockpitCase):
     def test_git_and_quota_cache_cadence_with_fake_clock(self):

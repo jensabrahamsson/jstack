@@ -430,7 +430,7 @@ proof, and the cockpit can never move a task — its captain lever is
 locked and says approval happens in the terminal, and a click changes
 nothing. Declared context is not observed context: the page shows
 declared skills and declared files (path, bytes, first 12 hash
-characters) from the registry, marks observed context unknown in v1,
+characters) from the registry, marks observed context as not observed,
 and never shows brief, report, log or `last-run.out` contents.
 
 **"Show Cockpit" in one action.** When the operator says "Show Cockpit"

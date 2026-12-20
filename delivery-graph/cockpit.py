@@ -1126,7 +1126,7 @@ def _project_run(record, moment, pid_alive=None, head_times=None, agy=None):
     contribute path, byte count and the first 12 hash characters;
     brief and report paths, argv0 and the vendor session id are
     dropped. Observed context and observed skills stay ``None``
-    (unknown in v1). Liveness is derived here and never written back.
+    (not observed). Liveness is derived here and never written back.
     """
     try:
         import runs as runs_mod
@@ -1191,7 +1191,8 @@ def _project_run(record, moment, pid_alive=None, head_times=None, agy=None):
         "skills_observed": None,
         "context_declared": declared,
         "context_observed": None,
-        "context_observed_note": "unknown in v1 - vendor observation arrives in cockpit v2",
+        "context_observed_note": "Not observed. The registry records declared context; "
+                                 "no vendor reports which files the agent actually read.",
         "sandbox_claim": None,
         # Agy observed context (T16), present only for agy runs.
         # skills_observed above stays None: agy proves skills *loaded*,
@@ -2955,7 +2956,7 @@ function panelAutopilot(p){
     '<h3 class="mt14">Run schedule — last tick</h3><div class="sched">'+ticks+next+'</div><p class="faint mt16">The dashed bar is the next approximate tick. Only the tick fields are shown (time, outcome, exit, SHA, mode) — never log content otherwise. The heartbeat never starts the cockpit and never writes to the registry.</p></div>' +
     '<div class="side210">'+mandateGauge(p)+gauge(leftPct==null?null:Math.min(100,leftPct),"Autopilot — days left*","until heartbeat end "+fmtTime(hb.effective_until), leftPct==null?"unknown":leftPct+" days") +
     '<p class="faint">* This is the <strong>heartbeat</strong> validity, not the mandate validity. The mandate gauge above shows the mandate end; the two ends are kept apart in text and value. '+esc(p.mandate.note)+"</p>" +
-    (hb.last_run_out? '<p class="faint">last-run.out is not shown as content in v1, only its size ('+hb.last_run_out.bytes+' bytes) and modification time.</p>' : "") + "</div></div></section>";
+    (hb.last_run_out? '<p class="faint">last-run.out is not shown as content, only its size ('+hb.last_run_out.bytes+' bytes) and modification time.</p>' : "") + "</div></div></section>";
 }
 function leverHtml(r){
   return '<div class="lever mt10"><div class="lever-box"><div class="faint">CAPTAIN LEVER</div><div class="lever-track"><div class="lever-knob" data-lever title="Locked">LOCK</div></div><div class="faint">LOCKED</div></div>' +
@@ -3005,7 +3006,7 @@ function panelGit(p){
 }
 function livenessChip(r){ return r.liveness==="live"?chip("ok","live"): r.liveness==="dead"?chip("unknown","ended"):chip("unknown","pid state unknown"); }
 function panelAgents(p){
-  if(!(p.runs||[]).length) return '<section class="panel span12"><header><h2>Agents</h2><span class="src">run registry</span></header><div class="notice">□ No registered runs. Without a registry the cockpit cannot say which agents exist — vendor lists come first in v2.</div></section>';
+  if(!(p.runs||[]).length) return '<section class="panel span12"><header><h2>Agents</h2><span class="src">run registry</span></header><div class="notice">□ No registered runs. Without a registry the cockpit cannot say which agents exist.</div></section>';
   const cards = p.runs.map((r,i)=>'<button class="agent" data-run="'+i+'" aria-label="Agent details for '+esc(r.run_id||"")+'">' +
     '<span class="a-head"><span class="role">'+esc(r.role||"unknown")+'</span>'+livenessChip(r)+"</span>" +
     '<span class="faint mono runid">'+esc(r.run_id||"")+"</span>" +
@@ -3018,7 +3019,7 @@ function panelAgents(p){
     '<span class="skills">'+(r.skills_declared||[]).map(s=>'<span class="tag decl">declared skill: '+esc(s)+"</span>").join("") +
     '<span class="tag">'+((r.context_declared||[]).length)+' declared context files</span><span class="tag obs">observed context: '+(r.context_observed==null?"unknown":r.context_observed.length+" files")+"</span>"+(r.agy?'<span class="tag obs">agy loaded skills: '+(r.agy.skills_loaded==null?"unknown":r.agy.skills_loaded.length)+"</span>":"")+"</span></button>").join("");
   return '<section class="panel span12"><header><h2>Agents</h2><span class="src">&lt;git-common-dir&gt;/jstack/runs/*.json'+(p.runs_corrupt? " · "+p.runs_corrupt+" corrupt file(s) skipped":"")+'</span></header>' +
-    '<p class="faint mt0">Click an agent for declared and observed context. No agent is claimed to be sandboxed or isolated without evidence — sandbox mode is unknown in v1.</p>' +
+    '<p class="faint mt0">Click an agent for declared and observed context. No agent is claimed to be sandboxed or isolated without evidence — the sandbox mode is not reported.</p>' +
     '<div class="agents">'+cards+"</div></section>";
 }
 function panelQuota(p){
@@ -3027,7 +3028,7 @@ function panelQuota(p){
   return '<section class="panel span5"><header><h2>Quota and cost</h2><span class="src">muse usage · agy usage</span></header>' +
     '<div class="gauges">'+quotaGauges(p)+"</div>" +
     (bucketRows? '<h3 class="mt12">Agy groups</h3><div class="tablewrap"><table class="minw280"><thead><tr><th>Group</th><th>Left</th><th>Resets</th></tr></thead><tbody>'+bucketRows+"</tbody></table></div>" : "") +
-    '<dl class="kv mt10"><dt>Muse cost per agent</dt><dd>unknown</dd><dt>Claude cost per agent</dt><dd>unknown</dd><dt>Agy cost per agent</dt><dd>unknown</dd><dt>Codex cost</dt><dd>measured by openai-usage, not shown here in v1</dd></dl>' +
+    '<dl class="kv mt10"><dt>Muse cost per agent</dt><dd>unknown</dd><dt>Claude cost per agent</dt><dd>unknown</dd><dt>Agy cost per agent</dt><dd>unknown</dd><dt>Codex cost</dt><dd>measured by openai-usage, not shown here</dd></dl>' +
     '<p class="faint">'+esc(p.quota_shared_note||"")+" The quota gauges show the account state and can never price an individual agent.</p></section>";
 }
 function panelEvidence(p){
@@ -3041,7 +3042,7 @@ function panelEvidence(p){
   }).join("");
   const tl = (p.timeline||[]).map(e=>'<li><time>'+esc(String(e.at||"").slice(0,16))+'</time><span class="dot dot-'+(e.kind==="ok"?"ok":e.kind==="red"?"red":e.kind==="amber"?"amber":"cyan")+'">'+(SHAPE[e.kind]||"◐")+'</span><span class="ev-muted">'+esc(e.text)+"</span></li>").join("");
   return '<section class="panel span12"><header><h2>Evidence and flight recorder</h2><span class="src">graph evidence · heartbeat ticks · registry</span></header>' +
-    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the jstack run itself. Briefs, reports and LOG.md are not shown as content in v1.</p>' +
+    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the jstack run itself. Briefs, reports and LOG.md are not shown as content.</p>' +
     (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Task</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ No evidence recorded yet.</div>') +
     '<h3 class="mt14">Flight recorder — timeline</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ No events in the snapshot.</span></li>')+"</ol></section>";
 }
@@ -3332,10 +3333,10 @@ function drawerRun(idx){
    '<dt>Started</dt><dd>'+fmtTime(r.started_at)+'</dd><dt>Runtime</dt><dd>'+fmtRuntime(r.runtime_seconds)+"</dd>" +
    "<dt>Liveness detail</dt><dd>"+esc(r.liveness_detail||"unknown")+"</dd>"+(r.parent_run?"<dt>Parent run</dt><dd class='mono'>"+esc(r.parent_run)+"</dd>":"")+"</dl></section>" +
    '<section><h3>Sandbox and profile</h3><div class="notice warn">□ Sandbox mode: <strong>unknown — not proven</strong>. ' +
-     "A worktree of its own is not a sandbox, so the cockpit never says that an agent is isolated or sandboxed. " + (r.profile? "Profile (claim in the registry): "+esc(r.profile) : "No agent profile is registered in v1.") + "</div></section>" +
+     "A worktree of its own is not a sandbox, so the cockpit never says that an agent is isolated or sandboxed. " + (r.profile? "Profile (claim in the registry): "+esc(r.profile) : "No agent profile is registered for this run.") + "</div></section>" +
    '<section><h3>Skills</h3><p><span class="tag decl">DECLARED AT START</span></p><p class="muted">'+esc((r.skills_declared||[]).join(", ")||"none declared")+"</p>" +
    '<p><span class="tag obs">OBSERVED AFTERWARDS</span></p><p class="muted">'+(r.skills_observed? esc(r.skills_observed.join(", ")) : "unknown — no uniform vendor source proves invoked skills per session")+"</p></section>" +
-   '<section><h3>Context files — declared at start</h3><p class="faint">This is the only vendor-independent truth in v1: the brief declaration, stored with a hash in the registry. Path, size and the first 12 hash characters are shown — never file contents.</p>'+fileList(r.context_declared,"declared")+"</section>" +
+   '<section><h3>Context files — declared at start</h3><p class="faint">This is the only vendor-independent record: the brief declaration, stored with a hash in the registry. Path, size and the first 12 hash characters are shown — never file contents.</p>'+fileList(r.context_declared,"declared")+"</section>" +
    '<section><h3>Context files — observed afterwards</h3><p class="faint">'+esc(r.context_observed_note||"unknown")+"</p>"+fileList(r.context_observed,"observed")+"</section>" + agySection(r));
 }
 /* Interaction: detail drawers + the locked lever. The lever never acts. */
