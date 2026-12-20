@@ -1929,8 +1929,8 @@ def weakening_blockers(base_policy, head_policy):
 _PYTHON_NAME_RE = re.compile(r"^(python|pypy)[0-9.]*(d|m|t)?(\.exe)?$")
 # Wrappers that exec their argument vector; option letters that take a
 # separate value are listed so the value is not mistaken for the command.
-_EXEC_WRAPPERS = {"nice": "n", "nohup": "", "command": "", "exec": "", "time": "",
-                  "timeout": "sk", "stdbuf": "ioe", "setsid": "", "ionice": "cnp"}
+_EXEC_WRAPPERS = {"nice": "n", "nohup": "", "command": "", "exec": "a", "time": "fo",
+                  "timeout": "sk", "stdbuf": "ioe", "setsid": "", "ionice": "cnpPu"}
 # GNU long options per wrapper: name -> takes a separate value. getopt_long
 # accepts any unambiguous prefix, so scans resolve abbreviations against these.
 _WRAPPER_LONG = {
@@ -1938,6 +1938,8 @@ _WRAPPER_LONG = {
                 "--signal": 1, "--verbose": 0, "--help": 0, "--version": 0},
     "nice": {"--adjustment": 1, "--help": 0, "--version": 0},
     "stdbuf": {"--input": 1, "--output": 1, "--error": 1, "--help": 0, "--version": 0},
+    "time": {"--format": 1, "--output": 1, "--append": 0, "--portability": 0,
+             "--verbose": 0, "--quiet": 0, "--help": 0, "--version": 0},
     "ionice": {"--class": 1, "--classdata": 1, "--ignore": 0, "--pid": 1, "--pgid": 1,
                "--uid": 1, "--notrunc": 0, "--help": 0, "--version": 0},
 }
@@ -1998,7 +2000,7 @@ def _env_wrapper_scan(args):
                     strips = strips or "env -i"
                 elif ch == "S":
                     return strips, "env -S (not analysed)", index
-                elif ch in "uCa":
+                elif ch in "uCaP":
                     value = letters[pos + 1:] or (
                         args[index + 1] if index + 1 < len(args) else "")
                     if ch == "u" and value in _CACHE_ENV_NAMES:

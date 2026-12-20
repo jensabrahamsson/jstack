@@ -585,12 +585,19 @@ class DirtyFileTypes(tq.TempRepo):
         except subprocess.TimeoutExpired:
             self.fail("_content_digest blocked on a FIFO")
         self.assertEqual(proc.stdout.strip(), "fifo")
-        sock = os.path.join(self.dir, "s")
+
+    def test_content_digest_marks_a_socket(self):
         import socket
+        sock = os.path.join(self.dir, "s")
         server = socket.socket(socket.AF_UNIX)
-        self.addCleanup(server.close)
-        server.bind(sock)
-        self.assertEqual(q._content_digest(sock), "socket")
+        try:
+            try:
+                server.bind(sock)
+            except PermissionError:
+                self.skipTest("sandbox denies AF_UNIX bind")
+            self.assertEqual(q._content_digest(sock), "socket")
+        finally:
+            server.close()
 
     def test_symlink_and_regular_file_are_still_digested(self):
         regular = os.path.join(self.dir, "r")
@@ -612,6 +619,62 @@ class DirtyFileTypes(tq.TempRepo):
         finally:
             os.chmod(path, 0o644)
 
+
+
+class WrapperOptionTables(unittest.TestCase):
+    PY = "python3"
+
+    def an(self, argv):
+        return q.analyze_rerun_argv(argv)
+
+    def assert_injects(self, wrapper_argv):
+        argv = wrapper_argv + [self.PY, "-E", "-c", "pass"]
+        problem, index, inject = self.an(argv)
+        self.assertIsNone(problem, argv)
+        self.assertTrue(inject, argv)
+        self.assertEqual(argv[index], self.PY, argv)
+
+    def assert_blocks_override(self, wrapper_argv):
+        argv = wrapper_argv + [self.PY, "-X", "pycache_prefix=/x"]
+        self.assertIn("pycache_prefix", self.an(argv)[0] or "", argv)
+
+    def test_ionice_u_and_P_take_a_value(self):
+        for opts in (["-u", "1000"], ["-P", "123"], ["-c", "2", "-n", "7"], ["-p", "1"],
+                     ["--uid", "1000"], ["--pgid", "1"], ["--uid=1000"], ["--pg", "1"], ["-t"]):
+            self.assert_injects(["ionice"] + opts)
+            self.assert_blocks_override(["ionice"] + opts)
+
+    def test_external_time_value_options(self):
+        for wrapper in ("time", "gtime", "/usr/bin/time"):
+            for opts in (["-o", "/tmp/x"], ["-f", "%e"], ["--format", "%e"], ["--format=%e"],
+                         ["--for", "%e"], ["--out", "/tmp/x"], ["--output=/tmp/x"],
+                         ["-a", "-o", "/tmp/x"], ["-p"], ["-v"], ["-q"], ["-l"], ["-h"],
+                         ["--append", "--quiet"], ["--verb"], ["--port"], ["--app", "-p"]):
+                self.assert_injects([wrapper] + opts)
+            self.assert_blocks_override([wrapper, "--for", "%e"])
+            self.assert_blocks_override([wrapper, "-o", "/tmp/x"])
+
+    def test_exec_a_takes_a_value(self):
+        self.assert_injects(["exec", "-a", "NAME"])
+        self.assert_blocks_override(["exec", "-a", "NAME"])
+        self.assert_injects(["exec", "-c", "-l"])
+
+    def test_env_P_takes_a_value(self):
+        self.assertTrue(self.an(["env", "-P", "/usr/bin", "-i", self.PY, "-c", "pass"])[2])
+        self.assertEqual(self.an(["env", "-P", "/usr/bin", "make"]), (None, None, False))
+
+    def test_other_wrappers_keep_working(self):
+        for wrapper in (["nohup"], ["command", "-p"], ["setsid", "-f"], ["setsid", "--wait"],
+                        ["stdbuf", "-o", "0"], ["stdbuf", "-oL", "-e0"], ["nice", "-n", "5"],
+                        ["timeout", "-k", "5", "-s", "KILL", "9"], ["timeout", "-v", "9"]):
+            argv = wrapper + [self.PY, "-E", "-c", "pass"]
+            problem, index, inject = self.an(argv)
+            self.assertIsNone(problem, argv)
+            self.assertTrue(inject and argv[index] == self.PY, argv)
+
+    def test_wrapped_non_python_is_not_misread(self):
+        self.assertEqual(self.an(["ionice", "-u", "1000", "make", "-E"]), (None, None, False))
+        self.assertEqual(self.an(["time", "-o", "/tmp/x", "grep", "-E", "x"]), (None, None, False))
 
 
 if __name__ == "__main__":
