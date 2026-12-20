@@ -615,6 +615,80 @@ class ReleaseReviewFixes(TempDir):
             self.assertEqual(r["total"]["calls"], 1)
             self.assertEqual(r["by_run"][0]["role"], "unattributed")
 
+    def test_unhashable_attribution_id_is_dropped_and_file_is_a_gap(self):
+        led = self.write_jsonl("l.jsonl", [
+            responses("a", "gpt-5.5", usage(1000, 0, 100, 0), run_id="r1"),
+            responses("b", "gpt-5.5", usage(1000, 0, 100, 0), run_id="r2")])
+        attr = self.write_json("a.json", {"runs": [
+            {"id": ["x"], "source": "ledger", "role": "bad", "task": "Tbad"},
+            {"id": "r1", "source": "ledger", "role": "reviewer", "task": "T1", "attempt": 1}]})
+        code, out = run("--attribution", attr, "--ledger", led, "--codex-home", self.dir,
+                        "--format", "json")
+        self.assertEqual(code, 0)
+        r = json.loads(out)
+        self.assertIn("a.json", r["coverage"]["files_not_readable"])
+        self.assertEqual(r["total"]["calls"], 2)
+        rows = {(x["role"], x["task"]): x for x in r["by_run"]}
+        self.assertEqual(rows[("reviewer", "T1")]["calls"], 1)  # valid entry still attributes
+        self.assertEqual(rows[("unattributed", "-")]["calls"], 1)
+
+    def test_unhashable_attribution_role_is_dropped_and_file_is_a_gap(self):
+        led = self.write_jsonl("l.jsonl", [
+            responses("a", "gpt-5.5", usage(1000, 0, 100, 0), run_id="r1"),
+            responses("b", "gpt-5.5", usage(1000, 0, 100, 0), run_id="r2")])
+        attr = self.write_json("a.json", {"runs": [
+            {"id": "r1", "source": "ledger", "role": ["x"], "task": "T1"},
+            {"id": "r2", "source": "ledger", "role": "builder", "task": "T2", "attempt": 2}]})
+        code, out = run("--attribution", attr, "--ledger", led, "--codex-home", self.dir,
+                        "--format", "json")
+        self.assertEqual(code, 0)
+        r = json.loads(out)
+        self.assertIn("a.json", r["coverage"]["files_not_readable"])
+        self.assertEqual(r["total"]["calls"], 2)
+        rows = {(x["role"], x["task"]): x for x in r["by_run"]}
+        self.assertEqual(rows[("builder", "T2")]["calls"], 1)  # valid entry still attributes
+        self.assertEqual(rows[("unattributed", "-")]["calls"], 1)
+        code, md = run("--attribution", attr, "--ledger", led, "--codex-home", self.dir)
+        self.assertEqual(code, 0)
+        self.assertIn("input file `a.json` was not found or not readable", md)
+
+    def test_non_scalar_attribution_fields_do_not_crash(self):
+        led = self.write_jsonl("l.jsonl", [
+            responses("a", "gpt-5.5", usage(1000, 0, 100, 0), run_id="r1"),
+            responses("b", "gpt-5.5", usage(1000, 0, 100, 0), run_id="r2")])
+        for field in ("id", "source", "role", "task", "attempt", "outcome"):
+            for bad_value in (["x"], {"x": 1}):
+                bad = {"id": "r1", "source": "ledger", "role": "bad", "task": "Tbad",
+                       "attempt": 1, "outcome": "done"}
+                bad[field] = bad_value
+                attr = self.write_json("a.json", {"runs": [
+                    bad,
+                    {"id": "r2", "source": "ledger", "role": "builder", "task": "T2"}]})
+                with self.subTest(field=field, bad=bad_value):
+                    code, out = run("--attribution", attr, "--ledger", led,
+                                    "--codex-home", self.dir, "--format", "json")
+                    self.assertEqual(code, 0)
+                    r = json.loads(out)
+                    self.assertIn("a.json", r["coverage"]["files_not_readable"])
+                    self.assertEqual(r["total"]["calls"], 2)
+                    roles = {x["role"] for x in r["by_run"]}
+                    self.assertIn("builder", roles)  # valid control still attributes
+                    self.assertNotIn("bad", roles)
+
+    def test_valid_attribution_still_attributes_without_gap(self):
+        led = self.write_jsonl("l.jsonl", [
+            responses("a", "gpt-5.5", usage(1000, 0, 100, 0), run_id="r1")])
+        attr = self.write_json("a.json", {"runs": [
+            {"id": "r1", "source": "ledger", "role": "reviewer", "task": "T1",
+             "attempt": 2, "outcome": "done"}]})
+        r = self.report("--attribution", attr, "--ledger", led, "--codex-home", self.dir)
+        self.assertEqual(r["coverage"]["files_not_readable"], [])
+        self.assertEqual(len(r["by_run"]), 1)
+        self.assertEqual(r["by_run"][0]["role"], "reviewer")
+        self.assertEqual(r["by_run"][0]["attempt"], 2)
+        self.assertEqual(r["by_run"][0]["outcome"], "done")
+        self.assertEqual(r["retries"]["calls"], 1)
+
     def test_nested_usage_wins_over_stray_flat_keys(self):
         row = responses("a", "gpt-5.5", usage(10000, 4000, 1000, 400))
         row["input_tokens"] = 999999

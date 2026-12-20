@@ -551,15 +551,35 @@ def price(rec, table):
 # Collection, attribution, aggregation
 # --------------------------------------------------------------------------
 
+ATTRIBUTION_FIELDS = ("id", "source", "role", "task", "attempt", "outcome")
+
+
+def _attribution_entry_ok(entry):
+    """An attribution entry is usable only when every named field is a
+    scalar (str or int, or absent/None). A list or dict value would crash
+    the dict/tuple keys built from these fields downstream."""
+    if not isinstance(entry, dict):
+        return False
+    for field in ATTRIBUTION_FIELDS:
+        value = entry.get(field)
+        if value is None or isinstance(value, str):
+            continue
+        if isinstance(value, int) and not isinstance(value, bool):
+            continue
+        return False
+    return True
+
+
 def attribution_runs(attribution):
-    """The dict entries of an attribution file's runs list. Anything else
-    (no file, a malformed file, a non-object entry) yields no runs."""
+    """The usable dict entries of an attribution file's runs list. Anything
+    else (no file, a malformed file, a non-object entry, or an entry with a
+    non-scalar id/source/role/task/attempt/outcome) yields no run."""
     if not isinstance(attribution, dict):
         return []
     runs = attribution.get("runs", [])
     if not isinstance(runs, list):
         return []
-    return [r for r in runs if isinstance(r, dict)]
+    return [r for r in runs if _attribution_entry_ok(r)]
 
 
 def collect(args, table, attribution):
@@ -938,6 +958,11 @@ def main(argv=None):
                     or not isinstance(attribution.get("runs", []), list)
                     or not all(isinstance(r, dict) for r in attribution.get("runs", []))):
                 raise ValueError("attribution must be a JSON object with a runs list")
+            if not all(_attribution_entry_ok(r) for r in attribution.get("runs", [])):
+                # Drop the malformed entries (attribution_runs filters them)
+                # but count the file as a coverage gap, like other malformed
+                # attribution. Valid entries still attribute.
+                attribution_gap = os.path.basename(args.attribution)
         except (OSError, ValueError):
             attribution = None
             attribution_gap = os.path.basename(args.attribution)
