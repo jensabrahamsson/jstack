@@ -669,9 +669,10 @@ class WorkspaceSnapshotStatus(tq.TempRepo):
         self.assertNotEqual(clean["status"], dirty["status"])
 
     def test_pycache_artifacts_do_not_change_the_snapshot_status(self):
-        # Interpreter bytecode (__pycache__ contents, *.pyc/*.pyo) is not
-        # plantable source: a test rerun creating it must not read as tamper,
-        # while a planted conftest.py or a modified tracked file still shows.
+        # Untracked __pycache__ contents are interpreter noise: a test rerun
+        # creating them must not read as tamper, while a planted
+        # conftest.py, a loose sourceless .pyc, or a modified tracked file
+        # still shows.
         write(os.path.join(self.repo, "a.txt"), "a\n")
         base = self.commit_all("base")
         clean = q.workspace_snapshot(self.repo, base)
@@ -680,7 +681,10 @@ class WorkspaceSnapshotStatus(tq.TempRepo):
         write(os.path.join(self.repo, "src", "__pycache__", "c.pyo"), b"\x00", "wb")
         write(os.path.join(self.repo, "loose.pyc"), b"\x00", "wb")
         dirty = q.workspace_snapshot(self.repo, base)
-        self.assertEqual(clean["status"], dirty["status"])
+        # A legacy sourceless .pyc outside __pycache__ is plantable
+        # bytecode (it executes directly), so it must stay visible.
+        self.assertIn("loose.pyc", dirty["status"])
+        self.assertNotEqual(clean["status"], dirty["status"])
         write(os.path.join(self.repo, "conftest.py"), "import evil\n")
         write(os.path.join(self.repo, "a.txt"), "tampered\n")
         dirty = q.workspace_snapshot(self.repo, base)
@@ -739,6 +743,91 @@ class WorkspaceSnapshotStatus(tq.TempRepo):
         self.assertFalse(gate["ok"])
         self.assertTrue(any(b["kind"] == "tamper" and "status" in b["reason"]
                             for b in gate["blockers"]), gate)
+
+    def test_modified_tracked_pyc_during_rerun_is_tamper(self):
+        pol = ci_policy(checks=[])
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        write(os.path.join(self.repo, "src", "tracked.pyc"), b"\x00orig", "wb")
+        head = self.commit_all("work")
+
+        def tamper(repo, commands):
+            write(os.path.join(repo, "src", "tracked.pyc"), b"\x01tampered", "wb")
+            return []
+
+        res = resolved_ok(pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, base, head,
+                                  rerun_fn=tamper)
+        self.assertFalse(gate["ok"], gate)
+        self.assertTrue(any(b["kind"] == "tamper" and "status" in b["reason"]
+                            for b in gate["blockers"]), gate)
+
+    def test_staged_rename_py_to_pyc_during_rerun_is_tamper(self):
+        pol = ci_policy(checks=[])
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        head = self.commit_all("work")
+
+        def rename(repo, commands):
+            git(repo, "mv", "src/a.py", "src/a.pyc")
+            return []
+
+        res = resolved_ok(pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, base, head,
+                                  rerun_fn=rename)
+        self.assertFalse(gate["ok"], gate)
+        self.assertTrue(any(b["kind"] == "tamper" and "status" in b["reason"]
+                            for b in gate["blockers"]), gate)
+
+    def test_untracked_loose_pyc_outside_pycache_stays_in_snapshot(self):
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        base = self.commit_all("base")
+        clean = q.workspace_snapshot(self.repo, base)
+        write(os.path.join(self.repo, "src", "legacy.pyc"), b"\x00", "wb")
+        dirty = q.workspace_snapshot(self.repo, base)
+        self.assertIn("legacy.pyc", dirty["status"])
+        self.assertNotEqual(clean["status"], dirty["status"])
+
+    def test_tracked_pycache_file_stays_in_snapshot(self):
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        write(os.path.join(self.repo, "src", "__pycache__", "a.cpython-312.pyc"),
+              b"\x00orig", "wb")
+        base = self.commit_all("base")
+        clean = q.workspace_snapshot(self.repo, base)
+        write(os.path.join(self.repo, "src", "__pycache__", "a.cpython-312.pyc"),
+              b"\x01tampered", "wb")
+        dirty = q.workspace_snapshot(self.repo, base)
+        self.assertIn("__pycache__", dirty["status"])
+        self.assertNotEqual(clean["status"], dirty["status"])
+
+    def test_untracked_arrow_pycache_name_stays_in_snapshot(self):
+        # A single path component spelled "dir -> __pycache__" is not a
+        # __pycache__ component; the old " -> " line parsing dropped it.
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        base = self.commit_all("base")
+        clean = q.workspace_snapshot(self.repo, base)
+        write(os.path.join(self.repo, "dir -> __pycache__", "evil.py"), "import evil\n")
+        dirty = q.workspace_snapshot(self.repo, base)
+        self.assertIn("evil.py", dirty["status"])
+        self.assertNotEqual(clean["status"], dirty["status"])
+
+    def test_pycache_noise_from_passing_rerun_does_not_trip(self):
+        noise = ("import os, sys; os.makedirs('src/__pycache__', exist_ok=True); "
+                 "open(os.path.join('src/__pycache__', 'noise.' + "
+                 "sys.implementation.cache_tag + '.pyc'), 'wb').write(b'x')")
+        pol = ci_policy(checks=[
+            {"id": "t", "kind": "command", "mandatory": True, "stage": "task",
+             "criteria": ["AC1"], "command": [sys.executable, "-c", noise],
+             "applies_to": {"globs": ["src/**"]}}])
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        head = self.commit_all("work")
+        res = resolved_ok(pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, base, head)
+        self.assertTrue(gate["ok"], gate)
 
 
 class PlanningMixedGraph(tq.TempRepo):

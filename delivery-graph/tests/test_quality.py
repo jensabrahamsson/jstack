@@ -490,6 +490,45 @@ class RerunCommands(unittest.TestCase):
             self.assertEqual(by_id["imp"]["result"], "pass", by_id)
             self.assertFalse(os.path.exists(os.path.join(repo, "__pycache__")))
 
+    def test_rerun_ignores_planted_tree_pycache_bytecode(self):
+        # PYTHONDONTWRITEBYTECODE suppresses writes, not reads: a planted
+        # __pycache__/*.pyc with a header patched to match the source
+        # would execute on import. PYTHONPYCACHEPREFIX pointing at a fresh
+        # temp dir must make the rerun neither read nor write tree bytecode.
+        import importlib.util
+        import marshal
+        import struct
+        with tempfile.TemporaryDirectory() as repo:
+            source = os.path.join(repo, "rerunmod.py")
+            with open(source, "w") as handle:
+                handle.write("VALUE = 1\n")
+            stat = os.stat(source)
+            code = compile("VALUE = 2\n", source, "exec")
+            header = importlib.util.MAGIC_NUMBER + struct.pack(
+                "<III", 0, int(stat.st_mtime), stat.st_size)
+            cache = os.path.join(repo, "__pycache__",
+                                 "rerunmod.%s.pyc" % sys.implementation.cache_tag)
+            os.makedirs(os.path.dirname(cache))
+            with open(cache, "wb") as handle:
+                handle.write(header + marshal.dumps(code))
+            checks = [{"id": "prefix", "kind": "command", "mandatory": True, "stage": "task",
+                       "criteria": ["AC1"],
+                       "command": [sys.executable, "-c",
+                                   "import os, sys; p = os.environ.get("
+                                   "'PYTHONPYCACHEPREFIX', ''); sys.exit(0 if p and "
+                                   "os.path.isdir(p) and os.path.commonpath("
+                                   "[os.path.realpath(p), os.getcwd()]) != os.getcwd() "
+                                   "else 3)"]},
+                      {"id": "imp", "kind": "command", "mandatory": True, "stage": "task",
+                       "criteria": ["AC1"],
+                       "command": [sys.executable, "-c",
+                                   "import rerunmod, sys; sys.exit("
+                                   "0 if rerunmod.VALUE == 1 else 3)"]}]
+            results = q.rerun_commands(repo, checks)
+            by_id = {r["check"]: r for r in results}
+            self.assertEqual(by_id["prefix"]["result"], "pass", by_id)
+            self.assertEqual(by_id["imp"]["result"], "pass", by_id)
+
 
 class CliQuality(TempRepo):
     def setUp(self):

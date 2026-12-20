@@ -1381,31 +1381,58 @@ def load_evidence_dir(directory):
 
 
 def _snapshot_status(repo):
-    """Worktree status for tamper comparison, minus interpreter bytecode.
+    """Worktree status for tamper comparison, minus untracked bytecode noise.
 
-    __pycache__ contents and *.pyc/*.pyo files are artifacts any Python
-    rerun may create; they are not plantable source and must not read as
-    tampering. Every other line (planted conftest.py, modified tracked
-    file, ...) is kept verbatim, so real tampering still trips."""
-    text = _git_text(repo, ["status", "--porcelain", "--untracked-files=all"])
-    if not text:
-        return text
+    Parsed from NUL-separated porcelain v1 (``git status --porcelain -z``):
+    each entry is XY + space + path, and a rename/copy entry is followed by
+    its source path as the next field. Names are never quoted in this
+    format, so a path containing " -> " cannot be misread as a rename.
+    Only untracked (XY == "??") entries whose path has a __pycache__
+    component are excluded: any Python rerun may create those, and the
+    rerun environment redirect (see rerun_commands) keeps them out of the
+    tree anyway. Everything else stays verbatim (planted conftest.py,
+    modified tracked .pyc, staged rename .py -> .pyc, a loose sourceless
+    .pyc outside __pycache__, ...), so real tampering still trips. None
+    when the status cannot be read (fail closed, as before)."""
+    try:
+        proc = subprocess.run(_git_command(repo) + [
+            "status", "--porcelain", "-z", "--untracked-files=all"],
+            capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    if not proc.stdout:
+        return ""
+    fields = proc.stdout.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()  # artifact of the trailing NUL terminator
     kept = []
-    for line in text.splitlines():
-        path = line[3:] if len(line) > 3 else line
-        dest = path.rsplit(" -> ", 1)[-1].strip().strip('"')
-        parts = dest.split("/")
-        if "__pycache__" in parts or parts[-1].endswith((".pyc", ".pyo")):
+    index = 0
+    while index < len(fields):
+        entry = fields[index]
+        index += 1
+        if not entry:
             continue
-        kept.append(line)
-    return "".join(line + "\n" for line in kept)
+        xy = entry[:2]
+        path = entry[3:] if len(entry) > 3 and entry[2:3] == b" " else entry
+        source = None
+        if (b"R" in xy or b"C" in xy) and index < len(fields):
+            source = fields[index]
+            index += 1
+        if xy == b"??" and b"__pycache__" in path.split(b"/"):
+            continue
+        kept.append(entry.decode("utf-8", "surrogateescape") + "\0")
+        if source is not None:
+            kept.append(source.decode("utf-8", "surrogateescape") + "\0")
+    return "".join(kept)
 
 
 def workspace_snapshot(repo, base, evidence_dir=None):
     """Everything a rerun of the change's code could tamper with, read now:
     HEAD, the diff, all refs (incl. refs/replace), the worktree status
     (untracked/dirty files such as a planted conftest.py are invisible to
-    the committed diff alone; interpreter bytecode is excluded, see
+    the committed diff alone; untracked __pycache__ noise is excluded, see
     _snapshot_status) and the evidence store."""
     return {"head": git_head(repo),
             "diff": diff_files(repo, base, git_head(repo)),
@@ -1794,9 +1821,13 @@ def rerun_commands(repo, checks, timeout_default=600):
     results = []
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ")
            if k in os.environ}
-    # The rerun must not dirty the worktree the tamper snapshot audits:
-    # keep Python children from writing __pycache__/*.pyc into it.
+    # The rerun must not dirty (or be poisoned by) the worktree the tamper
+    # snapshot audits: PYTHONDONTWRITEBYTECODE stops Python children from
+    # writing __pycache__/*.pyc into it, but does not stop them reading a
+    # planted tree __pycache__/*.pyc; PYTHONPYCACHEPREFIX redirecting the
+    # cache to a fresh temp dir stops both reads and writes there.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPYCACHEPREFIX"] = tempfile.mkdtemp(prefix="jstack-pycache-")
     for check in checks:
         if check.get("kind") != "command" or not check.get("mandatory"):
             continue
