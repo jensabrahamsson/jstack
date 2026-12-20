@@ -98,11 +98,23 @@ class Guard(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertEqual(self.run_guard("git push && git status", {"JSTACK_ALLOW": "git push"}).returncode, 0)
 
-    def test_unreadable_marker_fails_open(self):
+    def test_unreadable_marker_blocks(self):
         os.makedirs(os.path.join(self.home, ".jstack", "allow-once"))  # a directory, not a file
         r = self.run_guard("git push")
-        self.assertIn(r.returncode, (0, 2))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         self.assertNotIn("Traceback", r.stderr)
+
+    def test_marker_commit_failure_blocks(self):
+        path = self._marker(b"git push\n")
+        os.chmod(path, 0o444)
+        try:
+            r = self.run_guard("git push")
+        finally:
+            os.chmod(path, 0o644)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        self.assertEqual(open(path, "rb").read(), b"git push\n")
 
     def _marker(self, data):
         os.makedirs(os.path.join(self.home, ".jstack"), exist_ok=True)
@@ -823,6 +835,101 @@ class Guard(unittest.TestCase):
             with self.subTest(strict=bool(extra)):
                 r = self.run_guard("bash -c 'git push'", extra)
                 self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_heredoc_arithmetic_and_comment_round8(self):
+        for c in ["echo $((1<<2))\ngit stash", "echo $((1 << 2))\ngit stash",
+                  "((1<<2))\ngit stash", "echo hi # <<EOF\ngit stash",
+                  "echo hi; echo $((1<<2)) # <<EOF\ngit stash"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["echo $((1<<2))\necho ok", "echo done # <<EOF\necho ok",
+                  "echo $((1<<2))"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_heredoc_delimiter_punctuation_round8(self):
+        for c in ["cat <<E-O-F > x\ndata\nE-O-F\ngit push",
+                  "cat <<EOF.txt > x\ndata\nEOF.txt\ngit stash",
+                  "bash <<E-O-F\ngit push\nE-O-F"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["cat <<E-O-F > x\ngit push\nE-O-F",
+                  "cat <<EOF.txt > x\ngit push\nEOF.txt"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_variable_held_shell_heredoc_round8(self):
+        for c in ["S=sh\n$S <<EOF\ngit push\nEOF", "S=bash; $S <<EOF\ngit push\nEOF",
+                  'S=sh\n"$S" <<EOF\ngit stash\nEOF', "S=sh; T=$S; $T <<EOF\ngit push\nEOF"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["S=sh\n$S <<EOF\necho ok\nEOF", "S=cat\n$S <<EOF\ngit push\nEOF"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_group_and_procsub_stdin_round8(self):
+        for c in ["{ sh; } <<< 'git push'", "(sh) <<< 'git push'",
+                  "{ bash -s; } <<< 'git push'", "f() { sh; }; f <<< 'git push'",
+                  "f() { sh; }; f <<EOF\ngit push\nEOF",
+                  "f() { sh; }; f < <(echo 'git push')",
+                  "sh < <(echo 'git push')", "bash < <(printf 'git push')",
+                  "{ sh; } < <(echo 'git push')"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["{ sh; } <<< 'echo ok'", "(sh) <<< 'echo ok'",
+                  "f() { sh; }; f <<< 'echo ok'", "sh < <(echo ok)"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+        c = "sh < <(cat /tmp/script)"
+        r = self.run_guard(c)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: unresolvable command", r.stderr)
+        rs = self.run_guard(c, self.STRICT)
+        self.assertEqual(rs.returncode, 2, rs.stderr)
+        self.assertIn("unresolvable command", rs.stderr)
+
+    def test_wrapper_option_values_round8(self):
+        for c in ["env -u FOO git push", "sudo -u user git push",
+                  "timeout --signal KILL 60 git push", "timeout --signal=KILL 60 git push",
+                  "timeout -s KILL 60 git stash", "sudo --user=root git push",
+                  "env -i FOO=1 git stash", "env --unset FOO git push",
+                  "xargs -n 1 git push", "nice --adjustment=5 git stash"]:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["env -u FOO git status", "sudo -u user ls",
+                  "timeout --signal KILL 60 echo ok"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_sk_secret_keys_round8(self):
+        for c in ["cat ~/.ssh/id_ed25519_sk", "cat ~/.ssh/id_ecdsa_sk",
+                  "head ~/.ssh/id_ecdsa_sk", "cat < ~/.ssh/id_ed25519_sk",
+                  "dd if=~/.ssh/id_ecdsa_sk of=/tmp/x"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+        for c in ["cat ~/.ssh/id_ed25519_sk.pub", "cat ~/.ssh/id_ecdsa_sk.pub"]:
+            with self.subTest(c=c):
+                r = self.run_guard(c)
+                self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
 
 
 if __name__ == "__main__":

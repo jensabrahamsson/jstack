@@ -29,11 +29,12 @@ READERS = {"cat", "less", "more", "head", "tail", "bat", "grep", "rg", "sed", "a
            "cp", "mv", "strings", "xxd", "base64", "source", ".", "open", "scp", "curl"}
 WRAPPERS = {"sudo", "command", "env", "nohup", "time", "exec", "xargs", "nice", "timeout", "builtin"}
 KEYWORDS = {"then", "do", "else", "{", "!", "if", "while", "until", "elif"}
-SECRET_RE = re.compile(r"(\.config/.*\.env$|(^|/)id_(rsa|ed25519|ecdsa|dsa)$)")
+SECRET_RE = re.compile(r"(\.config/.*\.env$|(^|/)id_((rsa|ed25519|ecdsa|dsa)(_sk)?)$)")
 
 
 def heredoc_delims(line):
-    """Delimiters of `<<` heredocs outside quotes; `<<<` here-strings are ignored."""
+    """Delimiters of `<<` heredocs outside quotes, arithmetic expansions
+    and comments; `<<<` here-strings are ignored."""
     found, q, i = [], None, 0
     while i < len(line):
         c = line[i]
@@ -46,26 +47,82 @@ def heredoc_delims(line):
             q = c
         elif c == "\\":
             i += 1
+        elif line.startswith("$((", i) or (line.startswith("((", i)
+                and (i == 0 or line[i - 1] in " \t;|&(")):
+            try:
+                _, i = _capture_paren(line, i + 1 if c == "$" else i, 1)
+            except ShellParseError:
+                break
+            continue
+        elif line.startswith("${", i):
+            try:
+                _, i = _capture_brace(line, i)
+            except ShellParseError:
+                break
+            continue
+        elif c == "#" and (i == 0 or line[i - 1] in " \t;|&("):
+            break
         elif line.startswith("<<<", i):
             i += 3
             continue
         elif line.startswith("<<", i):
-            m = re.match(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?", line[i:])
+            m = re.match(r"<<-?\s*(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_.\-]+))", line[i:])
             if m:
-                found.append(m.group(1))
+                found.append(next(g for g in m.groups() if g))
                 i += m.end()
                 continue
         i += 1
     return found
 
 
-def feeds_interpreter(line):
-    """True if a command on this line runs its stdin as code (sh/bash/zsh, python -, source)."""
+def _resolve_var_refs(word, env):
+    """word with every $VAR/${VAR} replaced from env, or None if any part
+    cannot be resolved literally."""
+    out = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+                 lambda m: env[m.group(1) or m.group(2)]
+                 if (m.group(1) or m.group(2)) in env else "\0", word)
+    if "\0" in out or "$" in out:
+        return None
+    return out
+
+
+def _seg_assignments(seg, env):
+    """(name, resolved value or None, plus) for leading assignments in seg."""
+    out = []
+    for tok in seg:
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$", tok, re.S)
+        if not m:
+            break
+        out.append((m.group(1), _resolve_var_refs(m.group(3), env), bool(m.group(2))))
+    return out
+
+
+def _record_assignments(assigns, env):
+    for name, val, plus in assigns:
+        if val is not None and plus and name in env:
+            env[name] += val
+        elif val is not None:
+            env[name] = val
+        else:
+            env.pop(name, None)
+
+
+def feeds_interpreter(line, env=None, funcs=None):
+    """True if a command on this line runs its stdin as code (sh/bash/zsh,
+    python -, source), resolving literal assignments in env (including
+    assignments earlier on the same line) and tracked function names."""
+    env = dict(env or {})
     for seg in split_segments(line, heredocs=False):
+        _record_assignments(_seg_assignments(seg, env), env)
         t = strip_prefix(seg)
         if not t:
             continue
-        c = os.path.basename(t[0])
+        c0 = _resolve_var_refs(t[0], env)
+        if c0 is None or not c0.split():
+            continue
+        c = os.path.basename(c0.split()[0])
+        if funcs and c in funcs:
+            return True
         if c in SHELLS and "-c" not in t[1:] or c in ("source", ".") \
                 or c.startswith("python") and "-" in t[1:]:
             return True
@@ -75,6 +132,7 @@ def feeds_interpreter(line):
 def strip_heredocs(cmd):
     """Drop heredoc bodies (data), except bodies fed to a shell/python interpreter (commands)."""
     out, pending, keep = [], [], False
+    env, funcs = {}, set()
     for line in cmd.split("\n"):
         if pending:
             if line.strip() == pending[0]:
@@ -83,8 +141,15 @@ def strip_heredocs(cmd):
                 out.append(line)
             continue
         out.append(line)
+        defs = re.findall(r"(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{", line)
+        if defs and feeds_interpreter(line, env):
+            funcs.update(defs)
         pending = heredoc_delims(line)
-        keep = bool(pending) and feeds_interpreter(line)
+        keep = bool(pending) and feeds_interpreter(line, env, funcs)
+        for seg in split_segments(line, heredocs=False):
+            assigns = _seg_assignments(seg, env)
+            if assigns and len(assigns) == len(seg):
+                _record_assignments(assigns, env)
     return "\n".join(out)
 
 
@@ -1660,9 +1725,9 @@ def _pipeline_pending(elem, child_state):
         return None
     target = targets[0]
     if len(targets) > 1:
-        return (target, None)
+        return (target, None, "here")
     if _element_has_eval(elem, child_state.env):
-        return (target, None)
+        return (target, None, "here")
     if isinstance(elem, tuple) and elem and elem[0] in ("subshell", "brace") \
             and len(elem) == 3:
         used = _target_var_names(target)
@@ -1670,8 +1735,124 @@ def _pipeline_pending(elem, child_state):
             assigned = set()
             _collected_assigned(elem, assigned)
             if used & assigned:
-                return (target, None)
-    return (target, dict(child_state.env))
+                return (target, None, "here")
+    return (target, dict(child_state.env), "here")
+
+
+def _stdin_pending_from_redirs(redirs, env):
+    """(target parts, env snapshot, kind) if these redirects feed stdin
+    as code (a here-string, or `< <(procsub)`); else None."""
+    for op, target, _fused in redirs:
+        if target is not None and op.lstrip("0123456789").endswith("<<<"):
+            return (target, dict(env), "here")
+    for op, target, _fused in redirs:
+        if target is not None and op.lstrip("0123456789") == "<" \
+                and len(target) == 1 and target[0][0] == "procsub":
+            return (target, dict(env), "procsub")
+    return None
+
+
+def _printf_escapes(text, args):
+    """printf format with %s/%d/%i/%b/%% and backslash escapes, or None."""
+    out, ai, i = [], 0, 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and i + 1 < len(text):
+            esc = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(text[i + 1])
+            if esc is None:
+                return None
+            out.append(esc)
+            i += 2
+        elif c == "%" and i + 1 < len(text):
+            spec = text[i + 1]
+            if spec == "%":
+                out.append("%")
+            elif spec in "sdbi":
+                arg = args[ai] if ai < len(args) else ""
+                ai += 1
+                if spec in "di":
+                    try:
+                        out.append(str(int(arg)))
+                    except (TypeError, ValueError):
+                        return None
+                elif spec == "b":
+                    val = _printf_escapes(arg, [])
+                    if val is None:
+                        return None
+                    out.append(val)
+                else:
+                    out.append(arg)
+            else:
+                return None
+            i += 2
+        elif c == "%":
+            return None
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), ai
+
+
+def _procsub_output(parts, env, budget=None):
+    """Literal stdout of a `<(cmd)` substitution whose source is a single
+    echo/printf with resolvable words; else None."""
+    if len(parts) != 1 or parts[0][0] != "procsub":
+        return None
+    try:
+        prog = _parse_only(parts[0][2], 0, budget)
+    except ShellParseError:
+        return None
+    if len(prog) != 1 or not (isinstance(prog[0], tuple) and len(prog[0]) == 4
+                              and prog[0][0] == "cmd"):
+        return None
+    _kind, assignments, words, redirs = prog[0]
+    if assignments or redirs or not words:
+        return None
+    vals = [_resolve_word(w, env, budget) for w in words]
+    if any(v is None for v in vals):
+        return None
+    cmd, args = os.path.basename(vals[0]), vals[1:]
+    if cmd == "echo":
+        newline, escapes = True, False
+        while args and args[0] in ("-n", "-e", "-E", "-ne", "-en", "-nE", "-En"):
+            newline = "-n" not in args[0]
+            escapes = "e" in args[0]
+            args = args[1:]
+        text = " ".join(args)
+        if escapes:
+            text = text.replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+        return text + ("\n" if newline else "")
+    if cmd == "printf" and args:
+        fmt, rest = args[0], args[1:]
+        out = _printf_escapes(fmt, rest)
+        if out is None:
+            return None
+        text, used = out
+        while used < len(rest):
+            out = _printf_escapes(fmt, rest[used:])
+            if out is None or out[1] == 0:
+                return None
+            text += out[0]
+            used += out[1]
+        return text
+    return None
+
+
+def _consume_stdin(pending, state, records, mark, raw_text, res_text,
+                   code_depth, nest_depth, budget):
+    """Walk a pending stdin-as-code value as commands. True if unresolvable."""
+    target, penv, kind = pending
+    if penv is None:
+        return True
+    hs_val = _procsub_output(target, penv, budget) if kind == "procsub" \
+        else _resolve_word(target, penv, budget)
+    if hs_val is None or code_depth >= 3:
+        return True
+    _walk_program(_parse_only(hs_val, nest_depth, budget), state.copy(),
+                  records, code_depth + 1, nest_depth, budget)
+    for rec in records[mark:]:
+        rec["extra"] += [raw_text, res_text]
+    return False
 
 
 def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
@@ -1699,10 +1880,19 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
         _walk_simple(node, state, records, code_depth, nest_depth, budget)
     elif kind == "subshell":
         _recurse_redirects(node[2], state, records, code_depth, nest_depth, budget)
-        _walk_program(node[1], state.copy(), records, code_depth, nest_depth, budget)
+        child = state.copy()
+        pend = _stdin_pending_from_redirs(node[2], state.env)
+        if pend is not None:
+            child.stdin_pending = pend
+        _walk_program(node[1], child, records, code_depth, nest_depth, budget)
     elif kind == "brace":
         _recurse_redirects(node[2], state, records, code_depth, nest_depth, budget)
+        pend = _stdin_pending_from_redirs(node[2], state.env)
+        saved = state.stdin_pending
+        if pend is not None:
+            state.stdin_pending = pend
         _walk_program(node[1], state, records, code_depth, nest_depth, budget)
+        state.stdin_pending = saved
     elif kind == "func":
         if node[1]:
             state.funcs[node[1]] = node[2]
@@ -1730,6 +1920,7 @@ def _emit_text(e):
 
 def _effective_index(aw):
     """Index of the effective command entry in assign/word entries, or None."""
+    texts = [_emit_text(e) for e in aw]
     i, prev_wrapper = 0, False
     while i < len(aw):
         e = aw[i]
@@ -1744,26 +1935,7 @@ def _effective_index(aw):
             continue
         base = os.path.basename(text)
         if base in WRAPPERS:
-            i += 1
-            if base == "exec":
-                while i < len(aw):
-                    t = _emit_text(aw[i])
-                    if t == "-a":
-                        i += 2
-                    elif t.startswith("-a") and len(t) > 2:
-                        i += 1
-                    elif t in ("-c", "-l", "--"):
-                        i += 1
-                        if t == "--":
-                            break
-                    elif t.startswith("-") and t != "-":
-                        i += 1
-                    else:
-                        break
-            if base in ("timeout", "nice"):
-                while i < len(aw) and (aw[i]["raw"].startswith("-")
-                                       or re.match(r"^\d+[smhd]?$", aw[i]["raw"])):
-                    i += 1
+            i = _skip_wrapper_options(texts, i + 1, base)
             prev_wrapper = True
             continue
         if text.startswith("-") and prev_wrapper:
@@ -1908,35 +2080,22 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             # A shell given a script file does not read stdin as code.
             state.stdin_pending = None
         else:
-            # A shell with no -c reading a here-string runs it as code:
-            # its own <<< target, or a literal <<< fed by an upstream
-            # pipeline element (cat <<< '...' | sh).
-            hs_done = False
-            for op, target, _fused in redirs:
-                if target is not None and op.lstrip("0123456789").endswith("<<<"):
-                    hs_val = _resolve_word(target, state.env, budget)
-                    if hs_val is None or code_depth >= 3:
-                        unres = True
-                    else:
-                        _walk_program(_parse_only(hs_val, nest_depth, budget),
-                                      state.copy(), records, code_depth + 1,
-                                      nest_depth, budget)
-                        for rec in records[mark:]:
-                            rec["extra"] += [raw_text, res_text]
-                    hs_done = True
-                    break
-            if not hs_done and state.stdin_pending is not None:
-                target, penv = state.stdin_pending
-                hs_val = None if penv is None else _resolve_word(target, penv, budget)
-                if hs_val is None or code_depth >= 3:
-                    unres = True
-                else:
-                    _walk_program(_parse_only(hs_val, nest_depth, budget),
-                                  state.copy(), records, code_depth + 1,
-                                  nest_depth, budget)
-                    for rec in records[mark:]:
-                        rec["extra"] += [raw_text, res_text]
+            # A shell with no -c reading stdin as code runs it: its own
+            # <<< target or < <(procsub), a literal <<< fed by an
+            # upstream pipeline element (cat <<< '...' | sh), or stdin
+            # fed to an enclosing brace group/subshell/function call.
+            own_pending = _stdin_pending_from_redirs(redirs, state.env)
+            if own_pending is not None:
                 state.stdin_pending = None
+                if _consume_stdin(own_pending, state, records, mark, raw_text,
+                                  res_text, code_depth, nest_depth, budget):
+                    unres = True
+            elif state.stdin_pending is not None:
+                pend = state.stdin_pending
+                state.stdin_pending = None
+                if _consume_stdin(pend, state, records, mark, raw_text,
+                                  res_text, code_depth, nest_depth, budget):
+                    unres = True
     elif eff is not None and eff_base == "eval":
         args = aw[eff_idx + 1:]
         if args:
@@ -1993,6 +2152,22 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         meta = state.func_meta.get(fname)
         if meta is not None and was_ifs_changed and not meta[0] and meta[1]:
             unres = True
+        # A call fed stdin as code (its own <<< or < <(procsub), or
+        # stdin from an enclosing group/pipeline) re-walks the body so
+        # a shell in it sees that stdin, as at the definition walk.
+        call_pending = _stdin_pending_from_redirs(redirs, state.env) \
+            or state.stdin_pending
+        if call_pending is not None and eff_base not in SHELLS:
+            if code_depth >= 3:
+                unres = True
+            else:
+                fchild = state.copy()
+                fchild.stdin_pending = call_pending
+                fmark = len(records)
+                _walk_node(state.funcs[fname], fchild, records,
+                           code_depth + 1, nest_depth, budget)
+                for rec in records[fmark:]:
+                    rec["extra"] += [raw_text, res_text]
 
     jcwd_before = state.jcwd
     if eff is not None and eff_base in ("cd", "pushd"):
@@ -2025,30 +2200,59 @@ def _allowed_any(allowed, rec):
     return any(allowed(t) for t in dict.fromkeys(texts))
 
 
+_WRAPPER_VALUE_OPTS = {
+    # wrapper basename -> (short option letters taking a value, long names taking a value)
+    "env": ("uCS", ("unset", "chdir", "split-string")),
+    "sudo": ("ugphrTtCD", ("user", "group", "host", "prompt", "role", "type",
+                            "close-from", "chdir", "command-timeout")),
+    "timeout": ("sk", ("signal", "kill-after")),
+    "nice": ("n", ()),
+    "xargs": ("adEILnPs", ("arg-file", "delimiter", "eof", "replace", "lines",
+                            "max-args", "max-procs", "max-chars")),
+    "time": ("of", ("format", "output")),
+    "exec": ("a", ()),
+    "command": ("", ()),
+    "builtin": ("", ()),
+    "nohup": ("", ()),
+}
+
+
+def _skip_wrapper_options(toks, i, base):
+    """Index past wrapper `base`'s options at toks[i:], skipping the
+    separate value word of known value-taking options (env -u FOO,
+    sudo -u user, timeout --signal KILL) and timeout's duration."""
+    short_vals, long_vals = _WRAPPER_VALUE_OPTS.get(base, ("", ()))
+    while i < len(toks):
+        t = toks[i]
+        if t == "--":
+            return i + 1
+        if t == "-":
+            i += 1
+            continue
+        if t.startswith("--"):
+            name = t[2:].split("=", 1)[0]
+            i += 2 if "=" not in t and name in long_vals else 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            cluster = t[1:]
+            takes_next = any(ch in short_vals and pos == len(cluster) - 1
+                             for pos, ch in enumerate(cluster))
+            i += 2 if takes_next else 1
+            continue
+        if base == "timeout" and re.match(r"^\d+(\.\d+)?[smhd]?$", t):
+            return i + 1
+        break
+    return i
+
+
 def strip_prefix(toks):
     i = 0
     while i < len(toks):
         t = toks[i]
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t) or t in WRAPPERS or t in KEYWORDS:
             i += 1
-            if t == "exec":
-                while i < len(toks):
-                    if toks[i] == "-a":
-                        i += 2
-                    elif toks[i].startswith("-a") and len(toks[i]) > 2:
-                        i += 1
-                    elif toks[i] in ("-c", "-l"):
-                        i += 1
-                    elif toks[i] == "--":
-                        i += 1
-                        break
-                    elif toks[i].startswith("-") and toks[i] != "-":
-                        i += 1
-                    else:
-                        break
-            if t in ("timeout", "nice"):
-                while i < len(toks) and (toks[i].startswith("-") or re.match(r"^\d+[smhd]?$", toks[i])):
-                    i += 1
+            if t in WRAPPERS:
+                i = _skip_wrapper_options(toks, i, t)
         elif t.startswith("-") and i > 0 and toks[i - 1] in WRAPPERS:
             i += 1
         else:
@@ -2326,8 +2530,11 @@ class Allowed:
         return False
 
     def commit(self):
+        """Consume used marker lines; False if the marker file cannot be
+        rewritten, so the caller fails closed instead of silently
+        re-authorizing the same line forever."""
         if not self.used:
-            return
+            return True
         try:
             lines = open(self.path, encoding="utf-8").read().splitlines()
             for u in self.used:
@@ -2336,7 +2543,8 @@ class Allowed:
             with open(self.path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines) + ("\n" if lines else ""))
         except (OSError, ValueError):
-            pass
+            return False
+        return True
 
 
 def main():
@@ -2350,8 +2558,8 @@ def main():
         strict = os.environ.get("JSTACK_GUARD_STRICT") == "1"
         reason, warnings = check_command(cmd, data.get("cwd") or os.getcwd(), home,
                                          allowed=allowed, strict=strict)
-        if not reason:
-            allowed.commit()
+        if not reason and not allowed.commit():
+            reason = "allow-once marker could not be consumed; blocked fail-closed."
     except Exception as e:  # safety net: never block on our own failure
         print(f"jstack guard: skipped ({type(e).__name__}: {e})", file=sys.stderr)
         return 0
