@@ -273,6 +273,13 @@ repository settings (required status check, CODEOWNERS on
 `.jstack/quality.json` and workflows, jstack and policy run from the
 protected base, trusted evidence job, no secrets to untrusted jobs).
 
+Known limit of the rerun's bytecode protection: it recognises `python`
+(also behind `env`, `nice`, `timeout` and similar wrappers) and injects
+`-X pycache_prefix` where `-E`, `-I` or an environment drop would
+otherwise bypass it. A nested interpreter behind a shell string such as
+`sh -c "python -E ..."`, or behind a wrapper this does not know, is
+not analysed: it runs with the plain environment only.
+
 ## Shared candidate records (optional plan field)
 
 `candidate_verifications` is a graph-level list. Each entry is a normal

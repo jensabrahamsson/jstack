@@ -1430,6 +1430,30 @@ def _submodule_paths(repo):
     return paths
 
 
+_DIGEST_LIMIT = 64 * 1024 * 1024
+
+
+def _content_digest(path):
+    """sha256 of a dirty file's bytes (link target for a symlink); size and
+    mtime beyond the size limit; stable markers for directories (submodules
+    are snapshotted separately) and unreadable files."""
+    try:
+        info = os.lstat(path)
+        if os.path.islink(path):
+            return "link " + hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        if os.path.isdir(path):
+            return "dir"
+        if info.st_size > _DIGEST_LIMIT:
+            return "large %d %d" % (info.st_size, info.st_mtime_ns)
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return "unreadable"
+
+
 def _status_snapshot(repo, label, depth):
     try:
         proc = subprocess.run(_git_command(repo) + [
@@ -1458,6 +1482,11 @@ def _status_snapshot(repo, label, depth):
         if xy == b"??" and _is_rerun_bytecode(path):
             continue
         kept.append(label + entry.decode("utf-8", "surrogateescape") + "\0")
+        if xy != b"??" and b"D" not in xy:
+            # status shows only " M": further edits of an already-dirty
+            # file would be invisible, so bind its current content.
+            kept.append("content %s\0" % _content_digest(os.path.join(
+                repo, os.fsdecode(path))))
         if source is not None:
             kept.append(label + source.decode("utf-8", "surrogateescape") + "\0")
     submodules = _submodule_paths(repo)
@@ -1475,6 +1504,14 @@ def _status_snapshot(repo, label, depth):
             return None
         kept.append("%s%s HEAD %s\0%s" % (label, name, head.strip(), inner))
     return "".join(kept)
+
+
+def _unreadable_snapshot_parts(snap, evidence_expected,
+                               parts=("head", "diff", "refs", "status", "evidence")):
+    """Components of a workspace snapshot that could not be read. None is a
+    legitimate value only for ``evidence`` without an evidence directory;
+    equal unreadable snapshots must never count as "unchanged"."""
+    return [p for p in parts if snap.get(p) is None and (p != "evidence" or evidence_expected)]
 
 
 def workspace_snapshot(repo, base, evidence_dir=None):
@@ -1641,6 +1678,10 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
     if policy is None:
         gate.update(ok=not blockers, blockers=blockers, advisory=advisory, satisfied=[], rerun=[])
         return gate
+    for part in _unreadable_snapshot_parts(snap, bool(use_evidence and evidence_dir),
+                                           ("refs", "status", "evidence")):
+        block("tamper", "workspace snapshot component %s is unreadable before the rerun "
+              "(fail closed)" % part)
     changed = snap["diff"]
     if snap["head"] != head:
         block("diff", "HEAD %s is not the gate's HEAD %s" % (snap["head"], head))
@@ -1707,6 +1748,9 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
         run = rerun_fn or rerun_commands
         rerun_results = run(repo, commands)
         after = workspace_snapshot(repo, base, evidence_dir if use_evidence else None)
+        for part in _unreadable_snapshot_parts(after, bool(use_evidence and evidence_dir)):
+            block("tamper", "workspace snapshot component %s is unreadable after the rerun "
+                  "(fail closed)" % part)
         if after != snap:
             changed_parts = [k for k in snap if snap[k] != after[k]]
             block("tamper", "workspace or evidence changed during rerun (%s); the change's code "
@@ -1867,6 +1911,9 @@ _PYTHON_NAME_RE = re.compile(r"^(python|pypy)[0-9.]*(d|m|t)?(\.exe)?$")
 # separate value are listed so the value is not mistaken for the command.
 _EXEC_WRAPPERS = {"nice": "n", "nohup": "", "command": "", "exec": "", "time": "",
                   "timeout": "sk", "stdbuf": "ioe", "setsid": "", "ionice": "cnp"}
+# Long options of those wrappers that take a separate value.
+_WRAPPER_LONG_VALUED = ("--signal", "--kill-after", "--adjustment", "--input", "--output",
+                        "--error", "--class", "--classdata", "--pid")
 _PYTHON_VALUE_SHORT = "cmWXQ"  # -c/-m end the options; -W/-X/-Q take a value
 _CACHE_ENV_NAMES = ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")
 
@@ -1889,7 +1936,7 @@ def _env_wrapper_scan(args):
             elif name == "unset":
                 value = arg.split("=", 1)[1] if "=" in arg else (
                     args[index + 1] if index + 1 < len(args) else "")
-                if value.startswith("PYTHON"):
+                if value in _CACHE_ENV_NAMES:
                     strips = strips or "env --unset %s" % value
                 index += 1 if "=" in arg else 2
                 continue
@@ -1899,6 +1946,10 @@ def _env_wrapper_scan(args):
                           "ignore-signal") and "=" not in arg:
                 index += 2
                 continue
+            index += 1
+            continue
+        if arg == "-":  # the old spelling of --ignore-environment
+            strips = strips or "env -"
             index += 1
             continue
         if arg.startswith("-") and len(arg) > 1:
@@ -1911,7 +1962,7 @@ def _env_wrapper_scan(args):
                 elif ch in "uCa":
                     value = letters[pos + 1:] or (
                         args[index + 1] if index + 1 < len(args) else "")
-                    if ch == "u" and value.startswith("PYTHON"):
+                    if ch == "u" and value in _CACHE_ENV_NAMES:
                         strips = strips or "env -u %s" % value
                     if not letters[pos + 1:]:
                         index += 1
@@ -1939,7 +1990,7 @@ def _python_option_scan(args):
         if arg == "--" or arg == "-" or not arg.startswith("-"):
             break
         if arg.startswith("--"):  # --version, --help, ...
-            index += 1
+            index += 2 if arg == "--check-hash-based-pycs" else 1
             continue
         letters = arg[1:]
         for pos, ch in enumerate(letters):
@@ -1972,11 +2023,15 @@ def analyze_rerun_argv(argv):
     -E/-I/-X that belong to a script, to -c/-m arguments or to another tool
     are not a match. A shell string or a wrapper this does not know
     (``sh -c "python -E ..."``) is not analysed."""
-    args = [a for a in argv if isinstance(a, str)]
+    if not argv or not all(isinstance(a, str) for a in argv):
+        return "command must be a non-empty list of strings", None, False
+    args = list(argv)
     strips = None
     index = 0
     while index < len(args):
         name = os.path.basename(args[index])
+        if name[:1] == "g" and (name[1:] in _EXEC_WRAPPERS or name[1:] == "env"):
+            name = name[1:]  # GNU coreutils prefix (gtimeout, genv, ...)
         rest = args[index + 1:]
         if _PYTHON_NAME_RE.match(name):
             ignores, override = _python_option_scan(rest)
@@ -1997,7 +2052,9 @@ def analyze_rerun_argv(argv):
             seen_duration = name != "timeout"
             while pos < len(rest):
                 arg = rest[pos]
-                if arg.startswith("-") and len(arg) > 1 and not arg.lstrip("-").isdigit():
+                if arg.startswith("--") and len(arg) > 2:
+                    pos += 2 if arg in _WRAPPER_LONG_VALUED else 1
+                elif arg.startswith("-") and len(arg) > 1:
                     pos += 2 if len(arg) == 2 and arg[1] in valued else 1
                 elif not seen_duration:
                     seen_duration = True
@@ -2049,11 +2106,15 @@ def rerun_commands(repo, checks, timeout_default=600):
     """Run mandatory command checks now in ``repo`` (cleaned environment).
 
     Returns [{check, result, exit_code, timed_out}]. Never a shell string.
+    An empty or non-string argv fails that check only (reason in the row).
     Python that would ignore that environment (-E/-I, env -i, ...) gets
     ``-B -X pycache_prefix=<dir>`` injected into the executed argv only. A
     check that cannot be protected (its own -X pycache_prefix, or an env
     drop in front of a non-Python command) is reported as a failed rerun
-    with a ``reason`` and is not run (fail closed).
+    with a ``reason`` and is not run (fail closed). A nested interpreter
+    behind a shell string (``sh -c "python -E ..."``) or an unknown wrapper
+    is not analysed and runs with the plain environment only; see the
+    known limits in reference/quality-policy.schema.md.
     """
     results = []
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ")
@@ -2068,7 +2129,9 @@ def rerun_commands(repo, checks, timeout_default=600):
     for check in checks:
         if check.get("kind") != "command" or not check.get("mandatory"):
             continue
-        argv = list(check.get("command") or [])
+        argv = check.get("command")
+        if not isinstance(argv, list):
+            argv = [] if argv is None else [argv]
         timeout = check.get("timeout_seconds") or timeout_default
         invocation = None
         problem, py_index, inject = analyze_rerun_argv(argv)

@@ -334,11 +334,27 @@ class SubmoduleDirt(tq.TempRepo):
         after = q.workspace_snapshot(self.repo, base)
         self.assertNotEqual(before["status"], after["status"])
 
-    def test_further_edit_of_dirty_tracked_submodule_file_changes_snapshot_or_is_stable(self):
+    def test_further_edit_of_dirty_tracked_submodule_file_changes_snapshot(self):
         base, sub, nested = make_submodule_repo(self)
-        a = q.workspace_snapshot(self.repo, base)
-        b = q.workspace_snapshot(self.repo, base)
-        self.assertEqual(a, b)  # clean, unchanged submodules are stable
+        write(os.path.join(sub, "m.txt"), "dirty\n")
+        before = q.workspace_snapshot(self.repo, base)
+        self.assertEqual(before, q.workspace_snapshot(self.repo, base))  # stable
+        write(os.path.join(sub, "m.txt"), "dirty differently\n")
+        self.assertNotEqual(before["status"], q.workspace_snapshot(self.repo, base)["status"])
+        write(os.path.join(nested, "i.txt"), "dirty\n")
+        before = q.workspace_snapshot(self.repo, base)
+        write(os.path.join(nested, "i.txt"), "dirty again\n")
+        self.assertNotEqual(before["status"], q.workspace_snapshot(self.repo, base)["status"])
+
+    def test_further_edit_of_dirty_tracked_file_in_main_repo_changes_snapshot(self):
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "a.txt"), "one\n")
+        before = q.workspace_snapshot(self.repo, base)
+        self.assertEqual(before, q.workspace_snapshot(self.repo, base))
+        write(os.path.join(self.repo, "a.txt"), "two\n")
+        self.assertNotEqual(before["status"], q.workspace_snapshot(self.repo, base)["status"])
+
 
     def test_submodule_pycache_noise_is_still_ignored(self):
         base, sub, nested = make_submodule_repo(self)
@@ -360,6 +376,132 @@ class SubmoduleDirt(tq.TempRepo):
         git(plain, "add", "-A")
         git(plain, "commit", "-q", "-m", "c")
         self.assertEqual(q.workspace_snapshot(plain, git(plain, "rev-parse", "HEAD"))["status"], "")
+
+class UnreadableSnapshot(tq.TempRepo):
+    def gate(self, snapshots, rerun_mode="both", evidence_dir=None):
+        from test_quality_hardening import ci_policy, graph, resolved_ok
+        pol = ci_policy(checks=[])
+        self.write_policy_file(pol)
+        self.runs = getattr(self, "runs", 0) + 1
+        write(os.path.join(self.repo, "base%d.txt" % self.runs), "b\n")
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a%d.py" % self.runs), "a = 1\n")
+        head = self.commit_all("work")
+        res = resolved_ok(pol)
+        real = q.workspace_snapshot
+        calls = iter(snapshots)
+
+        def fake(repo, base_, evidence=None):
+            snap = real(repo, base_, evidence)
+            patch = next(calls)
+            snap.update(patch)
+            return snap
+        with mock.patch.object(q, "workspace_snapshot", fake):
+            return q.evaluate_ci_gate(graph(), res, res, self.repo, base, head,
+                                      rerun_mode=rerun_mode, rerun_fn=lambda *a: [],
+                                      evidence_dir=evidence_dir)
+
+    def test_none_status_on_both_sides_is_a_blocker(self):
+        gate = self.gate([{"status": None}, {"status": None}])
+        self.assertFalse(gate["ok"], gate)
+        self.assertTrue(any("status" in b["reason"] and "unreadable" in b["reason"]
+                            for b in gate["blockers"]), gate)
+
+    def test_none_status_only_after_or_only_before_is_a_blocker(self):
+        for patches in ([{}, {"status": None}], [{"status": None}, {}]):
+            gate = self.gate(patches)
+            self.assertFalse(gate["ok"], (patches, gate))
+
+    def test_none_refs_and_diff_after_are_blockers(self):
+        for key in ("refs", "diff", "head"):
+            gate = self.gate([{}, {key: None}])
+            self.assertFalse(gate["ok"], (key, gate))
+
+    def test_legitimate_none_evidence_is_not_a_blocker(self):
+        gate = self.gate([{}, {}])
+        self.assertTrue(gate["ok"], gate)
+
+    def test_legitimate_none_evidence_in_rerun_only_mode_is_not_a_blocker(self):
+        gate = self.gate([{}, {}], rerun_mode="only")
+        self.assertTrue(gate["ok"], gate)
+
+    def test_unreadable_evidence_dir_snapshot_is_a_blocker(self):
+        with tempfile.TemporaryDirectory() as ev:
+            gate = self.gate([{}, {"evidence": None}], evidence_dir=ev)
+            self.assertFalse(gate["ok"], gate)
+
+    def test_broken_submodule_does_not_hide_a_root_plant(self):
+        base, sub, nested = make_submodule_repo(self)
+        with open(os.path.join(sub, ".git"), "w") as handle:
+            handle.write("gitdir: /nonexistent\n")
+        self.assertIsNone(q.workspace_snapshot(self.repo, base)["status"])
+
+
+class ArgvShapes(unittest.TestCase):
+    PY = "python3"
+
+    def an(self, argv):
+        return q.analyze_rerun_argv(argv)
+
+    def test_env_dash_and_wrapper_long_options_and_digits_inject(self):
+        for argv in (["env", "-", self.PY, "-c", "pass"],
+                     ["timeout", "--signal", "KILL", "9", self.PY, "-E"],
+                     ["timeout", "--signal=KILL", "9", self.PY, "-E"],
+                     ["timeout", "--kill-after", "5", "9", self.PY, "-E"],
+                     ["nice", "-5", self.PY, "-E"],
+                     ["nice", "--adjustment", "5", self.PY, "-E"],
+                     ["gtimeout", "9", self.PY, "-E"],
+                     ["gnice", "-n", "5", self.PY, "-E"],
+                     ["genv", "-i", self.PY],
+                     [self.PY, "--check-hash-based-pycs", "always", "-E", "-c", "pass"]):
+            problem, index, inject = self.an(argv)
+            self.assertIsNone(problem, argv)
+            self.assertTrue(inject, argv)
+            self.assertEqual(argv[index], self.PY, argv)
+
+    def test_override_behind_those_shapes_is_blocked(self):
+        for argv in (["timeout", "--signal", "KILL", "9", self.PY, "-X", "pycache_prefix=/x"],
+                     [self.PY, "--check-hash-based-pycs", "always", "-X", "pycache_prefix=/x"],
+                     ["gtimeout", "9", self.PY, "-Xpycache_prefix=/x"]):
+            self.assertIn("pycache_prefix", self.an(argv)[0] or "", argv)
+
+    def test_only_cache_variables_count_as_dropping_protection(self):
+        self.assertEqual(self.an(["env", "-u", "PYTHONPATH", "make", "test"]), (None, None, False))
+        self.assertEqual(self.an(["env", "--unset=PYTHONHOME", "make"]), (None, None, False))
+        self.assertIsNotNone(self.an(["env", "-u", "PYTHONPYCACHEPREFIX", "make"])[0])
+        self.assertIsNotNone(self.an(["env", "--unset", "PYTHONDONTWRITEBYTECODE", "make"])[0])
+        self.assertTrue(self.an(["env", "-u", "PYTHONPYCACHEPREFIX", self.PY])[2])
+        self.assertFalse(self.an(["env", "-u", "PYTHONPATH", self.PY, "-c", "pass"])[2])
+
+    def test_env_u_pythonpath_runs_normally(self):
+        with tempfile.TemporaryDirectory() as repo:
+            res = q.rerun_commands(repo, [command_check("c", ["env", "-u", "PYTHONPATH", "true"])])[0]
+        self.assertEqual(res["result"], "pass", res)
+
+    def test_empty_and_malformed_argv_fail_that_check_only(self):
+        with tempfile.TemporaryDirectory() as repo:
+            checks = [command_check("empty", []),
+                      command_check("bytes", [sys.executable, b"-E", b"-c", b"pass"]),
+                      command_check("num", [sys.executable, 3]),
+                      command_check("str", "python3 -c pass"),
+                      command_check("ok", [sys.executable, "-c", "pass"])]
+            checks.append({"id": "none", "kind": "command", "mandatory": True})
+            rows = {r["check"]: r for r in q.rerun_commands(repo, checks)}
+        for cid in ("empty", "bytes", "num", "str", "none"):
+            self.assertEqual(rows[cid]["result"], "fail", cid)
+            self.assertIsNone(rows[cid]["exit_code"], cid)
+            self.assertIn("reason", rows[cid], cid)
+        self.assertEqual(rows["ok"]["result"], "pass", rows)
+
+    def test_docs_state_the_shell_string_limit(self):
+        self.assertIn("not analysed", q.rerun_commands.__doc__)
+        schema = os.path.join(os.path.dirname(__file__), "..", "reference",
+                              "quality-policy.schema.md")
+        with open(schema, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("sh -c", text)
+        self.assertIn("not analysed", text)
+
 
 
 if __name__ == "__main__":
