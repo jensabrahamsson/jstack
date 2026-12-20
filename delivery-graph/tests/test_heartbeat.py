@@ -535,6 +535,41 @@ class RepairTests(Base):
         self.assertIn("installed ", out.getvalue())
         self.assertNotIn("already", out.getvalue())
 
+    def test_runner_exception_during_bootstrap_rolls_back_and_retry_bootstraps(self):
+        def raising(cmd, **kw):
+            if "bootstrap" in cmd or "enable" in cmd:
+                raise FileNotFoundError(cmd[0])
+            self.runner.calls.append(list(cmd))
+            return (0, "")
+        self.ctx.runner = raising
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError):
+                self.install()
+        self.assertFalse(os.path.exists(self.spec()["plist_path"]))
+        self.ctx.runner = self.runner
+        self.runner.calls.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(), 0)
+        self.assertNotIn("already installed", out.getvalue())
+        self.assertIn(["launchctl", "bootstrap", "gui/501", self.spec()["plist_path"]],
+                      self.runner.calls)
+
+    def test_update_graph_attribute_error_rolls_back(self):
+        # tasks=['bad'] + status markers: save_plan -> render_status raises
+        # AttributeError (str has no .get) after the job was bootstrapped.
+        graph = {"version": 1, "questions": [], "tasks": ["bad"]}
+        text = ("# Plan\n```jstack-graph\n%s\n```\n%s\nold\n%s\n"
+                % (json.dumps(graph), jc.VIEW_START, jc.VIEW_END))
+        with open(self.plan, "w") as fh:
+            fh.write(text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(AttributeError):
+                self.install()
+        self.assertFalse(os.path.exists(self.spec()["plist_path"]))
+        self.assertIn(["launchctl", "bootout", "gui/501/" + self.spec()["label"]],
+                      self.runner.calls)
+
     def test_reinstall_with_new_until_updates(self):
         self.quiet_install()
         new = "2026-12-20T10:00:00+01:00"
@@ -878,6 +913,45 @@ class AuditFixTests(Base):
             winners = [pid for ok, pid in results if ok]
             self.assertEqual(len(winners), 1, (rnd, results))
             self.assertEqual([n for n in os.listdir(state) if ".stale." in n], [], rnd)
+
+    def test_pid_alive_accepts_only_real_ints_and_digit_strings(self):
+        self.assertTrue(hb._pid_alive(os.getpid()))
+        self.assertTrue(hb._pid_alive(str(os.getpid())))
+        for not_alive in (True, False, 0, -1, 1.0, float(os.getpid()), 123.0,
+                          float("nan"), float("inf"), float("-inf"), None,
+                          [], [os.getpid()], {}, "", " ", "abc", "12a", "1.0",
+                          "-1", "0", "+%d" % os.getpid(), object()):
+            self.assertFalse(hb._pid_alive(not_alive), repr(not_alive))
+        self.assertFalse(hb._pid_alive(999999999))
+        self.assertFalse(hb._pid_alive("999999999"))
+        self.assertFalse(hb._pid_alive(10 ** 30))
+
+    def test_release_mismatch_leaves_grave_and_never_deletes_foreign_lock(self):
+        lock = os.path.join(self.state, "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write(str(os.getpid()))
+        real = os.rename
+        done = []
+
+        def racing(src, dst):
+            real(src, dst)
+            if src == lock and ".release." in dst and not done:
+                done.append(1)
+                # the grave is no longer the judged lock, and a foreign
+                # lock has appeared at the lock path before any restore
+                with open(os.path.join(dst, "pid"), "w") as fh:
+                    fh.write("999")
+                os.mkdir(lock)
+                with open(os.path.join(lock, "pid"), "w") as fh:
+                    fh.write("424242")
+            return None
+
+        with unittest.mock.patch.object(hb.os, "rename", racing):
+            hb.release_run_lock(self.state)
+        self.assertEqual(open(os.path.join(lock, "pid")).read(), "424242")
+        graves = [n for n in os.listdir(self.state) if ".release." in n]
+        self.assertEqual(len(graves), 1)  # residue left, never deleted blindly
 
     def test_release_only_removes_own_lock(self):
         lock = os.path.join(self.state, "run.lock")

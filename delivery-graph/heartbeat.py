@@ -637,18 +637,29 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
         _write(spec["service_path"], service)
         _write(spec["timer_path"], timer)
     install_cmds, _ = scheduler_commands(spec)
-    for cmd in install_cmds:
-        rc, out = ctx.runner(cmd)
-        if rc != 0:
-            _remove_job(ctx, spec)  # roll back: a retry must not see a phantom install
-            raise HeartbeatError("%s failed (rc=%s): %s; rolled back"
-                                 % (shlex.join(cmd), rc, out.strip()))
+    cmd = install_cmds[-1] if install_cmds else []
+    try:
+        for cmd in install_cmds:
+            rc, out = ctx.runner(cmd)
+            if rc != 0:
+                raise HeartbeatError("%s failed (rc=%s): %s; rolled back"
+                                     % (shlex.join(cmd), rc, out.strip()))
+    except HeartbeatError:
+        _remove_job(ctx, spec)  # roll back: a retry must not see a phantom install
+        raise
+    except Exception as exc:
+        # The runner itself failed (e.g. launchctl/systemctl missing): the
+        # plist/unit files are already on disk, so roll back before surfacing.
+        _remove_job(ctx, spec)
+        raise HeartbeatError("%s failed: %s; rolled back"
+                             % (shlex.join(cmd), exc)) from exc
     try:
         _update_graph(plan, record_heartbeat)
-    except (HeartbeatError, _jc().PlanError, OSError):
-        # Mandate moved under us, or the plan could not be saved: the scheduler
-        # job is already bootstrapped, so roll it back either way (a retry must
-        # not see a phantom install whose graph record was never written).
+    except Exception:
+        # Mandate moved under us, the plan could not be saved, or saving
+        # raised anything else: the scheduler job is already bootstrapped,
+        # so roll it back either way (a retry must not see a phantom
+        # install whose graph record was never written).
         _remove_job(ctx, spec)
         raise
     print("installed %s (every %ds until %s); wrapper %s" % (spec["label"], interval, until, spec["wrapper"]))
@@ -667,7 +678,11 @@ def _remove_job(ctx, spec):
         except OSError:
             pass
     for cmd in uninstall_cmds:
-        ctx.runner(cmd)
+        try:
+            ctx.runner(cmd)
+        except Exception:
+            pass  # best-effort stop: files are already removed, and a missing
+            # scheduler binary must not mask the rollback in progress
 
 
 def uninstall(ctx, plan, repo, purge=False):
@@ -798,15 +813,35 @@ def graph_line(graph):
 # --------------------------------------------------------------------------
 
 def _pid_alive(pid):
+    """True only for a plausible live pid: a real int (not bool) or a digit string.
+
+    Floats (including NaN/Inf), bools, None and containers are corrupt pids
+    from tampered JSON/files, never live: int(True) is 1 and int(1.0) names
+    a real pid, so coercing them would report a stranger's process as ours.
+    Non-positive values are rejected before kill (0/-1 name process groups)."""
+    if isinstance(pid, bool):
+        return False
+    if isinstance(pid, int):
+        value = pid
+    elif isinstance(pid, str):
+        text = pid.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return False
+        try:
+            value = int(text)
+        except ValueError:
+            return False
+    else:
+        return False
+    if value <= 0:
+        return False
     try:
-        os.kill(int(pid), 0)
+        os.kill(value, 0)
     except ProcessLookupError:
         return False
-    except TypeError:
-        return False  # corrupt pid (e.g. a list from tampered info.json): not alive
-    except (PermissionError, ValueError, OverflowError):
-        return True if not isinstance(pid, str) or pid.isdigit() else False
-    except OSError:
+    except PermissionError:
+        return True
+    except (OverflowError, OSError):
         return False
     return True
 
@@ -850,6 +885,51 @@ def _run_mutex(state):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def _rmdir_if_empty(path):
+    try:
+        os.rmdir(path)
+    except OSError:
+        pass
+
+
+def _restore_lock(grave, lock):
+    """Put a mistakenly renamed lock back without clobbering a foreign lock.
+
+    The stdlib has no atomic no-replace rename for directories, and
+    os.rename onto an existing empty directory succeeds, so a plain
+    rename-back can replace a foreign lock created after the check that
+    the path was free. Instead claim the lock path with an atomic
+    os.mkdir (which fails if a foreign lock already appeared), move the
+    grave's entries into the claimed directory, then rmdir the grave.
+    If the claim or a move fails, leave the grave in place as residue
+    and delete nothing foreign: a leaked grave (a unique .stale./
+    .release. name in the state dir) is harmless, since acquirers ignore
+    it and it never blocks; deleting it could remove a live lock. The
+    residue needs manual cleanup eventually, but it is never unsafe."""
+    try:
+        os.mkdir(lock)
+    except OSError:
+        return False  # path appeared (or cannot be claimed): leave the grave, touch nothing
+    try:
+        names = os.listdir(grave)
+    except OSError:
+        _rmdir_if_empty(lock)  # drop only our empty claim, never a foreign lock
+        return False
+    names.sort(key=lambda name: (name != "pid", name))  # pid first: a partial restore still names its owner
+    try:
+        for name in names:
+            os.rename(os.path.join(grave, name), os.path.join(lock, name))
+    except OSError:
+        try:
+            if not os.listdir(lock):
+                _rmdir_if_empty(lock)
+        except OSError:
+            pass
+        return False  # leave the grave residue rather than delete anything foreign
+    _rmdir_if_empty(grave)
+    return True
+
+
 def acquire_run_lock(ctx, state, stale_after):
     with _run_mutex(state):
         return _acquire_run_lock(ctx, state, stale_after)
@@ -881,11 +961,8 @@ def _acquire_run_lock(ctx, state, stale_after):
             except OSError:
                 continue
             if _lock_identity(grave) != judged:
-                if not os.path.lexists(lock):
-                    try:
-                        os.rename(grave, lock)  # not what was judged stale: restore it
-                    except OSError:
-                        pass  # leave the grave in place rather than delete a possibly live lock
+                _restore_lock(grave, lock)  # not what was judged stale: restore it
+                # (a grave residue is left in place if the restore fails; see _restore_lock)
                 return False
             _rmtree(grave)
             continue
@@ -918,11 +995,8 @@ def release_run_lock(state):
     except OSError:
         return
     if _lock_identity(grave) != judged:
-        if not os.path.lexists(lock):
-            try:
-                os.rename(grave, lock)  # not the lock we judged: restore it
-            except OSError:
-                pass  # leave the grave in place rather than clobber a live lock
+        _restore_lock(grave, lock)  # not the lock we judged: restore it
+        # (a grave residue is left in place if the restore fails; see _restore_lock)
         return
     _rmtree(grave)
 
