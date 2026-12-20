@@ -354,7 +354,8 @@ class TestSnapshotMatchesStatus(CockpitCase):
         self.assertEqual(snap["frontier"], ["T1"])
         self.assertEqual(snap["tasks"][1]["blocked_by"], ["T1"])
         self.assertEqual(lamp(snap, "graph")["level"], "green")
-        self.assertEqual(len(snap["lamps"]), 11)
+        # No runs in use, so no muse/agy quota lamps: 11 - 2 = 9.
+        self.assertEqual(len(snap["lamps"]), 9)
 
     def test_git_frontier_when_git_unknown(self):
         """No git answers: tips are unknown (None), never fabricated."""
@@ -470,6 +471,10 @@ class TestLampsAndAgents(CockpitCase):
     def test_quota_failure_is_unknown_not_red(self):
         graph = make_graph(task("T1", status="ready"))
         plan = write_plan(self.tmp, graph)
+        runs.write_run(self.runs_dir, run_record())
+        runs.write_run(self.runs_dir, run_record(
+            vendor="agy", attempt=2,
+            run_id=runs.new_run_id("T1", "builder", 2)))
         snap = self.collector(plan).snapshot()
         self.assertEqual(snap["quota"]["muse"]["status"], "unknown")
         self.assertIsNone(snap["quota"]["muse"]["weekly_used_percent"])
@@ -477,7 +482,8 @@ class TestLampsAndAgents(CockpitCase):
         self.assertEqual(lamp(snap, "agy_quota")["level"], "unknown")
 
     def test_quota_thresholds(self):
-        base = {"tasks": [], "warnings": {"restart": []}, "runs": [],
+        base = {"tasks": [], "warnings": {"restart": []},
+                "runs": [{"vendor": "muse"}, {"vendor": "agy"}],
                 "worktrees": [], "heartbeat": {}, "questions": [],
                 "mandate": {}, "validation_errors": [],
                 "quota": {"muse": {"status": "ok", "weekly_used_percent": 96.0,
@@ -525,6 +531,24 @@ class TestLampsAndAgents(CockpitCase):
         self.assertIn("muse_quota", ids)
         self.assertNotIn("agy_quota", ids)
 
+    def test_quota_lamps_absent_when_no_runs_in_use(self):
+        # Strict rule: with no runs at all (overview / zero-run
+        # project) there is no quota lamp, even when quota data was
+        # collected for the account.
+        base = {"tasks": [], "warnings": {"restart": []}, "runs": [],
+                "worktrees": [], "heartbeat": {}, "questions": [],
+                "mandate": {}, "validation_errors": [],
+                "quota": {"muse": {"status": "ok", "weekly_used_percent": 96.0,
+                                   "window_used_percent": 10.0},
+                          "agy": {"status": "ok", "min_remaining_fraction": 0.0}}}
+        ids = [l["id"] for l in cockpit.warning_lights(base)]
+        self.assertNotIn("muse_quota", ids)
+        self.assertNotIn("agy_quota", ids)
+        base["runs"] = [{"vendor": "agy", "liveness": "dead"}]
+        ids = [l["id"] for l in cockpit.warning_lights(base)]
+        self.assertNotIn("muse_quota", ids)
+        self.assertIn("agy_quota", ids)
+
     @unittest.skipUnless(shutil.which("node"), "node not available")
     def test_quota_panel_shows_cost_not_gauges_for_api_vendors(self):
         # Used API vendor (no subscription quota returned): no gauges,
@@ -549,6 +573,64 @@ class TestLampsAndAgents(CockpitCase):
         rendered = render_page_js(snap, "panelQuota(SNAPSHOT)")
         self.assertIn("Muse account · window", rendered)
         self.assertIn("Cost (API billing)", rendered)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_quota_gauges_absent_without_runs_in_use(self):
+        # Overview snapshots carry no runs key and a zero-run project
+        # has none either: strict rule shows no gauge for any vendor,
+        # so the overview falls back to its no-data note.
+        snap = {"project": {"name": "x"}, "tasks": [], "frontier": [],
+                "lamps": [], "generated_at": NOW.isoformat(),
+                "poll_seconds": 300,
+                "quota": {"muse": {"status": "ok", "window_used_percent": 5.0,
+                                   "weekly_used_percent": 5.0},
+                          "agy": {"status": "ok", "min_remaining_fraction": 0.5,
+                                  "buckets": []}}}
+        self.assertEqual(render_page_js(snap, "quotaGauges(SNAPSHOT)"), "")
+        snap["runs"] = []
+        self.assertEqual(render_page_js(snap, "quotaGauges(SNAPSHOT)"), "")
+        overview = dict(snap, mode="overview", projects=[], registry={},
+                        errors=[], quota_shared_note="shared note")
+        del overview["runs"]
+        rendered = render_page_js(
+            overview,
+            "(renderOverview(SNAPSHOT), document.getElementById('app').innerHTML)")
+        self.assertIn("No subscription quota data for any account.", rendered)
+        self.assertNotIn("Muse account · window", rendered)
+        # Control: a used subscription vendor brings its gauge back.
+        snap["runs"] = [{"vendor": "muse"}]
+        rendered = render_page_js(snap, "quotaGauges(SNAPSHOT)")
+        self.assertIn("Muse account · window", rendered)
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_used_subscription_vendor_with_unknown_quota_is_not_api_cost(self):
+        # Used muse/agy whose quota collection failed (status != ok,
+        # no percents) is subscription-with-unknown-quota, not API:
+        # no cost row for it, and the panel says its quota is unknown.
+        snap = {"project": {"name": "x"}, "tasks": [], "frontier": [],
+                "lamps": [], "generated_at": NOW.isoformat(),
+                "poll_seconds": 300,
+                "runs": [{"vendor": "muse"}],
+                "quota": {"muse": {"status": "unknown",
+                                   "window_used_percent": None,
+                                   "weekly_used_percent": None},
+                          "agy": {"status": "unknown",
+                                  "min_remaining_fraction": None,
+                                  "buckets": []}}}
+        rendered = render_page_js(snap, "panelQuota(SNAPSHOT)")
+        self.assertIn("Muse quota unknown", rendered)
+        self.assertNotIn("muse cost", rendered)
+        self.assertNotIn("Cost (API billing)", rendered)
+        snap["runs"] = [{"vendor": "agy"}]
+        rendered = render_page_js(snap, "panelQuota(SNAPSHOT)")
+        self.assertIn("Agy quota unknown", rendered)
+        self.assertNotIn("agy cost", rendered)
+        # An API vendor alongside still gets its own cost row.
+        snap["runs"] = [{"vendor": "muse"}, {"vendor": "codex"}]
+        rendered = render_page_js(snap, "panelQuota(SNAPSHOT)")
+        self.assertIn("Muse quota unknown", rendered)
+        self.assertNotIn("muse cost", rendered)
+        self.assertIn("codex cost", rendered)
 
     def test_autopilot_red_when_expired_or_not_loaded(self):
         self.write_heartbeat(cfg_until="2026-12-11T09:00:00+00:00")
@@ -1438,7 +1520,8 @@ class TestMultiProject(CockpitCase):
         self.assertEqual(by_id[alpha["id"]]["worst_level"], "unknown")
         for card in by_id.values():
             self.assertEqual(card["counts"]["total_tasks"], 1)
-            self.assertEqual(len(card["lamps"]), 11)
+            # No runs in use, so no muse/agy quota lamps: 11 - 2 = 9.
+            self.assertEqual(len(card["lamps"]), 9)
 
     def test_quota_fetched_once_for_all_projects(self):
         """AC3: within the quota cache, both projects share one fetch."""

@@ -164,7 +164,7 @@ def _secret_path_reason(path):
     for part in parts[:-1]:
         lowered = part.lower()
         if (lowered in _SECRET_DIR_NAMES or lowered.startswith(".env")
-                or lowered.lstrip(".") in ("secret", "secrets")):
+                or "secret" in lowered):
             return "under secret directory %s" % part
     base = parts[-1].lower() if parts else ""
     if "env" in base.split("."):
@@ -174,8 +174,11 @@ def _secret_path_reason(path):
             return "key file name"
     if base.endswith(_SECRET_SUFFIXES):
         return "key file suffix"
+    # "token" must be a delimited name part (_ - . or exact), so
+    # ordinary words containing it (tokenizer.md) are not refused.
     if ("credential" in base or "secret" in base
-            or "password" in base or "token" in base):
+            or "password" in base
+            or "token" in re.split(r"[_\-.]", base)):
         return "secret-like file name"
     return None
 

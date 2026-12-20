@@ -1494,7 +1494,8 @@ def _git_available(snapshot):
 
 
 def warning_lights(snapshot):
-    """The eleven v1 lamps. Levels: green, amber, red, unknown.
+    """The v1 lamps (quota lamps only for vendors in use).
+    Levels: green, amber, red, unknown.
 
     Rules follow round 2 section 6 exactly, with R4's quota cache
     behind the collectors. Unknown is grey, never green and never a
@@ -1677,10 +1678,11 @@ def warning_lights(snapshot):
     # Quota lamps exist only for vendors in use: a subscription lamp for
     # an account nobody is running is noise, and API-billed vendors have
     # no quota to lamp (cost is their meter, shown in the quota panel).
+    # Strict: with no runs in use there is no quota lamp at all.
     used_vendors = {str(r.get("vendor") or "").lower()
                     for r in runs if isinstance(r, dict)}
     muse = quota.get("muse") or {}
-    if used_vendors and "muse" not in used_vendors:
+    if "muse" not in used_vendors:
         pass
     elif muse.get("status") != "ok":
         lamps.append(_lamp("muse_quota", "unknown", "Muse quota",
@@ -1706,7 +1708,7 @@ def warning_lights(snapshot):
                                "%.0f%% of the weekly window used" % weekly))
 
     agy = quota.get("agy") or {}
-    if used_vendors and "agy" not in used_vendors:
+    if "agy" not in used_vendors:
         pass
     elif agy.get("status") != "ok" or agy.get("min_remaining_fraction") is None:
         lamps.append(_lamp("agy_quota", "unknown", "Agy quota",
@@ -2930,10 +2932,22 @@ function subscriptionVendors(p){
   // A subscription gauge exists only when the vendor is in use AND its
   // usage command actually returned quota data: returned allowance/quota
   // is the subscription evidence. API-billed vendors return none.
+  // Strict: no runs in use (overview snapshot, zero-run project) means
+  // no gauge for any vendor.
   const q=p.quota||{}, used=usedVendors(p), out=[];
   const muse=q.muse||{}, agy=q.agy||{};
-  if((!used.length || used.includes("muse")) && (muse.window_used_percent!=null || muse.weekly_used_percent!=null)) out.push("muse");
-  if((!used.length || used.includes("agy")) && agy.min_remaining_fraction!=null) out.push("agy");
+  if(used.includes("muse") && (muse.window_used_percent!=null || muse.weekly_used_percent!=null)) out.push("muse");
+  if(used.includes("agy") && agy.min_remaining_fraction!=null) out.push("agy");
+  return out;
+}
+function quotaUnknownVendors(p){
+  // A used subscription vendor whose quota collection failed (status
+  // != "ok", no percents returned) is subscription-with-unknown-quota,
+  // never API-billed: it gets no cost row, only this unknown note.
+  const q=p.quota||{}, used=usedVendors(p), out=[];
+  const muse=q.muse||{}, agy=q.agy||{};
+  if(used.includes("muse") && muse.status!=="ok" && muse.window_used_percent==null && muse.weekly_used_percent==null) out.push("muse");
+  if(used.includes("agy") && agy.status!=="ok" && agy.min_remaining_fraction==null) out.push("agy");
   return out;
 }
 function quotaGauges(p){
@@ -2951,8 +2965,8 @@ function quotaGauges(p){
   return out;
 }
 function costRows(p){
-  const used=usedVendors(p), sub=subscriptionVendors(p);
-  const api=used.filter(v=>!sub.includes(v));
+  const used=usedVendors(p), sub=subscriptionVendors(p), unknownQ=quotaUnknownVendors(p);
+  const api=used.filter(v=>!sub.includes(v) && !unknownQ.includes(v));
   const rows=api.map(v=>"<dt>"+esc(v)+" cost</dt><dd>"+(v==="codex" ? "measured by openai-usage (source: Codex ledgers) — not shown here" : "unknown — no cost source connected")+"</dd>").join("");
   return rows;
 }
@@ -3062,12 +3076,15 @@ function panelAgents(p){
 function panelQuota(p){
   const agy=(p.quota||{}).agy||{};
   const gauges=quotaGauges(p), costs=costRows(p), used=usedVendors(p);
+  const unknownQ=quotaUnknownVendors(p);
+  const unknownNote = unknownQ.length ? '<p class="faint">'+unknownQ.map(v=>(v==="muse"?"Muse":"Agy")+" quota unknown for "+esc(v)+" — subscription quota collection failed; not API billing, so no cost row is shown").join("; ")+".</p>" : "";
   const bucketRows = subscriptionVendors(p).includes("agy") ? (agy.buckets||[]).map(b=>"<tr><td>"+esc(b.name||"unknown")+"</td><td class='num'>"+(b.remaining_fraction==null?"unknown":Math.round(b.remaining_fraction*100)+" %")+"</td><td>"+esc(b.reset_time||"unknown")+"</td></tr>").join("") : "";
   return '<section class="panel span5"><header><h2>Quota and cost</h2><span class="src">muse usage · agy usage</span></header>' +
     (gauges? '<div class="gauges">'+gauges+"</div>" : "") +
     (bucketRows? '<h3 class="mt12">Agy groups</h3><div class="tablewrap"><table class="minw280"><thead><tr><th>Group</th><th>Left</th><th>Resets</th></tr></thead><tbody>'+bucketRows+"</tbody></table></div>" : "") +
     (costs? '<h3 class="mt12">Cost (API billing)</h3><dl class="kv mt10">'+costs+"</dl>" : "") +
-    (used.length && !gauges ? '<p class="faint">No subscription quota applies to the vendors in use. For API billing, cost is the meter that matters.</p>' : "") +
+    unknownNote +
+    (used.length && !gauges && !unknownQ.length ? '<p class="faint">No subscription quota applies to the vendors in use. For API billing, cost is the meter that matters.</p>' : "") +
     '<p class="faint">'+esc(p.quota_shared_note||"")+" Quota gauges show subscription account state only, and can never price an individual agent.</p></section>";
 }
 function panelEvidence(p){

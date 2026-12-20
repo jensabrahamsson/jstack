@@ -279,6 +279,36 @@ class TestHashDeclared(unittest.TestCase):
             with self.assertRaises(runs.RunError, msg=messy):
                 runs.hash_file_declared(part, self.repo)
 
+    def test_secret_containing_directory_names_refused(self):
+        # Directory components containing "secret" are secret-like,
+        # like basenames: my-secrets, secret-data, secrets.d.
+        for rel in ("my-secrets/api.txt", "secret-data/app.json",
+                    "secrets.d/config.txt", "deep/my-secrets/api.txt"):
+            part = os.path.join(self.repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(part), exist_ok=True)
+            with open(part, "w") as handle:
+                handle.write("sentinel\n")
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared(rel, self.repo)
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared(part, self.repo)
+
+    def test_tokenizer_filename_allowed_token_parts_refused(self):
+        # "token" must be a delimited name part: ordinary words that
+        # merely contain it (tokenizer.md) pass, while a real token
+        # part (api_token.txt, token.txt) stays refused.
+        part = os.path.join(self.repo, "sub", "tokenizer.md")
+        with open(part, "w") as handle:
+            handle.write("docs\n")
+        entry = runs.hash_file_declared("sub/tokenizer.md", self.repo)
+        self.assertEqual(entry["path"], "sub/tokenizer.md")
+        for rel in ("api_token.txt", "token.txt"):
+            bad = os.path.join(self.repo, "sub", rel)
+            with open(bad, "w") as handle:
+                handle.write("sentinel\n")
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared("sub/" + rel, self.repo)
+
 
 class TestStorage(unittest.TestCase):
     def setUp(self):
