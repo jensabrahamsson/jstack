@@ -1,5 +1,41 @@
 # Changelog
 
+## 2.0.0 - 2026-12-20
+
+First stable 2.0 release. It consolidates 2.0.0-rc1 to rc5 (entries below) and the review fixes made after rc5. The final test plan is [TESTING-2.0.0.md](TESTING-2.0.0.md).
+
+### Added
+- Everything from the release candidates: project-configurable quality checks and `jstack quality` (policy, preflight, gate, `next`, `advance`, readiness with `required_checks` and `bind_run`), candidate verification in a clean checkout (`run-verification --candidate-worktree`) with shared candidate evidence, the external-enforcer result contract, the Cockpit quality view and run timeline, and `jstack cockpit --open`, `--stop` and `--poll-seconds`.
+- J-stack website (`site/`, Astro) and a 2.0.0 test plan. The site's release label is derived from the version string.
+- Cockpit shows quota meters and lamps only for vendors that appear in the project's runs and return subscription quota data. Other used vendors show a Cost row; the Codex cost row names `openai-usage` as its source. A used `muse` or `agy` vendor whose quota collection failed is shown as quota unknown, never as API billing.
+
+### Changed
+- Cockpit no longer promises a future version ("in v1", "in v2") in user-facing text; a regression test enforces it.
+- The quality gate fails closed on more inputs:
+  - Revisions that look like command options are refused, and `--task` is refused in CI mode, which always evaluates the whole graph.
+  - A CI review counts only when it cites a registered reviewer run that exited with code 0, declared the required skill and reviewed the same revision. One run backs one review.
+  - One planning-scoped task constrains the whole combined diff, and readiness tasks must exist in the trusted base plan.
+  - CI compares the work tree before and after rerunning commands, including untracked files, the content of modified files and initialised submodules. If any part of that state cannot be read, the gate blocks.
+- Reruns of policy commands keep Python bytecode in a fresh directory per check, outside the repository. Python run with `-I`, `-E` or `env -i` gets the same protection through `-B -X pycache_prefix=...` in the executed command only; recorded commands and hashes are unchanged. A check that sets its own `-X pycache_prefix` is refused.
+- `runs` refuses more secret-like paths: directories with `secret` or `secrets` as a separate name part, and file names that contain `password` or have `token` or `tokens` as a separate part (trailing digits allowed). Look-alikes such as a `secretary-notes` directory or `tokenizer.md` are accepted.
+- `openai-usage` deduplicates cumulative records per file, round-trips records faithfully, escapes backslashes first, validates attribution entries and records dropped non-scalar entries as a coverage gap.
+
+### Fixed
+- **Guard fail-open closures.** The optional guard (`delegated-autonomy/hooks/guard.py`) now checks text that reaches an interpreter: heredocs, wrappers, stdin-as-code, literal pipes, Python stdin arguments, `xargs` replace options, subshell and function bodies, group and pipeline output, `<(...)` feeds, `echo` escapes (`\xHH`, octal, `\c`), normalised stdin paths, positional parameters (`"$@"`, `shift`), `cat <(...)`, output sent to `>(sh)`, and directory or variable changes made by a called function. A separately budgeted second pass tries single execution paths through conditional code and loops, including the bash and zsh readings of `local`, `declare -g`, `set --` and `$@`, and a coprocess as a subshell; it can only add a block for a concrete forbidden command. Known inputs that crashed the guard, and so let the command through, are fixed. Unresolvable feeds warn by default and block in strict mode.
+- **Heartbeat rollback.** Installation rolls back on plan errors, `OSError`, any bootstrap or graph exception, and `KeyboardInterrupt`/`SystemExit` (re-raised unchanged). Codex config is isolated, a corrupt or invalid pid is rejected or tolerated explicitly, and the lock restore revalidates its claim. Reinstalling the same configuration checks that the job is loaded and loads it if it is not; a failing query refuses without changes. Without `fcntl` it fails closed.
+- Cockpit, the scheduler and the MCP server tolerate malformed plan, run and request fields instead of crashing.
+
+### Limits
+- Agents are not launched automatically. The coordinator writes the briefs, launches agents, assigns repairs and runs the commands.
+- The guard is an optional best-effort safety net that reads shell text, not a sandbox. Anything it cannot resolve is at most warned about unless strict mode is on, and an unexpected internal error allows the command with a warning.
+- The guard reads conditional code and loops approximately. The second pass tries only some execution paths (loops run three rounds or none, one branch differs from the default at a time) within its own budget, so a command hidden behind a path it did not try is not noticed. When the budget runs out, only the main walk's answer counts.
+- An allow-once line is matched once per source command. In rare constructs, such as one `sh -c "$x"` or `eval "$x"` inside a function called twice with different values, one line can allow both commands; a command after a line that was already used can still be blocked.
+- The heartbeat sandbox is verified for `claude` only; it is best effort for `agy` and `codex`. A portable plan does not guarantee equivalent sandboxing across hosts.
+- The external publisher owns signature verification, expiry and revocation of readiness reports; protect its report store independently.
+- Reruns do not analyse Python started inside `sh -c "..."` or by an unknown wrapper, and changes inside an untracked nested Git repository are not detected. See `delivery-graph/reference/quality-policy.schema.md`.
+- Detached Cockpit mode is POSIX-only.
+- The website stays a noindex preview (`PREVIEW = true`); indexing it is a later step, not part of this release.
+
 ## 2.0.0-rc5 - 2026-12-19
 
 Release candidate. Optional `readiness[].required_checks` binds readiness to mandatory strict candidate commands and the rules they must cover; CI requires exactly one result per selected mandatory command (missing, repeated, unknown or inconsistent results are rejected); optional `result.bind_run` passes a fresh `JSTACK_INVOCATION` that the report must echo, so replayed output from an earlier run is rejected. Also includes commit-object and checkout checks, duplicate JSON key rejection and consistent task readiness when required policy is missing. Details in `delivery-graph/reference/quality-policy.schema.md`.

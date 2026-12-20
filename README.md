@@ -2,7 +2,7 @@
 
 **Coordinate coding agents in the tools you already use.**
 
-J-stack 2.0.0-rc5 keeps requirements, task dependencies and verification
+J-stack 2.0.0 keeps requirements, task dependencies and verification
 evidence in a Git project. Use a single task for a small fix. For parallel
 work, give each builder a separate worktree, review its exact revision
 and test the combined candidate once. Open Cockpit to see who is running,
@@ -346,7 +346,7 @@ add `~/jstack/delivery-graph` to `PATH`), and `openai-usage` needs Python
 3.9 or later; both use only the Python standard library. Run all tests from
 the repo root with `sh run_tests.sh` (no dependencies).
 
-**Versioning.** J-stack follows [semver](https://semver.org); this is 2.0.0-rc5 (release candidate).
+**Versioning.** J-stack follows [semver](https://semver.org); this is 2.0.0.
 See [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -444,7 +444,7 @@ Every host starts and versions the core the same way, whatever the
 host:
 
 ```bash
-python3 delivery-graph/jstack --version        # jstack 2.0.0-rc5
+python3 delivery-graph/jstack --version        # jstack 2.0.0
 python3 delivery-graph/jstack version          # core version, then every surface
 python3 delivery-graph/jstack version --json   # machine-readable capabilities
 python3 delivery-graph/jstack_cli.py --plan PLAN.md mcp   # read-only MCP over stdio
@@ -458,15 +458,15 @@ its own version, and whether it is core or a vendor adapter.
 
 | Surface | Owner module | Version | Core or adapter |
 |---|---|---|---|
-| cli | jstack_cli.py | 2.0.0-rc5 | core |
+| cli | jstack_cli.py | 2.0.0 | core |
 | graph | jstack_cli.py | 1 | core |
 | run registry | runs.py | 1 | core |
 | projects registry | projects.py | 1 | core |
 | message queue | messages.py | 1 | core |
 | machine lock | machinelock.py | 1 | core |
-| cockpit | cockpit.py | 2.0.0-rc5 | core |
+| cockpit | cockpit.py | 2.0.0 | core |
 | quality policy | quality.py | 1 | core |
-| mcp server | mcp_server.py | 2.0.0-rc5 | core |
+| mcp server | mcp_server.py | 2.0.0 | core |
 | mcp protocol | mcp_server.py | 2024-11-05 | core |
 | agent profiles | agents.py | unversioned | adapter |
 | heartbeat | heartbeat.py | unversioned | adapter |

@@ -3,7 +3,8 @@ import { fileURLToPath } from 'node:url';
 
 /**
  * Preview mode: while true, every page carries <meta name="robots" content="noindex">.
- * FLIP THIS TO false AT THE 2.0.0 LAUNCH.
+ * Stays true for 2.0.0: the site remains a noindex preview. Flipping this to false
+ * is the later site launch step (planned for about 2.2.0).
  */
 export const PREVIEW = true;
 
@@ -17,7 +18,7 @@ export const OG_IMAGE = '/media/og.png'; // 1200x630, rendered from scripts/og.h
 
 // Fallback used only if the repo source is not reachable at build time.
 // Keep in sync with CORE_VERSION in delivery-graph/jstack_cli.py.
-const FALLBACK_VERSION = '2.0.0-rc4';
+const FALLBACK_VERSION = '2.0.0';
 
 function readVersion(): string {
   try {
@@ -32,7 +33,7 @@ function readVersion(): string {
 }
 export const VERSION = readVersion();
 
-// Derived from VERSION so the label stays correct after the 2.0.0 launch:
+// Derived from VERSION so the label stays correct after the site leaves preview:
 // a hyphen in the semver string marks a prerelease (for example 2.0.0-rc5).
 export const IS_PRERELEASE = VERSION.includes('-');
 export const RELEASE_BASE_VERSION = VERSION.split('-')[0];

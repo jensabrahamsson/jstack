@@ -38,13 +38,19 @@ do not count.
 
 ### Site launch state
 
-At launch, `PREVIEW` in `site/src/config/site.ts` must be `false`
-(`PREVIEW=false`). Build the site (`npm run build` in `site/`) and
-confirm the output carries no `<meta name="robots" content="noindex">`.
-Confirm the header version badge, the hero badge and the Limitations
-section no longer call 2.0.0 a release candidate: the label is derived
-from the version's prerelease suffix, so a final version reads as a
-release.
+For 2.0.0 the site stays a noindex preview: `PREVIEW` in
+`site/src/config/site.ts` must remain `true`. Build the site
+(`npm run build` in `site/`) and confirm every page still carries
+`<meta name="robots" content="noindex">`. Confirm the header version
+badge, the hero badge and the Limitations section no longer call 2.0.0
+a release candidate and do not say the site has launched: the label is
+derived from the version's prerelease suffix, so a final version reads
+as a version, not as a launch.
+
+Setting `PREVIEW=false` (removing the noindex tag) is the later site
+launch step, planned for about 2.2.0. It is not part of the 2.0.0
+release. At that step, rebuild and confirm the output carries no
+`<meta name="robots" content="noindex">`.
 
 ## Report
 
