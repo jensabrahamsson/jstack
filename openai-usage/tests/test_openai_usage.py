@@ -498,6 +498,102 @@ class Privacy(TempDir):
             self.assertNotIn("sk-test", out)
 
 
+class ReleaseReviewFixes(TempDir):
+    def test_cumulative_same_stream_in_two_files_counts_both(self):
+        def snap(seq, inp, out):
+            return {"run": "s", "api": "responses", "model": "gpt-5.5", "service_tier": "default",
+                    "cumulative": True, "stream": "session-1", "seq": seq, "usage": usage(inp, 0, out, 0)}
+        rows = [snap(1, 1000, 100), snap(2, 2500, 300)]
+        first = self.write_jsonl("one.jsonl", rows)
+        second = self.write_jsonl("two.jsonl", rows)
+        r = self.report("--ledger", first, "--ledger", second)
+        self.assertEqual(r["total"]["calls"], 4)
+        self.assertEqual(r["total"]["tokens"]["input"], 5000)
+        self.assertEqual(r["total"]["tokens"]["output"], 600)
+        self.assertEqual(r["coverage"]["duplicates_ignored"], 0)
+
+    def test_records_round_trip_keeps_nontext_and_chat_api(self):
+        row = {"run": "c", "call_id": "chat1", "api": "chat", "model": "gpt-6.1-sol",
+               "service_tier": "default",
+               "usage": {"prompt_tokens": 12000, "completion_tokens": 500,
+                         "prompt_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000,
+                                                   "audio_tokens": 5},
+                         "completion_tokens_details": {"reasoning_tokens": 300}}}
+        led = self.write_jsonl("l.jsonl", [row])
+        self.assertEqual(self.report("--ledger", led)["total"]["status"], "unknown")
+        _, records = run("--ledger", led, "--format", "records")
+        rec = json.loads(records.strip())
+        self.assertEqual(rec["api"], "chat")
+        self.assertIs(rec["nontext"], True)
+        path = os.path.join(self.dir, "records.jsonl")
+        with open(path, "w") as handle:
+            handle.write(records)
+        self.assertEqual(self.report("--ledger", path)["total"]["status"], "unknown")
+
+    def test_records_round_trip_keeps_chat_cache_write_status(self):
+        row = {"run": "c", "call_id": "chat1", "api": "chat", "model": "gpt-6.1-sol",
+               "service_tier": "default",
+               "usage": {"prompt_tokens": 12000, "completion_tokens": 500,
+                         "prompt_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000},
+                         "completion_tokens_details": {"reasoning_tokens": 300}}}
+        led = self.write_jsonl("l.jsonl", [row])
+        first = self.report("--ledger", led)
+        self.assertEqual(first["total"]["status"], "exact")
+        _, records = run("--ledger", led, "--format", "records")
+        path = os.path.join(self.dir, "records.jsonl")
+        with open(path, "w") as handle:
+            handle.write(records)
+        again = self.report("--ledger", path)
+        self.assertEqual(again["total"]["status"], "exact")
+        self.assertEqual(again["total"]["list_price_usd"], first["total"]["list_price_usd"])
+
+    def test_missing_and_malformed_attribution_are_gaps_not_crashes(self):
+        led = self.write_jsonl("l.jsonl", [responses("a", "gpt-5.5", usage(1000, 0, 100, 0))])
+        code, out = run("--attribution", os.path.join(self.dir, "nope.json"), "--ledger", led,
+                        "--codex-home", self.dir, "--format", "json")
+        self.assertEqual(code, 0)
+        r = json.loads(out)
+        self.assertIn("nope.json", r["coverage"]["files_not_readable"])
+        self.assertEqual(r["total"]["calls"], 1)
+        bad = os.path.join(self.dir, "bad.json")
+        with open(bad, "w") as handle:
+            handle.write("{not json")
+        code, out = run("--attribution", bad, "--ledger", led, "--codex-home", self.dir,
+                        "--format", "json")
+        self.assertEqual(code, 0)
+        r = json.loads(out)
+        self.assertIn("bad.json", r["coverage"]["files_not_readable"])
+        self.assertEqual(r["total"]["calls"], 1)
+
+    def test_id_less_turn_records_stay_unknown_model(self):
+        def usage_rec(rid, turn):
+            payload = {"response_id": rid, "thread_id": "t",
+                       "usage": {"input_tokens": 1000, "output_tokens": 10}}
+            if turn is not None:
+                payload["turn_id"] = turn
+            return {"type": "token_usage_record", "payload": payload}
+        rows = [{"type": "session_meta", "payload": {"id": "t", "session_id": "t"}},
+                {"type": "turn_context", "payload": {"model": "gpt-6.1-terra"}},
+                usage_rec("r1", None),
+                {"type": "turn_context", "payload": {"turn_id": "t1", "model": "gpt-6.1-terra"}},
+                usage_rec("r2", "t1")]
+        r = self.report("--codex-session", self.write_jsonl("s/t.jsonl", rows))
+        self.assertEqual(r["by_model"]["unknown model"]["calls"], 1)
+        self.assertEqual(r["by_model"]["gpt-6.1-terra"]["calls"], 1)
+
+    def test_markdown_escapes_pipes_and_newlines_in_table_cells(self):
+        led = self.write_jsonl("l.jsonl", [responses("a", "gpt-5.5|evil\n| forged", usage(1000, 0, 100, 0))])
+        _, md = run("--ledger", led)
+        self.assertIn("gpt-5.5\\|evil \\| forged", md)
+        self.assertNotIn("\n| forged", md)
+        attr = self.write_json("a.json", {"runs": [
+            {"id": "r1", "source": "ledger", "role": "a|b", "task": "t\nu", "attempt": 1}]})
+        led2 = self.write_jsonl("l2.jsonl", [responses("a", "gpt-5.5", usage(1000, 0, 100, 0))])
+        _, md = run("--attribution", attr, "--ledger", led2)
+        self.assertIn("a\\|b / t u / 1", md)
+        self.assertNotIn("a|b", md)
+
+
 class Example(unittest.TestCase):
     ARGS = ["--attribution", os.path.join(EXAMPLE, "attribution.json"),
             "--codex-home", os.path.join(EXAMPLE, "codex"), "--ledger", os.path.join(EXAMPLE, "ledger.jsonl")]

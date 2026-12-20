@@ -158,7 +158,9 @@ def parse_codex_file(path, tier_map):
         ts = short_str(event.get("timestamp"), 40)
         if etype == "turn_context":
             model = short_str(p.get("model"), 80)
-            turn_model[turn_key(p.get("turn_id"))] = model
+            tkey = turn_key(p.get("turn_id"))
+            if tkey is not None:
+                turn_model[tkey] = model
             latest_model = model
         elif etype == "event_msg" and p.get("type") == "thread_settings_applied":
             tier = short_str(dig(p, "thread_settings", "service_tier"), 40)
@@ -175,6 +177,7 @@ def parse_codex_file(path, tier_map):
             u = p.get("usage") if isinstance(p.get("usage"), dict) else {}
             write = count(u.get("cache_write_input_tokens"))
             run = short_str(p.get("thread_id")) or thread
+            tkey = turn_key(p.get("turn_id"))
             rec = new_record(
                 source="codex-session", run=run,
                 # A record copied from another thread (fork, resume) keeps
@@ -182,7 +185,7 @@ def parse_codex_file(path, tier_map):
                 parent_run=meta["parent_thread_id"] if run == thread else None,
                 key=short_str(p.get("response_id")),
                 timestamp=ts, api="codex",
-                model=turn_model.get(turn_key(p.get("turn_id"))),
+                model=turn_model.get(tkey) if tkey is not None else None,
                 input=count(u.get("input_tokens")),
                 cached=count(u.get("cached_input_tokens")),
                 # Codex logs report 0 cache writes even when most input is a
@@ -289,19 +292,30 @@ def find_codex_threads(codex_home, thread_ids, unreadable=None):
 # Ledger: one JSON object per OpenAI API response (metadata only)
 # --------------------------------------------------------------------------
 
+FLAT_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_tokens",
+             "cache_write_30m_tokens", "cache_write_12h_tokens", "output_tokens",
+             "reasoning_tokens")
+
+
+def is_flat_record(entry):
+    """A records-format row: flat token fields at the top level, whatever
+    api it was written from. Old rows say api=normalized."""
+    return entry.get("api") == "normalized" or any(k in entry for k in FLAT_KEYS)
+
+
 def usage_from_ledger(entry):
     api = entry.get("api")
     u = entry.get("usage")
     out = {k: None for k in ("input", "cached", "cache_write", "write_30m", "write_12h",
                              "output", "reasoning")}
     nontext = False
-    if api == "normalized":
+    if is_flat_record(entry):
         for k, f in (("input", "input_tokens"), ("cached", "cached_input_tokens"),
                      ("cache_write", "cache_write_tokens"), ("write_30m", "cache_write_30m_tokens"),
                      ("write_12h", "cache_write_12h_tokens"), ("output", "output_tokens"),
                      ("reasoning", "reasoning_tokens")):
             out[k] = count(entry.get(f))
-        return out, False
+        return out, entry.get("nontext") is True
     if not isinstance(u, dict):
         return out, False
     if api in ("responses", "agents_turn"):
@@ -336,15 +350,16 @@ def parse_ledger(path, tier_map):
             model, evidence = entry["requested_model"], "requested"
         tier_raw = short_str(entry.get("service_tier"), 40)
         tier, tier_ev = None, None
+        flat = is_flat_record(entry)
         if entry.get("batch") is True:
             tier, tier_ev = "batch", "declared"
-        elif entry.get("api") == "normalized" and short_str(entry.get("tier"), 20):
+        elif flat and short_str(entry.get("tier"), 20):
             tier, tier_ev = entry["tier"], short_str(entry.get("tier_evidence"), 20)
         elif tier_raw in tier_map:
             tier, tier_ev = tier_map[tier_raw], "response"
         rec = new_record(
             source="ledger", run=short_str(entry.get("run")), api=short_str(entry.get("api"), 20),
-            parent_run=short_str(entry.get("parent_run")) if entry.get("api") == "normalized" else None,
+            parent_run=short_str(entry.get("parent_run")) if flat else None,
             key=short_str(entry.get("call_id")),
             timestamp=short_str(entry.get("timestamp"), 40), model=model,
             model_evidence=evidence if model else None, tier=tier, tier_evidence=tier_ev,
@@ -386,7 +401,10 @@ def parse_ledger(path, tier_map):
             prev = values
             rec.update(delta)
             rec["granularity"] = "aggregate"
-            rec["key"] = "cumulative:%s:%s" % (stream, seq)
+            # File identity (hashed, so records do not leak a path): the
+            # same stream+seq in another ledger file is a different counter.
+            file_id = hashlib.sha256(os.path.realpath(path).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+            rec["key"] = "cumulative:%s:%s:%s" % (file_id, stream, seq)
             rec["flags"].append("delta of a cumulative counter")
             records.append(rec)
     return records
@@ -655,6 +673,11 @@ def calls(n):
     return "%d call%s" % (n, "" if n == 1 else "s")
 
 
+def md_cell(value):
+    """Escape table-cell text so metadata cannot forge rows or columns."""
+    return str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+
 def tok(bucket, key):
     value = "{:,}".format(bucket.tokens[key])
     if bucket.unknown[key]:
@@ -732,7 +755,7 @@ def render_markdown(args, table, attribution, s):
     goal = args.goal or (attribution or {}).get("goal") or "unnamed goal"
     total = s["total"]
     cov = s["coverage"]
-    lines.append("# OpenAI usage: %s" % goal)
+    lines.append("# OpenAI usage: %s" % md_cell(goal))
     lines.append("")
     lines.append("OpenAI models only. **List-price calculation, not a bill.** "
                  "Prices: %s, retrieved %s (table `%s`, sha256 `%s`)."
@@ -747,7 +770,7 @@ def render_markdown(args, table, attribution, s):
     lines.append("## Billing")
     lines.append("")
     for label, n in cov["billing"].most_common():
-        lines.append("- %s: %s" % (calls(n), label))
+        lines.append("- %s: %s" % (calls(n), md_cell(label)))
     if any(k.startswith("subscription") for k in cov["billing"]):
         lines.append("- Subscription calls are not billed per token. Their USD figure is a hypothetical: what the same "
                      "tokens would cost at API list price. OpenAI's Codex pricing page: \"API token prices are separate "
@@ -762,7 +785,7 @@ def render_markdown(args, table, attribution, s):
 
     def row(name, b):
         return "| %s | %d | %s | %s | %s | %s | %s | %s | %s |" % (
-            name, b.calls, tok(b, "input"), tok(b, "cached"), tok(b, "cache_write"), tok(b, "output"),
+            md_cell(name), b.calls, tok(b, "input"), tok(b, "cached"), tok(b, "cache_write"), tok(b, "output"),
             tok(b, "reasoning"), usd_label(b), b.worst())
 
     lines.append("## By model")
@@ -793,13 +816,13 @@ def render_markdown(args, table, attribution, s):
                  % (calls(cov["calls"]), cov["session_files"], cov["duplicates_ignored"]))
     lines.append("- Runs listed: %d; with usage: %d." % (cov["runs_listed"], len(cov["runs_with_usage"])))
     for r in cov["runs_without_usage"]:
-        lines.append("- **Unknown, not zero**: %s / %s run `%s`: %s." % (r["role"], r["task"], r["id"], r["reason"]))
+        lines.append("- **Unknown, not zero**: %s / %s run `%s`: %s." % (md_cell(r["role"]), md_cell(r["task"]), md_cell(r["id"]), r["reason"]))
     for r in cov["runs_not_measured"]:
-        lines.append("- **Not measured**: %s / %s%s." % (r["role"], r["task"], ": " + r["note"] if r["note"] else ""))
+        lines.append("- **Not measured**: %s / %s%s." % (md_cell(r["role"]), md_cell(r["task"]), ": " + md_cell(r["note"]) if r["note"] else ""))
     for name in cov["files_not_readable"]:
-        lines.append("- **Unknown, not zero**: input file `%s` was not found or not readable." % name)
+        lines.append("- **Unknown, not zero**: input file `%s` was not found or not readable." % md_cell(name))
     for name in cov["session_files_without_usage"]:
-        lines.append("- **Unknown, not zero**: session file `%s` has no usage records." % name)
+        lines.append("- **Unknown, not zero**: session file `%s` has no usage records." % md_cell(name))
     if cov["unlisted_session_files"]:
         n = cov["unlisted_session_files"]
         lines.append("- %d Codex session file%s under `--codex-home` %s not listed in the attribution file; "
@@ -821,7 +844,7 @@ def render_markdown(args, table, attribution, s):
         lines.append("Estimates, lower bounds and gaps:")
         lines.append("")
         for note, n in cov["notes"].most_common():
-            lines.append("- %s: %s" % (calls(n), note))
+            lines.append("- %s: %s" % (calls(n), md_cell(note)))
         lines.append("")
     lines.append("Not included in any amount:")
     lines.append("")
@@ -853,10 +876,12 @@ def to_json(args, table, attribution, s):
 
 
 def to_records(records):
-    """Normalized metadata-only records; re-readable as a ledger (api=normalized)."""
+    """Normalized metadata-only records; re-readable as a ledger. The flat
+    fields carry the counts; api and nontext round-trip unchanged."""
     for rec in records:
         yield {
-            "api": "normalized", "run": rec["run"], "parent_run": rec["parent_run"], "call_id": rec["key"],
+            "api": rec["api"] or "normalized", "nontext": rec["nontext"],
+            "run": rec["run"], "parent_run": rec["parent_run"], "call_id": rec["key"],
             "source": rec["source"], "timestamp": rec["timestamp"], "model": rec["model"],
             "model_evidence": rec["model_evidence"], "tier": rec["tier"], "tier_evidence": rec["tier_evidence"],
             "billing": rec["billing"], "granularity": rec["granularity"],
@@ -889,10 +914,19 @@ def main(argv=None):
         parser.error("no price table found; pass --prices")
     table = load_prices(args.prices)
     attribution = None
+    attribution_gap = None
     if args.attribution:
-        with open(args.attribution, "r", encoding="utf-8") as handle:
-            attribution = json.load(handle)
+        try:
+            with open(args.attribution, "r", encoding="utf-8") as handle:
+                attribution = json.load(handle)
+            if not isinstance(attribution, dict) or not isinstance(attribution.get("runs", []), list):
+                raise ValueError("attribution must be a JSON object with a runs list")
+        except (OSError, ValueError):
+            attribution = None
+            attribution_gap = os.path.basename(args.attribution)
     metas, records, duplicates, missing = collect(args, table, attribution)
+    if attribution_gap:
+        args.unreadable = [attribution_gap] + [n for n in args.unreadable if n != attribution_gap]
     if args.format == "records":
         for rec in to_records(records):
             sys.stdout.write(json.dumps(rec, sort_keys=True) + "\n")
