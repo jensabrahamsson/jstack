@@ -3195,6 +3195,9 @@ def _static_summary(body, cache):
     return result
 
 
+_UNC_CAND = _Cand((_UNC,))
+
+
 def _fx_fallback(state, fname, budget):
     """The effects of a call cannot be tracked: everything the call (and
     every function it may call) can change becomes explicitly uncertain
@@ -3206,17 +3209,16 @@ def _fx_fallback(state, fname, budget):
         if name in seen or body is None or isinstance(body, _Cand):
             continue
         seen.add(name)
-        for var in _func_assigned(body, budget):
-            state.env[var] = _Cand((_UNC,))
-            if var == "IFS":
-                state.ifs_changed = True
+        names = _func_assigned(body, budget)
+        state.env.update(dict.fromkeys(names, _UNC_CAND))
+        if "IFS" in names:
+            state.ifs_changed = True
         cwd_unk, env_unk, defs, calls = _static_summary(body, budget.func_cache)
         if cwd_unk:
             state.cwd = None
             state.jcwd = True
         if env_unk:
-            for k in list(state.env):
-                state.env[k] = _Cand((_UNC,))
+            state.env.update(dict.fromkeys(list(state.env), _UNC_CAND))
         for dname, dbody in defs:
             state.funcs[dname] = _join_values([state.funcs.get(dname), dbody])
             queue.append(dname)
