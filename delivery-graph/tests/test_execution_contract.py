@@ -74,7 +74,7 @@ report = dict(verdict="PASS", blockers=[], invocation=inv,
               assessments=[dict(rule=rule, status="pass") for rule in ("retain", "deliver")])
 """
         def run(change):
-            command = [sys.executable, "-c", script + change + "\nprint(json.dumps(report))"]
+            command = [sys.executable, "-I", "-c", script + change + "\nprint(json.dumps(report))"]
             return self.gate([dict(CHECK, command=command, result=dict(STRICT, bind_run=True))],
                              rerun_mode="only")
         good = run("")

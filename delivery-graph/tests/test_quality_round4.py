@@ -149,59 +149,146 @@ class RerunPrefix(unittest.TestCase):
 
 
 class EnvIgnoringArgv(unittest.TestCase):
-    def run_one(self, argv):
-        with tempfile.TemporaryDirectory() as repo:
-            return q.rerun_commands(repo, [command_check("c", argv)])[0]
+    """-E/-I/env stripping: protection is injected as -X pycache_prefix into
+    the executed argv; only unprotectable shapes are refused."""
 
-    def test_python_flags_that_ignore_the_environment_are_blocked(self):
-        for argv in ([sys.executable, "-E", "-c", "pass"],
-                     [sys.executable, "-I", "-c", "pass"],
-                     [sys.executable, "-BE", "-c", "pass"],
-                     [sys.executable, "-sE", "-m", "json.tool", "--help"],
-                     ["python3", "-Ic", "pass"],
-                     ["/usr/bin/env", "python3", "-E", "-c", "pass"],
-                     ["env", "-S", "python3 -E"],
-                     ["nice", "-n", "5", "python3", "-E", "-c", "pass"],
-                     ["timeout", "30", "python3.12", "-I", "x.py"]):
+    def run_one(self, argv, repo=None):
+        if repo is None:
+            with tempfile.TemporaryDirectory() as tmp:
+                return q.rerun_commands(tmp, [command_check("c", argv)])[0]
+        return q.rerun_commands(repo, [command_check("c", argv)])[0]
+
+    def plant_poisoned_pyc(self, repo):
+        source = os.path.join(repo, "rerunmod.py")
+        write(source, "VALUE = 1\n")
+        stat = os.stat(source)
+        header = importlib.util.MAGIC_NUMBER + struct.pack(
+            "<III", 0, int(stat.st_mtime), stat.st_size)
+        cache = importlib.util.cache_from_source(source)
+        os.makedirs(os.path.dirname(cache))
+        with open(cache, "wb") as handle:
+            handle.write(header + marshal.dumps(compile("VALUE = 2\n", source, "exec")))
+        return cache
+
+    def test_documented_example_command_shapes_pass(self):
+        with tempfile.TemporaryDirectory() as repo:
+            write(os.path.join(repo, "tests", "test_ok.py"),
+                  "import unittest\nclass T(unittest.TestCase):\n"
+                  "    def test_a(self):\n        self.assertTrue(True)\n")
+            for argv in (["python3", "-I", "-m", "unittest", "discover", "-s", "tests"],
+                         [sys.executable, "-I", "-m", "unittest", "discover", "-s", "tests"]):
+                res = self.run_one(argv, repo)
+                self.assertEqual(res["result"], "pass", (argv, res))
+            write(os.path.join(repo, "tools", "report.py"), "print('{}')\n")
+            res = self.run_one(["python3", "-I", "tools/report.py", "--format", "json"], repo)
+            self.assertEqual(res["result"], "pass", res)
+
+    def test_isolated_and_env_ignoring_python_ignores_planted_tree_bytecode(self):
+        shapes = ([sys.executable, "-I"], [sys.executable, "-E"], [sys.executable, "-BE"],
+                  [sys.executable, "-sI"], ["env", "-i", sys.executable],
+                  ["env", "-u", "PYTHONPYCACHEPREFIX", sys.executable],
+                  ["nice", "-n", "5", sys.executable, "-I"])
+        probe = ["-c", "import sys; sys.path.insert(0, '.'); import rerunmod; "
+                       "sys.exit(0 if rerunmod.VALUE == 1 else 3)"]
+        for shape in shapes:
+            with tempfile.TemporaryDirectory() as raw:
+                repo = os.path.realpath(raw)
+                cache = self.plant_poisoned_pyc(repo)
+                before = sorted(os.listdir(os.path.dirname(cache)))
+                res = self.run_one(shape + probe, repo)
+                self.assertEqual(res["result"], "pass", (shape, res))
+                self.assertEqual(sorted(os.listdir(os.path.dirname(cache))), before, shape)
+                self.assertEqual(sorted(os.listdir(repo)), ["__pycache__", "rerunmod.py"], shape)
+
+    def test_nothing_is_written_to_the_tree_by_isolated_python(self):
+        with tempfile.TemporaryDirectory() as repo:
+            write(os.path.join(repo, "m.py"), "X = 1\n")
+            res = self.run_one([sys.executable, "-I", "-c",
+                                "import sys; sys.path.insert(0, '.'); import m"], repo)
+            self.assertEqual(res["result"], "pass", res)
+            self.assertEqual(os.listdir(repo), ["m.py"])
+
+    def test_policy_argv_and_result_row_are_unchanged(self):
+        argv = [sys.executable, "-I", "-c", "pass"]
+        check = command_check("c", argv)
+        with tempfile.TemporaryDirectory() as repo:
+            row = q.rerun_commands(repo, [check])[0]
+        self.assertEqual(check["command"], [sys.executable, "-I", "-c", "pass"])
+        self.assertEqual(sorted(row), ["check", "exit_code", "result", "timed_out"])
+
+    def test_injection_is_right_after_the_interpreter_in_executed_argv_only(self):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return subprocess.CompletedProcess(argv, 0)
+        with tempfile.TemporaryDirectory() as repo, \
+                mock.patch.object(q.subprocess, "run", fake_run):
+            q.rerun_commands(repo, [command_check("c", ["timeout", "9", "python3", "-I", "-m", "x"])])
+        argv = seen["argv"]
+        self.assertEqual(argv[:3], ["timeout", "9", "python3"])
+        self.assertEqual(argv[3], "-B")
+        self.assertEqual(argv[4], "-X")
+        self.assertTrue(argv[5].startswith("pycache_prefix="))
+        self.assertEqual(argv[6:], ["-I", "-m", "x"])
+
+    def test_plain_python_argv_is_not_modified(self):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return subprocess.CompletedProcess(argv, 0)
+        with tempfile.TemporaryDirectory() as repo, \
+                mock.patch.object(q.subprocess, "run", fake_run):
+            q.rerun_commands(repo, [command_check("c", [sys.executable, "-B", "-c", "pass"])])
+        self.assertEqual(seen["argv"], [sys.executable, "-B", "-c", "pass"])
+
+    def test_explicit_prefix_override_is_blocked(self):
+        for argv in ([sys.executable, "-X", "pycache_prefix=/x", "-c", "pass"],
+                     [sys.executable, "-Xpycache_prefix=/x", "-c", "pass"],
+                     [sys.executable, "-I", "-X", "pycache_prefix=/x", "-c", "pass"],
+                     [sys.executable, "-IX", "pycache_prefix=/x", "-c", "pass"],
+                     ["env", "-i", sys.executable, "-X", "pycache_prefix=/x", "-c", "pass"]):
             res = self.run_one(argv)
             self.assertEqual(res["result"], "fail", argv)
             self.assertIsNone(res["exit_code"], argv)
-            self.assertIn("environment", res["reason"], argv)
+            self.assertIn("pycache_prefix", res["reason"], argv)
 
-    def test_env_stripping_wrappers_are_blocked(self):
-        for argv in (["env", "-i", sys.executable, "-c", "pass"],
-                     ["env", "-u", "PYTHONPYCACHEPREFIX", sys.executable, "-c", "pass"],
-                     ["env", "--unset=PYTHONDONTWRITEBYTECODE", sys.executable, "-c", "pass"],
-                     ["env", "--ignore-environment", sys.executable, "-c", "pass"],
-                     ["env", "PYTHONPYCACHEPREFIX=/x", sys.executable, "-c", "pass"],
-                     ["env", "-iu", "X", sys.executable, "-c", "pass"]):
+    def test_env_drop_in_front_of_non_python_fails_closed(self):
+        for argv in (["env", "-i", "sh", "-c", "exit 0"],
+                     ["env", "-S", "python3 -E"],
+                     ["env", "--unset=PYTHONPYCACHEPREFIX", "make", "test"]):
             res = self.run_one(argv)
             self.assertEqual(res["result"], "fail", argv)
-            self.assertIn("environment", res["reason"], argv)
+            self.assertIn("reason", res, argv)
 
-    def test_unrelated_E_and_I_flags_are_not_false_positives(self):
-        for argv in ([sys.executable, "-c", "pass", "-E"],            # script arg
-                     [sys.executable, "-c", "import sys; sys.exit(0)", "-I"],
-                     [sys.executable, "-m", "unittest", "-E", "--help"],
-                     [sys.executable, "-B", "-c", "pass"],
-                     [sys.executable, "-W", "ignore", "-c", "pass"],
-                     [sys.executable, "-X", "dev", "-c", "pass"],
-                     ["env", "FOO=1", sys.executable, "-c", "pass"],
-                     ["env", "-u", "UNRELATED", sys.executable, "-c", "pass"],
-                     ["grep", "-E", "x", os.devnull],                 # other tool
-                     ["sh", "-c", "exit 0"],
-                     ["git", "--version"]):
-            res = self.run_one(argv)
-            if argv[0] == "grep":
-                self.assertNotIn("reason", res, argv)  # ran (exit 1), not blocked
-                self.assertEqual(res["exit_code"], 1)
-                continue
-            self.assertEqual(res["result"], "pass", (argv, res))
+    def test_unrelated_E_I_X_flags_are_left_alone(self):
+        seen = []
 
-    def test_script_named_with_dash_E_flag_after_script_is_not_blocked(self):
+        def fake_run(argv, **kwargs):
+            seen.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0)
+        argvs = ([sys.executable, "-c", "pass", "-E"],
+                 [sys.executable, "-c", "pass", "-X", "pycache_prefix=/x"],
+                 [sys.executable, "-m", "unittest", "-E", "--help"],
+                 [sys.executable, "-m", "pkg", "-I"],
+                 [sys.executable, "s.py", "-E", "-I"],
+                 [sys.executable, "s.py", "-X", "pycache_prefix=/x"],
+                 [sys.executable, "-W", "ignore", "-c", "pass"],
+                 ["env", "FOO=1", sys.executable, "-c", "pass"],
+                 ["env", "-u", "UNRELATED", sys.executable, "-c", "pass"],
+                 ["grep", "-E", "x", os.devnull],
+                 ["git", "--version"])
+        with tempfile.TemporaryDirectory() as repo, \
+                mock.patch.object(q.subprocess, "run", fake_run):
+            rows = q.rerun_commands(repo, [command_check("c%d" % i, a) for i, a in enumerate(argvs)])
+        self.assertEqual([r["result"] for r in rows], ["pass"] * len(argvs), rows)
+        self.assertEqual(seen, [list(a) for a in argvs])  # untouched
+
+    def test_real_run_of_script_with_dash_E_after_it(self):
         with tempfile.TemporaryDirectory() as repo:
             write(os.path.join(repo, "s.py"), "import sys; sys.exit(0)\n")
-            res = q.rerun_commands(repo, [command_check("c", [sys.executable, "s.py", "-E", "-I"])])[0]
+            res = self.run_one([sys.executable, "s.py", "-E", "-I"], repo)
             self.assertEqual(res["result"], "pass", res)
 
 

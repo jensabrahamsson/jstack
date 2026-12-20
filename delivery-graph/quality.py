@@ -1871,8 +1871,11 @@ _PYTHON_VALUE_SHORT = "cmWXQ"  # -c/-m end the options; -W/-X/-Q take a value
 _CACHE_ENV_NAMES = ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")
 
 
-def _env_wrapper_problem(args):
-    """(problem, index of the wrapped command) for ``env`` arguments."""
+def _env_wrapper_scan(args):
+    """(strips, fatal, index) for ``env`` arguments: ``strips`` names how the
+    environment is dropped or overridden (None when untouched), ``fatal`` a
+    form that cannot be analysed, ``index`` where the wrapped command starts."""
+    strips = None
     index = 0
     while index < len(args):
         arg = args[index]
@@ -1882,98 +1885,110 @@ def _env_wrapper_problem(args):
         if arg.startswith("--"):
             name = arg[2:].split("=", 1)[0]
             if name == "ignore-environment":
-                return "env --ignore-environment", None
-            if name == "unset":
+                strips = strips or "env --ignore-environment"
+            elif name == "unset":
                 value = arg.split("=", 1)[1] if "=" in arg else (
                     args[index + 1] if index + 1 < len(args) else "")
                 if value.startswith("PYTHON"):
-                    return "env --unset %s" % value, None
+                    strips = strips or "env --unset %s" % value
                 index += 1 if "=" in arg else 2
                 continue
-            if name in ("chdir", "split-string", "argv0", "block-signal",
-                        "default-signal", "ignore-signal") and "=" not in arg:
+            elif name == "split-string":
+                return strips, "env --split-string (not analysed)", index
+            elif name in ("chdir", "argv0", "block-signal", "default-signal",
+                          "ignore-signal") and "=" not in arg:
                 index += 2
                 continue
             index += 1
             continue
         if arg.startswith("-") and len(arg) > 1:
             letters = arg[1:]
-            pos = 0
-            while pos < len(letters):
-                ch = letters[pos]
+            for pos, ch in enumerate(letters):
                 if ch == "i":
-                    return "env -i", None
-                if ch in "uCSa":
+                    strips = strips or "env -i"
+                elif ch == "S":
+                    return strips, "env -S (not analysed)", index
+                elif ch in "uCa":
                     value = letters[pos + 1:] or (
                         args[index + 1] if index + 1 < len(args) else "")
                     if ch == "u" and value.startswith("PYTHON"):
-                        return "env -u %s" % value, None
-                    if ch == "S":
-                        return "env -S (split string, not analysed)", None
+                        strips = strips or "env -u %s" % value
                     if not letters[pos + 1:]:
                         index += 1
                     break
-                pos += 1
             index += 1
             continue
         if "=" in arg:
-            name = arg.split("=", 1)[0]
-            if name in _CACHE_ENV_NAMES:
-                return "env %s=... overrides the bytecode protection" % name, None
+            if arg.split("=", 1)[0] in _CACHE_ENV_NAMES:
+                strips = strips or "env %s=..." % arg.split("=", 1)[0]
             index += 1
             continue
         break
-    return None, index
+    return strips, None, index
 
 
-def _python_option_problem(args):
-    """Why the python options in ``args`` (after the interpreter) ignore the
-    environment, or None. Stops where the program starts, so -E/-I given to
-    a script or after -c/-m belong to that program, not to Python."""
+def _python_option_scan(args):
+    """(ignores_env, overrides_prefix) for the options in ``args`` after the
+    interpreter. Stops where the program starts, so -E/-I/-X given to a
+    script or after -c/-m belong to that program, not to Python."""
+    ignores = None
+    override = False
     index = 0
     while index < len(args):
         arg = args[index]
         if arg == "--" or arg == "-" or not arg.startswith("-"):
-            return None
+            break
         if arg.startswith("--"):  # --version, --help, ...
             index += 1
             continue
         letters = arg[1:]
         for pos, ch in enumerate(letters):
             if ch in "EI":
-                return "python -%s" % ch
-            if ch in "cm":
-                return None
-            if ch in _PYTHON_VALUE_SHORT:
-                if pos == len(letters) - 1:
+                ignores = ignores or "python -%s" % ch
+            elif ch in "cm":
+                return ignores, override
+            elif ch in _PYTHON_VALUE_SHORT:
+                value = letters[pos + 1:]
+                if not value:
                     index += 1  # the value is the next argument
+                    value = args[index] if index < len(args) else ""
+                if ch == "X" and value.startswith("pycache_prefix"):
+                    override = True
                 break
         index += 1
-    return None
+    return ignores, override
 
 
-def env_ignoring_argv(argv):
-    """Reason when ``argv`` would run Python without the rerun's bytecode
-    environment (PYTHONPYCACHEPREFIX / PYTHONDONTWRITEBYTECODE), else None.
+def analyze_rerun_argv(argv):
+    """(problem, python_index, inject) for a check's argv.
 
-    Recognises python -E / -I (also inside combined short flags such as
-    -BE), ``env -i`` / ``-u PYTHON*`` / ``--unset`` / ``-S`` / assignments
-    to the two variables, through ``env``, nice, timeout and similar
-    wrappers. -E or -I that belongs to a script, to -c/-m arguments or to
-    another tool is not a match. A shell string or a wrapper this does not
-    know (``sh -c "python -E ..."``) is not analysed."""
+    ``inject`` is True when the interpreter would not see the rerun's
+    bytecode environment (python -E / -I, ``env -i`` / ``-u PYTHON*`` /
+    ``--unset`` / cache-variable assignments, through env, nice, timeout
+    and similar wrappers), so ``-X pycache_prefix`` must be passed on its
+    command line instead. ``problem`` is a reason to refuse the check: an
+    explicit ``-X pycache_prefix`` in the argv (it would override ours), or
+    an environment drop in front of something that is not recognised Python.
+    -E/-I/-X that belong to a script, to -c/-m arguments or to another tool
+    are not a match. A shell string or a wrapper this does not know
+    (``sh -c "python -E ..."``) is not analysed."""
     args = [a for a in argv if isinstance(a, str)]
+    strips = None
     index = 0
     while index < len(args):
         name = os.path.basename(args[index])
-        if _PYTHON_NAME_RE.match(name):
-            problem = _python_option_problem(args[index + 1:])
-            return "%s ignores the environment" % problem if problem else None
         rest = args[index + 1:]
+        if _PYTHON_NAME_RE.match(name):
+            ignores, override = _python_option_scan(rest)
+            if override:
+                return ("argv sets -X pycache_prefix, which would override the "
+                        "rerun's bytecode cache redirect"), index, False
+            return None, index, bool(ignores or strips)
         if name == "env":
-            problem, offset = _env_wrapper_problem(rest)
-            if problem:
-                return "%s drops the environment the rerun relies on" % problem
+            wrapped, fatal, offset = _env_wrapper_scan(rest)
+            if fatal:
+                return "%s drops the environment the rerun relies on" % fatal, None, False
+            strips = strips or wrapped
             index += 1 + offset
             continue
         if name in _EXEC_WRAPPERS:
@@ -1991,8 +2006,11 @@ def env_ignoring_argv(argv):
                     break
             index += 1 + pos
             continue
-        return None
-    return None
+        break
+    if strips:
+        return ("%s drops the environment the rerun relies on and the wrapped command "
+                "is not recognised Python" % strips), None, False
+    return None, None, False
 
 
 def _outside_cache_dir_candidates():
@@ -2031,8 +2049,11 @@ def rerun_commands(repo, checks, timeout_default=600):
     """Run mandatory command checks now in ``repo`` (cleaned environment).
 
     Returns [{check, result, exit_code, timed_out}]. Never a shell string.
-    A check whose argv makes Python ignore that environment is reported as
-    a failed rerun with a ``reason`` (fail closed) and is not run.
+    Python that would ignore that environment (-E/-I, env -i, ...) gets
+    ``-B -X pycache_prefix=<dir>`` injected into the executed argv only. A
+    check that cannot be protected (its own -X pycache_prefix, or an env
+    drop in front of a non-Python command) is reported as a failed rerun
+    with a ``reason`` and is not run (fail closed).
     """
     results = []
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ")
@@ -2050,23 +2071,28 @@ def rerun_commands(repo, checks, timeout_default=600):
         argv = list(check.get("command") or [])
         timeout = check.get("timeout_seconds") or timeout_default
         invocation = None
-        problem = env_ignoring_argv(argv)
+        problem, py_index, inject = analyze_rerun_argv(argv)
         if problem:
             results.append({"check": check.get("id"), "result": "fail", "exit_code": None,
                             "timed_out": False,
-                            "reason": "not run: %s, so the environment-based bytecode "
-                                      "protection would not apply" % problem})
+                            "reason": "not run: %s" % problem})
             continue
         cache_dir = None
         try:
             cache_dir = _make_cache_dir(repo)
             command_env = dict(env, PYTHONPYCACHEPREFIX=cache_dir)
+            exec_argv = argv
+            if inject:
+                # Only the argv given to subprocess; the check's recorded
+                # command, hashes and result rows keep the policy's argv.
+                exec_argv = argv[:py_index + 1] + ["-B", "-X", "pycache_prefix=" + cache_dir] \
+                    + argv[py_index + 1:]
             if (check.get("result") or {}).get("bind_run"):
                 invocation = enforcer.new_invocation(check["id"], git_head(repo))
                 command_env = dict(command_env, JSTACK_INVOCATION=json.dumps(invocation))
             # A descendant retaining stdout cannot keep a pipe open on timeout.
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-                proc = subprocess.run(argv, cwd=repo, env=command_env, stdin=subprocess.DEVNULL,
+                proc = subprocess.run(exec_argv, cwd=repo, env=command_env, stdin=subprocess.DEVNULL,
                                       stdout=stdout, stderr=stderr, timeout=float(timeout))
                 if check.get("result"):
                     stdout.seek(0)
