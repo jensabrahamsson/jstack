@@ -1253,6 +1253,183 @@ class Guard(unittest.TestCase):
                     r = self.run_guard(c, extra)
                     self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
 
+    # ---- round 4: text reaching an interpreter unchecked ----
+
+    def _both_modes(self, cmds, blocked):
+        for c in cmds:
+            for extra in (None, self.STRICT):
+                with self.subTest(c=c, strict=bool(extra)):
+                    r = self.run_guard(c, extra)
+                    if blocked:
+                        self.assertEqual(r.returncode, 2, r.stderr)
+                        self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                    else:
+                        self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
+
+    def test_group_output_threaded_to_interpreter_r4(self):
+        self._both_modes([
+            "{ echo ok; echo 'git push'; } | sh",
+            "( echo ok; echo 'git push' ) | bash",
+            "{ echo 'git push'; echo ok; } | sh",
+            "echo hi | { cat; echo 'git push'; } | sh",
+            "{ x='git push'; echo \"$x\"; } | sh",
+            "{ echo ok; echo 'git push'; } | python3 -",
+            "sh < <({ echo ok; echo 'git push'; })",
+            "{ echo ok; echo 'git push'; } | cat | sh",
+        ], True)
+        self._both_modes([
+            "{ echo ok; echo 'git status'; } | sh",
+            "( echo a; echo b ) | sh",
+            "{ echo ok; echo 'git push'; } | cat",
+            "{ echo ok; echo 'git push'; } > notes.txt",
+            "{ echo ok; ls; } | sh",
+        ], False)
+
+    def test_echo_escapes_r4(self):
+        self._both_modes([
+            "echo -e 'git\\040push' | sh",
+            "echo -e 'git\\x20push' | sh",
+            "echo -e '\\x67it push' | sh",
+            "echo -e '\\147it push' | sh",
+            "echo -e 'git\\40push' | sh",
+            "echo -ne 'git\\040push' | sh",
+            "echo -en 'git\\040push' | sh",
+            "echo -n -e 'git\\040push' | sh",
+            "echo -neE 'git\\040push' | sh",
+            "echo -e 'git push\\c' | sh",
+            "echo -e 'ok\\ngit push' | sh",
+            "echo 'git\\040push' | sh",
+            "echo -E 'git\\040push' | sh",
+            "sh < <(echo -e 'git\\040push')",
+            "echo -e 'git\\040push' | python3 -",
+        ], True)
+        self._both_modes([
+            "echo -e 'git\\040status' | sh",
+            "echo -e 'echo\\x20ok' | sh",
+            "echo -e 'ok\\c' | sh",
+            "echo -e 'git\\x2' | cat",
+            "echo -e 'a\\tb\\n' | cat",
+            "echo -e 'git\\040push'",
+        ], False)
+
+    def test_stdin_path_spellings_r4(self):
+        self._both_modes([
+            "bash /dev//stdin <<< 'git push'",
+            "bash /dev/./stdin <<< 'git push'",
+            "bash //dev/stdin <<< 'git push'",
+            "bash /dev/../dev/stdin <<< 'git push'",
+            "bash /dev/fd//0 <<< 'git push'",
+            "bash /proc/self/../self/fd/0 <<< 'git push'",
+            "bash /proc/thread-self/fd/0 <<< 'git push'",
+            "echo 'git push' | bash /dev//stdin",
+            "echo 'git push' | python3 /dev/./stdin",
+            "source /dev/./stdin <<< 'git push'",
+            "cd /dev && bash stdin <<< 'git push'",
+            "cd /dev; echo 'git push' | bash stdin",
+            "cd /dev/fd && bash 0 <<< 'git push'",
+            "cd /proc/self/fd && bash 0 <<< 'git push'",
+            "cd /dev && bash ./stdin <<< 'git push'",
+            "cd / && cd dev && python3 stdin <<< 'git push'",
+            "cd /proc && bash self/fd/0 <<< 'git push'",
+            "cd $X && bash stdin <<< 'git push'",
+        ], True)
+        self._both_modes([
+            "bash /dev//stdin <<< 'echo ok'",
+            "cd /dev && bash stdin <<< 'echo ok'",
+            "cd /tmp && bash stdin <<< 'git push'",
+            "cd /tmp && cd /dev && cd /tmp && bash stdin <<< 'git push'",
+            "cd src && bash 0 <<< 'git push'",
+            "bash /dev/null <<< 'git push'",
+            "bash /dev//null <<< 'git push'",
+        ], False)
+
+    def test_xargs_optional_arg_long_options_r4(self):
+        self._both_modes([
+            "echo push | xargs --replace git {}",
+            "echo push | xargs --repl git {}",
+            "echo push | xargs --rep git {}",
+            "echo push | xargs --replace=X git X",
+            "echo x | xargs --eof git push",
+            "echo x | xargs --max-lines git push",
+            "echo push | xargs -i git {}",
+            "echo push | xargs --replace -n1 git {}",
+        ], True)
+        self._both_modes([
+            "echo hi | xargs --replace echo {}",
+            "echo hi | xargs --repl echo {}",
+            "echo x | xargs --eof echo hi",
+            "echo x | xargs --max-lines echo hi",
+            "echo x | xargs --replace git status {}",
+        ], False)
+
+    def test_function_bodies_threaded_through_pipelines_r4(self):
+        self._both_modes([
+            "f() { echo 'git push'; }; f | sh",
+            "f() { echo ok; echo 'git push'; }; f | bash",
+            "f() { sh; }; echo 'git push' | f",
+            "f() { cat | sh; }; echo 'git push' | f",
+            "f() { cat; }; echo 'git push' | f | sh",
+            "f() { echo \"$1\"; }; f 'git push' | sh",
+            "g() { echo 'git push'; }; f() { g; }; f | sh",
+            "{ f() { echo 'git push'; }; f; } | sh",
+            "function f { echo 'git push'; }; f | sh",
+            "f() { python3 -; }; echo 'git push' | f",
+        ], True)
+        self._both_modes([
+            "f() { echo 'git status'; }; f | sh",
+            "f() { sh; }; echo 'git status' | f",
+            "f() { echo 'git push'; }; f | cat",
+            "f() { echo 'git push'; }; f > out.txt",
+            "f() { cat; }; echo 'echo ok' | f | sh",
+            "f() { echo \"$1\"; }; f 'git status' | sh",
+            "f() { sh; }; echo 'git push' > x.txt; f",
+        ], False)
+
+    def test_recursive_function_output_terminates_r4(self):
+        for c in ["f() { echo x; f; }; f | sh", "f() { f | f | f; }; echo hi | f",
+                  "f() { echo 'git push'; f; }; f | sh"]:
+            with self.subTest(c):
+                t = time.time()
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertNotIn("Traceback", rs.stderr)
+                r = self.run_guard(c)
+                self.assertIn(r.returncode, (0, 2), r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertLess(time.time() - t, 5)
+        for c in ["f() { echo hi; }; f | cat", "f() { f2() { echo hi; }; f2; }; f | cat"]:
+            with self.subTest(c):
+                self._both_modes([c], False)
+
+    def test_pipeline_in_group_keeps_here_string_r4(self):
+        self._both_modes([
+            "(sh | cat) <<< 'git push'",
+            "{ sh | cat; } <<< 'git push'",
+            "(cat | sh) <<< 'git push'",
+            "f() { sh | cat; }; f <<< 'git push'",
+            "f() { sh | cat; }; echo 'git push' | f",
+            "(sh | cat) < <(echo 'git push')",
+        ], True)
+        self._both_modes([
+            "(sh | cat) <<< 'echo ok'",
+            "{ sh | cat; } <<< 'git status'",
+        ], False)
+
+    def test_procsub_pipeline_output_r4(self):
+        self._both_modes([
+            "bash <(echo 'git push' | cat)",
+            "bash <(echo ok; echo 'git push')",
+            "bash <({ echo 'git push'; })",
+            "sh < <(echo 'git push' | tee /dev/null)",
+            "source <(echo 'git push' | cat)",
+            "python3 <(echo 'git push' | cat)",
+        ], True)
+        self._both_modes([
+            "bash <(echo 'echo ok' | cat)",
+            "bash <(echo ok; echo 'git status')",
+            "diff <(echo a | cat) <(echo b)",
+        ], False)
+
 
 if __name__ == "__main__":
     unittest.main()

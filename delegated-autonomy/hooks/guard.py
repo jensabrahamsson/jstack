@@ -20,6 +20,7 @@ Scripts on disk and sourced files are not followed.
 import fnmatch
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -158,7 +159,7 @@ def feeds_interpreter(line, env=None, funcs=None):
             return True
         if c in SHELLS and "-c" not in t[1:] or c in ("source", ".") \
                 or c.startswith("python") and (
-                    "-" in t[1:] or any(_is_stdin_path(tok) for tok in t[1:])):
+                    "-" in t[1:] or any(_is_stdin_path(tok, None) for tok in t[1:])):
             return True
     return False
 
@@ -280,7 +281,8 @@ class _Budget:
     body assigns (see _func_assigned).
     """
 
-    __slots__ = ("tokens", "nodes", "records", "resolved_chars", "func_cache")
+    __slots__ = ("tokens", "nodes", "records", "resolved_chars", "func_cache",
+                 "lit_steps")
 
     def __init__(self):
         self.tokens = 0
@@ -288,6 +290,7 @@ class _Budget:
         self.records = 0
         self.resolved_chars = 0
         self.func_cache = {}
+        self.lit_steps = 0
 
     def charge_tokens(self):
         self.tokens += 1
@@ -1173,11 +1176,14 @@ def _parse_only(text, base_depth=0, budget=None):
 
 class _State:
     __slots__ = ("env", "jcwd", "funcs", "func_meta", "ifs_changed", "stdin_pending",
-                 "pipe_literal")
+                 "pipe_literal", "cwd")
 
     def __init__(self, env, jcwd, funcs=None, func_meta=None, ifs_changed=False,
-                 stdin_pending=None, pipe_literal=None):
+                 stdin_pending=None, pipe_literal=None, cwd=None):
         self.env, self.jcwd = env, jcwd
+        # Tracked working directory (absolute, normalised); None once a
+        # `cd` target cannot be resolved.
+        self.cwd = cwd
         self.funcs = funcs if funcs is not None else {}
         # name -> (ifs_changed at definition, body has unquoted expansion)
         self.func_meta = func_meta if func_meta is not None else {}
@@ -1195,7 +1201,7 @@ class _State:
     def copy(self):
         return _State(dict(self.env), self.jcwd, dict(self.funcs),
                       dict(self.func_meta), self.ifs_changed, self.stdin_pending,
-                      self.pipe_literal)
+                      self.pipe_literal, self.cwd)
 
 
 def _resolve_word(parts, env, budget=None):
@@ -1899,17 +1905,71 @@ def _printf_escapes(text, args, b_mode=False):
     return "".join(out), ai, False
 
 
+_ECHO_FLAGS_RE = re.compile(r"^-[neE]+$")
+
+
+def _echo_decode(text, octal_zero_only):
+    """Backslash escapes of `echo -e`: the simple escapes, \\xHH,
+    \\0NNN (and \\NNN when `octal_zero_only` is false, as zsh and some
+    shells do) and \\c, which stops all output. Unknown escapes stay."""
+    simple = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "a": "\a",
+              "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "v": "\v"}
+    out, i = [], 0
+    while i < len(text):
+        c = text[i]
+        if c != "\\" or i + 1 >= len(text):
+            out.append(c)
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt == "c":
+            break
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt == "x":
+            j = i + 2
+            while j < len(text) and j < i + 4 and text[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j == i + 2:
+                out.append("\\x")
+                i += 2
+            else:
+                out.append(chr(int(text[i + 2:j], 16) & 0xFF))
+                i = j
+        elif nxt in "01234567" and (nxt == "0" or not octal_zero_only):
+            start = i + 2 if nxt == "0" else i + 1
+            j = start
+            while j < len(text) and j < start + 3 and text[j] in "01234567":
+                j += 1
+            out.append(chr(int(text[start:j] or "0", 8) & 0xFF))
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
 def _echo_printf_output(cmd, args):
-    """Literal stdout of echo/printf with resolved args; else None."""
+    """Literal stdout of echo/printf with resolved args; else None.
+
+    echo's escape handling differs by shell (bash needs -e, sh/dash and
+    zsh decode without it, -E turns it off), so when the text holds a
+    backslash the result is the raw text plus every decoding, one per
+    line: a command hidden by any of them is seen."""
     if cmd == "echo":
-        newline, escapes = True, False
-        while args and args[0] in ("-n", "-e", "-E", "-ne", "-en", "-nE", "-En"):
-            newline = "-n" not in args[0]
-            escapes = "e" in args[0]
+        newline = True
+        while args and _ECHO_FLAGS_RE.match(args[0]):
+            newline = newline and "n" not in args[0]
             args = args[1:]
         text = " ".join(args)
-        if escapes:
-            text = text.replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+        if "\\" in text:
+            variants = [text]
+            for zero_only in (True, False):
+                dec = _echo_decode(text, zero_only)
+                if dec not in variants:
+                    variants.append(dec)
+            text = "\n".join(variants)
         return text + ("\n" if newline else "")
     if cmd == "printf" and args:
         fmt, rest = args[0], args[1:]
@@ -1929,25 +1989,30 @@ def _echo_printf_output(cmd, args):
 
 
 def _procsub_output(parts, env, budget=None):
-    """Literal stdout of a `<(cmd)` substitution whose source is a single
-    echo/printf with resolvable words; else None."""
+    """Literal stdout of a `<(cmd)` substitution: echo/printf, groups,
+    sequences and pipelines of them threaded like a top-level pipe;
+    None if not literally known."""
     if len(parts) != 1 or parts[0][0] != "procsub":
         return None
     try:
         prog = _parse_only(parts[0][2], 0, budget)
     except ShellParseError:
         return None
-    if len(prog) != 1 or not (isinstance(prog[0], tuple) and len(prog[0]) == 4
-                              and prog[0][0] == "cmd"):
-        return None
-    _kind, assignments, words, redirs = prog[0]
-    if assignments or redirs or not words:
-        return None
-    vals = [_resolve_word(w, env, budget) for w in words]
-    if any(v is None for v in vals):
-        return None
-    cmd, args = os.path.basename(vals[0]), vals[1:]
-    return _echo_printf_output(cmd, args)
+    out = _node_literal_output(prog, env, budget)
+    return None if out is _OUT_UNRESOLVED else out
+
+
+_OUT_UNRESOLVED = object()
+_MAX_LIT_DEPTH = 6
+_MAX_LIT_STEPS = 256
+
+
+def _lit_pending(literal, env):
+    """Pending stdin entry for an upstream literal output; an
+    unresolvable output (_OUT_UNRESOLVED) yields an unresolvable one."""
+    if literal is _OUT_UNRESOLVED:
+        return ([("lit", "")], None, "here")
+    return ([("lit", literal)], dict(env), "here")
 
 
 def _consume_stdin(pending, state, records, mark, raw_text, res_text,
@@ -1976,16 +2041,50 @@ def _pending_literal(pending, budget):
         else _resolve_word(target, penv, budget)
 
 
-_STDIN_PATH_RE = re.compile(r"^/(?:dev/stdin|dev/fd/\d+|proc/self/fd/\d+)$")
+_STDIN_PATH_RE = re.compile(
+    r"^/(?:dev/stdin|dev/fd/\d+|proc/(?:self|thread-self|\d+)/fd/\d+)$")
+_STDIN_REL_RE = re.compile(r"^(?:stdin|\d+|fd/\d+|self/fd/\d+|thread-self/fd/\d+)$")
+_NOCWD = object()
 
 
-def _is_stdin_path(text):
+def _is_stdin_path(text, cwd=_NOCWD):
     """True if a path names stdin: /dev/stdin, /dev/fd/N or
-    /proc/self/fd/N for any N (including zero-padded spellings)."""
-    return bool(text) and _STDIN_PATH_RE.match(text) is not None
+    /proc/self/fd/N for any N (including zero-padded spellings), after
+    collapsing repeated slashes and `.`/`..` components. A relative
+    path is resolved against `cwd` (the tracked working directory); an
+    unknown cwd (None) matches the relative spellings that could name
+    stdin from /dev, /dev/fd or /proc; `_NOCWD` ignores relative paths."""
+    if not text:
+        return False
+    if not text.startswith("/"):
+        if cwd is _NOCWD:
+            return False
+        if cwd is None:
+            return _STDIN_REL_RE.match(posixpath.normpath(text)) is not None
+        text = cwd + "/" + text
+    norm = posixpath.normpath(text)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return _STDIN_PATH_RE.match(norm) is not None
 
 
-def _entry_is_stdin_script(entry):
+def _cd_cwd(cwd, cd_args, is_cd):
+    """Working directory after `cd ARGS` (`pushd` and the rest give
+    None, unknown); None when the target cannot be resolved."""
+    if not is_cd or len(cd_args) != 1 or cd_args[0]["res"] is None:
+        return None
+    target = cd_args[0]["res"]
+    if not target or target.startswith("~") or any(c in target for c in "*?["):
+        return None
+    if not target.startswith("/"):
+        if cwd is None:
+            return None
+        target = cwd + "/" + target
+    norm = posixpath.normpath(target)
+    return "/" + norm.lstrip("/")
+
+
+def _entry_is_stdin_script(entry, cwd=_NOCWD):
     """True if a script-arg entry names stdin: a `<(...)` process
     substitution word, /dev/stdin, /dev/fd/N, or /proc/self/fd/N."""
     if entry is None or entry.get("kind") != "word":
@@ -1993,33 +2092,117 @@ def _entry_is_stdin_script(entry):
     parts = entry.get("parts") or []
     if any(p[0] == "procsub" and p[1] == "<" for p in parts):
         return True
-    return _is_stdin_path(_emit_text(entry))
+    return _is_stdin_path(_emit_text(entry), cwd)
 
 
-def _node_literal_output(node, env, budget, prev=None, feed=True):
-    """Literal stdout of a pipeline element (single echo/printf, a
-    cat/tee pass-through of prev, or a group/subshell threading its
-    elements); None if the output is not literally known."""
+def _join_out(outs):
+    result = None
+    for o in outs:
+        if o is None:
+            continue
+        if o is _OUT_UNRESOLVED or result is _OUT_UNRESOLVED:
+            result = _OUT_UNRESOLVED
+        else:
+            result = o if result is None else result + o
+    if isinstance(result, str) and len(result) > _MAX_RESOLVED:
+        return _OUT_UNRESOLVED
+    return result
+
+
+def _apply_assign_env(env, assign, budget):
+    """Apply one `assign` item of an assignment-only command to env."""
+    if assign[0] != "assign":
+        return
+    name, vparts, plus = assign[1]
+    val = _resolve_word(vparts, env, budget)
+    if val is None:
+        env.pop(name, None)
+    elif plus and name in env:
+        env[name] = env[name] + val
+    elif plus:
+        env.pop(name, None)
+    else:
+        env[name] = val
+
+
+_POSITIONAL_RE = re.compile(r"^\$\{?([0-9])\}?$")
+
+
+def _resolve_out_word(parts, env, budget):
+    """_resolve_word, also resolving `$1`..`$9` from env (set while
+    evaluating a function body's output)."""
+    if any(p[0] == "exp" and _POSITIONAL_RE.match(p[1]) for p in parts):
+        mapped = []
+        for p in parts:
+            m = _POSITIONAL_RE.match(p[1]) if p[0] == "exp" else None
+            if m and m.group(1) in env:
+                mapped.append(("lit", env[m.group(1)]))
+            else:
+                mapped.append(p)
+        parts = mapped
+    return _resolve_word(parts, env, budget)
+
+
+def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0):
+    """Literal stdout of a pipeline element or command list: echo/printf,
+    a cat/tee pass-through of prev, a group/subshell/sequence (the
+    concatenation of its commands' output), a pipeline (threaded
+    element to element), or a call of a known function (its body).
+    None if the output is not literally known; _OUT_UNRESOLVED if
+    function recursion/work limits stopped the evaluation."""
     if isinstance(node, list):
-        if not feed and len(node) != 1:
-            return None
-        cur = prev
+        # A command list: sequential, so the outputs concatenate.
+        env = dict(env)
+        funcs = dict(funcs) if funcs else {}
+        outs = []
         for child in node:
-            cur = _node_literal_output(child, env, budget, cur, feed)
-        return cur
+            if isinstance(child, tuple) and len(child) == 3 and child[0] == "func":
+                if child[1]:
+                    funcs[child[1]] = child[2]
+                continue
+            if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
+                    and not child[2] and child[1]:
+                for a in child[1]:
+                    _apply_assign_env(env, a, budget)
+                continue
+            outs.append(_node_literal_output(child, env, budget, prev, funcs, depth))
+        return _join_out(outs)
     if not (isinstance(node, tuple) and node):
         return None
     if node[0] == "pipeline" and len(node) == 2:
-        return _node_literal_output(node[1], env, budget, prev, True)
+        cur = prev
+        for child in node[1]:
+            cur = _node_literal_output(child, env, budget, cur, funcs, depth)
+        return cur
     if node[0] == "programlist" and len(node) == 2:
-        return _node_literal_output(node[1], env, budget, prev, False)
+        return _node_literal_output(node[1], env, budget, prev, funcs, depth)
     if node[0] in ("subshell", "brace") and len(node) == 3:
-        return _node_literal_output(node[1], env, budget, prev, False)
+        return _node_literal_output(node[1], env, budget, prev, funcs, depth)
     if len(node) == 4 and node[0] == "cmd":
         _kind, assignments, words, redirs = node
         if redirs or not words:
             return None
-        vals = [_resolve_word(w, env, budget) for w in words]
+        head = _resolve_out_word(words[0], env, budget)
+        if head is None:
+            return None
+        if funcs and head in funcs:
+            budget.lit_steps += 1
+            if depth >= _MAX_LIT_DEPTH or budget.lit_steps > _MAX_LIT_STEPS:
+                return _OUT_UNRESOLVED
+            fenv = dict(env)
+            for n in range(1, 10):
+                fenv[str(n)] = ""
+            for n, w in enumerate(words[1:], 1):
+                val = _resolve_out_word(w, env, budget)
+                if n > 9:
+                    break
+                if val is None:
+                    fenv.pop(str(n), None)
+                else:
+                    fenv[str(n)] = val
+            return _node_literal_output(funcs[head], fenv, budget, prev, funcs,
+                                        depth + 1)
+        vals = [head] + [_resolve_out_word(w, env, budget) for w in words[1:]]
         if any(v is None for v in vals):
             return None
         cmd, args = os.path.basename(vals[0]), vals[1:]
@@ -2030,6 +2213,8 @@ def _node_literal_output(node, env, budget, prev=None, feed=True):
                 return None
             return prev
         return _echo_printf_output(cmd, args)
+    if node[0] == "func":
+        return None
     return None
 
 
@@ -2139,14 +2324,17 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
         budget = _Budget()
     kind = node[0]
     if kind == "pipeline":
-        pending = None
-        pipe_literal = None
+        # The first element inherits stdin fed to the enclosing group,
+        # subshell or function call.
+        pending = state.stdin_pending
+        pipe_literal = state.pipe_literal
         for elem in node[1]:
             child = state.copy()
             child.stdin_pending = pending
             child.pipe_literal = pipe_literal
             _walk_node(elem, child, records, code_depth, nest_depth, budget)
-            pipe_literal = _node_literal_output(elem, child.env, budget, pipe_literal)
+            pipe_literal = _node_literal_output(elem, child.env, budget, pipe_literal,
+                                                funcs=child.funcs)
             new_pending = _pipeline_pending(elem, child)
             if new_pending is not None:
                 pending = new_pending
@@ -2501,7 +2689,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             else:
                 code_entry["raw"] = code_entry["res"] = ""
         elif _shell_has_script_arg(args) and not _entry_is_stdin_script(
-                _scan_shell_options(args)[5]):
+                _scan_shell_options(args)[5], state.cwd):
             # A shell given a script file does not read stdin as code,
             # unless the script names stdin itself (/dev/stdin,
             # /dev/fd/0, or a <(...) word), which is code from stdin.
@@ -2516,7 +2704,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             # /dev/stdin or /dev/fd/0.
             script_entry = _scan_shell_options(args)[5]
             own_pending = _stdin_pending_from_redirs(redirs, state.env)
-            if script_entry is not None and _entry_is_stdin_script(script_entry) \
+            if script_entry is not None and _entry_is_stdin_script(script_entry, state.cwd) \
                     and any(p[0] == "procsub" for p in (script_entry.get("parts") or [])):
                 state.stdin_pending = None
                 proc_pend = (script_entry["parts"], dict(state.env), "procsub")
@@ -2534,9 +2722,9 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 if _consume_stdin(pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
                     unres = True
-            elif script_entry is not None and _entry_is_stdin_script(script_entry) \
+            elif script_entry is not None and _entry_is_stdin_script(script_entry, state.cwd) \
                     and state.pipe_literal is not None:
-                lit_pend = ([("lit", state.pipe_literal)], dict(state.env), "here")
+                lit_pend = _lit_pending(state.pipe_literal, state.env)
                 state.pipe_literal = None
                 if _consume_stdin(lit_pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
@@ -2544,7 +2732,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             elif state.pipe_literal is not None:
                 # A bare shell (no script file) runs a literal upstream
                 # pipeline output (echo/printf, through cat/tee) as code.
-                lit_pend = ([("lit", state.pipe_literal)], dict(state.env), "here")
+                lit_pend = _lit_pending(state.pipe_literal, state.env)
                 state.pipe_literal = None
                 if _consume_stdin(lit_pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
@@ -2570,7 +2758,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         # runs stdin as code; a plain script file is not followed.
         args = aw[eff_idx + 1:]
         arg_entry = _source_first_arg(args)
-        if arg_entry is None or _entry_is_stdin_script(arg_entry):
+        if arg_entry is None or _entry_is_stdin_script(arg_entry, state.cwd):
             own_pending = _stdin_pending_from_redirs(redirs, state.env)
             if arg_entry is not None and any(
                     p[0] == "procsub" for p in (arg_entry.get("parts") or [])):
@@ -2591,7 +2779,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                                   res_text, code_depth, nest_depth, budget):
                     unres = True
             elif arg_entry is not None and state.pipe_literal is not None:
-                lit_pend = ([("lit", state.pipe_literal)], dict(state.env), "here")
+                lit_pend = _lit_pending(state.pipe_literal, state.env)
                 state.pipe_literal = None
                 if _consume_stdin(lit_pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
@@ -2605,7 +2793,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         py_args = aw[eff_idx + 1:]
         script_entry = _python_script_entry(py_args)
         own_pending = _stdin_pending_from_redirs(redirs, state.env)
-        if script_entry is not None and _entry_is_stdin_script(script_entry) \
+        if script_entry is not None and _entry_is_stdin_script(script_entry, state.cwd) \
                 and any(p[0] == "procsub" for p in (script_entry.get("parts") or [])):
             state.stdin_pending = None
             proc_pend = (script_entry["parts"], dict(state.env), "procsub")
@@ -2613,7 +2801,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                               res_text, code_depth, nest_depth, budget):
                 unres = True
         elif _python_reads_stdin(py_args) or (
-                script_entry is not None and _entry_is_stdin_script(script_entry)):
+                script_entry is not None and _entry_is_stdin_script(script_entry, state.cwd)):
             if own_pending is not None:
                 state.stdin_pending = None
                 if _consume_stdin(own_pending, state, records, mark, raw_text,
@@ -2626,7 +2814,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                                   res_text, code_depth, nest_depth, budget):
                     unres = True
             elif state.pipe_literal is not None:
-                lit_pend = ([("lit", state.pipe_literal)], dict(state.env), "here")
+                lit_pend = _lit_pending(state.pipe_literal, state.env)
                 state.pipe_literal = None
                 if _consume_stdin(lit_pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
@@ -2661,7 +2849,8 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                 state.stdin_pending = None
                 known = True
             elif state.pipe_literal is not None:
-                literal = state.pipe_literal
+                literal = None if state.pipe_literal is _OUT_UNRESOLVED \
+                    else state.pipe_literal
                 known = True
             else:
                 literal, known = None, False
@@ -2764,12 +2953,14 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         # a shell in it sees that stdin, as at the definition walk.
         call_pending = _stdin_pending_from_redirs(redirs, state.env) \
             or state.stdin_pending
-        if call_pending is not None and eff_base not in SHELLS:
+        if (call_pending is not None or state.pipe_literal is not None) \
+                and eff_base not in SHELLS:
             if code_depth >= 3:
                 unres = True
             else:
                 fchild = state.copy()
                 fchild.stdin_pending = call_pending
+                fchild.pipe_literal = state.pipe_literal
                 fmark = len(records)
                 _walk_node(state.funcs[fname], fchild, records,
                            code_depth + 1, nest_depth, budget)
@@ -2781,6 +2972,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         cd_args = [e for e in aw[eff_idx + 1:]
                    if e["kind"] == "word" and not e["raw"].startswith("-")]
         state.jcwd = is_jstack(_emit_text(cd_args[0])) if cd_args else False
+        state.cwd = _cd_cwd(state.cwd, cd_args, eff_base == "cd")
 
     if entries:
         budget.charge_records()
@@ -2798,7 +2990,9 @@ def _parse_and_walk(text, cwd, code_depth, budget=None):
         budget = _Budget()
     prog = _parse_only(text, 0, budget)
     records = []
-    _walk_program(prog, _State({}, "/.jstack" in (cwd or "")), records, code_depth, 0, budget)
+    start = posixpath.normpath(cwd) if cwd and cwd.startswith("/") else None
+    _walk_program(prog, _State({}, "/.jstack" in (cwd or ""), cwd=start),
+                  records, code_depth, 0, budget)
     return records
 
 
@@ -2814,8 +3008,10 @@ _WRAPPER_VALUE_OPTS = {
                             "close-from", "chdir", "command-timeout", "umask")),
     "timeout": ("sk", ("signal", "kill-after")),
     "nice": ("n", ("adjustment",)),
-    "xargs": ("adEILnPs", ("arg-file", "delimiter", "eof", "replace", "lines",
-                            "max-args", "max-procs", "max-chars", "max-lines")),
+    # GNU xargs: --eof[=E], --replace[=R] and --max-lines[=N] take their
+    # value only through `=`; a following word is the utility, not a value.
+    "xargs": ("adEILnPs", ("arg-file", "delimiter", "lines",
+                            "max-args", "max-procs", "max-chars")),
     "time": ("of", ("format", "output")),
     "exec": ("a", ()),
     "command": ("", ()),
