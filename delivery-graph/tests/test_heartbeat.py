@@ -1702,6 +1702,61 @@ class R5HeartbeatTests(Base):
             self.assertTrue(os.path.exists(self.spec()["plist_path"]))
 
 
+class R6SystemdRepairTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.ctx = hb.Context(home=os.path.join(self.tmp, "linux-home"), platform="linux",
+                              runner=self.runner, now=lambda: self.now, uid=1000,
+                              path_env="/usr/bin:/bin", which=lambda name: "/usr/bin/" + name)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.install(), 0)
+        self.spec = hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+                                  agent_bin="/usr/bin/claude")
+        self.timer = os.path.basename(self.spec["timer_path"])
+
+    def scripted(self, rcs):
+        """rcs: {substring: [rc, ...]} consumed in order; default rc 0."""
+        calls = []
+        queues = {k: list(v) for k, v in rcs.items()}
+
+        def run(cmd, **kw):
+            calls.append(list(cmd))
+            for key, queue in queues.items():
+                if key in " ".join(cmd):
+                    return (queue.pop(0) if len(queue) > 1 else queue[0], "scripted")
+            return (0, "")
+        self.ctx.runner = run
+        return calls
+
+    def reinstall(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.install()
+
+    def test_failed_daemon_reload_does_not_skip_enable_now(self):
+        calls = self.scripted({"is-active": [3, 0], "daemon-reload": [1]})
+        self.assertEqual(self.reinstall(), 0)
+        self.assertIn(["systemctl", "--user", "enable", "--now", self.timer], calls)
+        self.assertEqual(calls[-1], ["systemctl", "--user", "is-active", self.timer])
+
+    def test_failed_daemon_reload_and_still_inactive_raises(self):
+        calls = self.scripted({"is-active": [3], "daemon-reload": [1]})
+        with self.assertRaises(hb.HeartbeatError) as caught:
+            self.reinstall()
+        self.assertIn("daemon-reload", str(caught.exception))
+        self.assertIn(["systemctl", "--user", "enable", "--now", self.timer], calls)
+
+    def test_failed_enable_but_loaded_afterwards_is_the_race_success(self):
+        self.scripted({"is-active": [3, 0], "enable": [1]})
+        self.assertEqual(self.reinstall(), 0)
+
+    def test_clean_repair_runs_both_commands_without_requery_failure(self):
+        calls = self.scripted({"is-active": [3]})
+        # nothing fails but the job stays inactive: both commands ran, success
+        self.assertEqual(self.reinstall(), 0)
+        self.assertEqual([c[2] for c in calls if c[2] in ("daemon-reload", "enable")],
+                         ["daemon-reload", "enable"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

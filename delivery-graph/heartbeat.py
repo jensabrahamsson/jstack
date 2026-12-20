@@ -698,9 +698,12 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
 
 def _repair_bootstrap(ctx, spec):
     """Load an installed-but-not-loaded job. Never removes the user's files:
-    a failure may mean another actor loaded it first, so re-query before
-    giving up. Runner exceptions become HeartbeatError; BaseException passes."""
+    a failure may mean another actor loaded it first, so every required
+    command still runs (a failed ``daemon-reload`` must not skip ``enable
+    --now``) and the final loaded query decides. Runner exceptions become
+    HeartbeatError; BaseException passes."""
     install_cmds, _ = scheduler_commands(spec)
+    first_failure = None
     for cmd in install_cmds:
         try:
             rc, out = ctx.runner(cmd)
@@ -708,14 +711,16 @@ def _repair_bootstrap(ctx, spec):
                 "not loaded" % (shlex.join(cmd), rc, str(out).strip())
         except Exception as exc:
             failure = "%s failed: %s; the job is installed but not loaded" % (shlex.join(cmd), exc)
-        if failure is None:
-            continue
-        try:
-            if _is_loaded(ctx, spec):
-                return  # another actor won the race: the job is loaded
-        except HeartbeatError:
-            pass  # cannot tell: report the original failure
-        raise HeartbeatError(failure)
+        if failure is not None and first_failure is None:
+            first_failure = failure
+    if first_failure is None:
+        return
+    try:
+        if _is_loaded(ctx, spec):
+            return  # another actor won the race: the job is loaded
+    except HeartbeatError:
+        pass  # cannot tell: report the original failure
+    raise HeartbeatError(first_failure)
 
 
 def _remove_job(ctx, spec):
