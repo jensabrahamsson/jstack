@@ -1,5 +1,5 @@
 ---
-import { GITHUB_URL, VERSION } from '../config/site';
+import { GITHUB_URL, IS_PRERELEASE, VERSION, VERSION_LABEL } from '../config/site';
 import Mark from './Mark.astro';
 ---
 <style>
@@ -25,7 +25,7 @@ import Mark from './Mark.astro';
 <header>
   <div class="wrap bar">
     <a class="brand" href="/" aria-label="J-stack home"><Mark size={24} /><span aria-hidden="true">J<span class="dash">-</span>stack</span></a>
-    <span class="badge rc ver" title="Release candidate">v{VERSION}</span>
+    <span class:list={['badge', 'ver', IS_PRERELEASE && 'rc']} title={IS_PRERELEASE ? VERSION_LABEL : `Version ${VERSION}`}>v{VERSION}</span>
     <nav aria-label="Primary">
       <ul>
         <li class="sec"><a href="#weekend">A weekend</a></li>

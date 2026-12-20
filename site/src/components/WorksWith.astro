@@ -14,7 +14,7 @@ const hosts = ['Claude Code', 'Codex', 'Muse', 'agy', 'MCP (read-only, over stdi
     </div>
     <div class="reveal" style="--d:.08s">
       <ul class="chips">{hosts.map((h) => <li class="chip"><i aria-hidden="true"></i>{h}</li>)}</ul>
-      <p>Permissions differ by host. The core needs only Python 3.10+ and Git. No agent binary and no hosted service is required to inspect a plan, verify a candidate or export Cockpit.</p>
+      <p>Permissions differ by host. The agent profiles for Claude Code, Codex, Muse and agy are unproven: <code>jstack agent profiles</code> labels every pair unproven because it has not live-probed them yet, so treat each compiled boundary as a request, not proof. The core needs only Python 3.10+ and Git. No agent binary and no hosted service is required to inspect a plan, verify a candidate or export Cockpit.</p>
     </div>
   </div>
 </section>

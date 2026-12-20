@@ -12,7 +12,8 @@ Reads public/cockpit-demo/index.html (fictional data only) and writes, at
   public/apple-touch-icon.png     180x180, from public/favicon.svg
 
 Needs: Python Playwright with a Chromium build, plus `cwebp` and `avifenc`
-on PATH. Set CHROMIUM=/path/to/binary to use a specific browser build.
+on PATH, and the macOS-only `sips` tool (built into macOS) for the 1x resize.
+Set CHROMIUM=/path/to/binary to use a specific browser build.
 
     python3 scripts/capture-media.py
 """

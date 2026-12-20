@@ -30,7 +30,7 @@ to exercise the real gates, or run `./run_tests.sh` for the regression suite.
 |---|---|
 | Inspect a plan, calculate dependencies, verify a candidate or export Cockpit | Python and Git. No agent binary or hosted service is required. |
 | Use your current agent as coordinator | Give it the skill instructions and access to the CLI. Keep the existing plan and repository when switching tools. |
-| Compile host-specific commands | `jstack agent profiles` lists the supported combinations for Claude Code, Codex, Muse and agy. Permissions differ by host. |
+| Compile host-specific commands | `jstack agent profiles` lists the combinations for Claude Code, Codex, Muse and agy, but labels every pair unproven because it has not live-probed them yet; treat each compiled boundary as a request, not proof. Permissions differ by host. |
 | Connect a read-only client | Use `jstack mcp` over stdio. Writes go through the CLI. |
 | Add another harness | Invoke the CLI and consume JSON. An adapter is needed for native launch flags, permissions, hooks and telemetry. |
 
@@ -71,7 +71,7 @@ existing plan, use the following read-only commands.
 
 `quality next` returns 1 while actions remain and 2 for a usage or plan
 error. A quiet schedule alone grants no permission to land or deploy.
-See the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc3.md) test plans.
+See the [2.0.0](TESTING-2.0.0.md) test plan and the [rc2](TESTING-2.0.0-rc2.md) and [rc3](TESTING-2.0.0-rc3.md) test plans.
 
 ---
 

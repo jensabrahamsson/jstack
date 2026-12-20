@@ -31,3 +31,9 @@ function readVersion(): string {
   }
 }
 export const VERSION = readVersion();
+
+// Derived from VERSION so the label stays correct after the 2.0.0 launch:
+// a hyphen in the semver string marks a prerelease (for example 2.0.0-rc5).
+export const IS_PRERELEASE = VERSION.includes('-');
+export const RELEASE_BASE_VERSION = VERSION.split('-')[0];
+export const VERSION_LABEL = IS_PRERELEASE ? 'Release candidate' : 'Version';

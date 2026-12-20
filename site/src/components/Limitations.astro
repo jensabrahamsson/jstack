@@ -1,3 +1,6 @@
+---
+import { IS_PRERELEASE, RELEASE_BASE_VERSION, VERSION } from '../config/site';
+---
 <style>
   ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--line); overflow: hidden; }
   li { background: var(--surface); padding: 1.15rem 1.35rem 1.15rem 2.75rem; position: relative; color: var(--muted); font-size: 1rem; }
@@ -11,7 +14,7 @@
       <h2 id="lim-h">Limitations</h2>
     </div>
     <ul class="panel reveal">
-      <li>This is a release candidate. The site previews it ahead of 2.0.0.</li>
+      <li>{IS_PRERELEASE ? `This is a release candidate. The site previews it ahead of ${RELEASE_BASE_VERSION}.` : `This is version ${VERSION}.`}</li>
       <li>Agents are not launched automatically. The coordinator writes the briefs and runs the commands.</li>
       <li>A green candidate is not permission to merge or deploy.</li>
       <li>The heartbeat sandbox is verified for <code>claude</code> only. It is best effort for <code>agy</code> and <code>codex</code>.</li>

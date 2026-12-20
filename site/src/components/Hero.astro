@@ -1,4 +1,5 @@
 ---
+import { IS_PRERELEASE, RELEASE_BASE_VERSION, VERSION, VERSION_LABEL } from '../config/site';
 import Shot from './Shot.astro';
 // Hero video: a looping recording of the fictional demo (scripts/capture-video.py).
 // The still (scripts/capture-media.py) is the poster and the fallback content.
@@ -48,7 +49,7 @@ const alt = 'Cockpit Overview for a fictional project: 3 of 10 tasks done, three
 <section class="hero" aria-labelledby="hero-h">
   <div class="wrap">
     <div class="status reveal">
-      <span class="badge"><span class="dot live" aria-hidden="true"></span>Release candidate <b>ahead of 2.0.0</b></span>
+      <span class="badge"><span class="dot live" aria-hidden="true"></span>{VERSION_LABEL} <b>{IS_PRERELEASE ? `ahead of ${RELEASE_BASE_VERSION}` : `v${VERSION}`}</b></span>
       <p class="kind">Agent skills + a Python CLI</p>
     </div>
     <h1 id="hero-h" class="reveal" style="--d:.05s"><span class="a">Let the agents work.</span> <span class="b">Take the weekend off.</span></h1>

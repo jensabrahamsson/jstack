@@ -159,12 +159,6 @@ section.block.tight { padding-block: calc(var(--section) * .62); }
   border: 1px solid var(--line-2); border-radius: 999px; padding: .4rem .9rem;
   background: var(--surface); font-size: .9375rem; font-weight: 500;
 }
-.todo {
-  display: inline-block; font: 500 .75rem/1.5 var(--mono); letter-spacing: .02em; white-space: nowrap;
-  color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--amber) 55%, transparent); border-radius: var(--r-tag); padding: 0 .4rem;
-}
-
 /* Lists */
 ul.plain { list-style: none; padding: 0; margin: 0; display: grid; gap: .7rem; }
 ul.plain li { position: relative; padding-left: 1.5rem; color: var(--muted); }

@@ -41,7 +41,6 @@ const heads = ['Interactive agents', 'Cloud background agents', 'J-stack'];
     td::before { content: attr(data-label); font: 500 .6875rem/1.5 var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); padding-top: .15rem; }
     td.j { border-left: 0; border-top: 1px solid color-mix(in srgb, var(--mint) 28%, var(--line)); margin-top: .5rem; padding-block: .8rem; }
     td.j::before { color: var(--mint); }
-    td > .todo { justify-self: start; align-self: start; }
   }
 </style>
 <section class="block" id="fit" aria-labelledby="fit-h">
@@ -59,7 +58,7 @@ const heads = ['Interactive agents', 'Cloud background agents', 'J-stack'];
           <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader"><span class="sr-only">Aspect</span></th><th scope="col" role="columnheader">Interactive agents</th><th scope="col" role="columnheader">Cloud background agents</th><th scope="col" role="columnheader" class="j"><span><Mark size={16} />J-stack</span></th></tr></thead>
           <tbody role="rowgroup">
             {rows.map(([h, a, b, c]) => (
-              <tr role="row"><th scope="row" role="rowheader">{h}</th>{[a, b, c].map((x, i) => <td role="cell" class={i === 2 ? 'j' : undefined} data-label={heads[i]}>{x.startsWith('TODO') ? <span class="todo">{x}</span> : x}</td>)}</tr>
+              <tr role="row"><th scope="row" role="rowheader">{h}</th>{[a, b, c].map((x, i) => <td role="cell" class={i === 2 ? 'j' : undefined} data-label={heads[i]}>{x}</td>)}</tr>
             ))}
           </tbody>
         </table>
