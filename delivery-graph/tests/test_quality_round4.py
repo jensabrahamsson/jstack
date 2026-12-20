@@ -501,6 +501,116 @@ class ArgvShapes(unittest.TestCase):
             text = handle.read()
         self.assertIn("sh -c", text)
         self.assertIn("not analysed", text)
+        self.assertIn("nested", text.split("Known limit of the rerun")[-1].lower())
+        self.assertIn("nested Git repository", text)
+
+
+
+class LongOptionAbbreviations(unittest.TestCase):
+    PY = "python3"
+
+    def an(self, argv):
+        return q.analyze_rerun_argv(argv)
+
+    def test_unambiguous_abbreviations_are_recognised(self):
+        for argv in (["timeout", "--sig", "KILL", "9", self.PY, "-E"],
+                     ["timeout", "--sig=KILL", "9", self.PY, "-E"],
+                     ["timeout", "--kill", "5", "9", self.PY, "-E"],
+                     ["gtimeout", "--sig", "KILL", "9", self.PY, "-E"],
+                     ["nice", "--adjust", "5", self.PY, "-E"],
+                     ["nice", "--adjust=5", self.PY, "-E"],
+                     ["stdbuf", "--out", "0", self.PY, "-E"],
+                     ["stdbuf", "--out=0", self.PY, "-E"],
+                     ["env", "--ignore-env", self.PY, "-c", "pass"],
+                     ["env", "--uns", "PYTHONPYCACHEPREFIX", self.PY, "-c", "pass"],
+                     ["env", "--uns=PYTHONDONTWRITEBYTECODE", self.PY, "-c", "pass"],
+                     ["genv", "--ignore-env", self.PY, "-c", "pass"]):
+            problem, index, inject = self.an(argv)
+            self.assertIsNone(problem, argv)
+            self.assertTrue(inject, argv)
+            self.assertEqual(argv[index], self.PY, argv)
+
+    def test_abbreviated_drop_before_non_python_is_blocked(self):
+        self.assertIsNotNone(self.an(["env", "--ignore-env", "make"])[0])
+        self.assertIsNotNone(self.an(["env", "--uns", "PYTHONPYCACHEPREFIX", "make"])[0])
+
+    def test_abbreviated_override_is_blocked(self):
+        for argv in (["timeout", "--sig", "KILL", "9", self.PY, "-X", "pycache_prefix=/x"],
+                     ["nice", "--adjust", "5", self.PY, "-Xpycache_prefix=/x"]):
+            self.assertIn("pycache_prefix", self.an(argv)[0] or "", argv)
+
+    def test_ambiguous_or_unrelated_abbreviations_are_not_guessed(self):
+        # --ig matches --ignore-environment and --ignore-signal; --uns of
+        # another variable does not drop the protection.
+        self.assertEqual(self.an(["env", "--ig", "make"]), (None, None, False))
+        self.assertEqual(self.an(["env", "--uns", "PYTHONPATH", "make"]), (None, None, False))
+        self.assertEqual(self.an(["timeout", "--sig", "KILL", "9", "make"]), (None, None, False))
+        self.assertEqual(self.an(["nice", "--adjust", "5", self.PY, "-c", "pass"])[2], False)
+
+    def test_a_valued_abbreviation_does_not_swallow_the_command(self):
+        # --sig takes KILL; the next word 9 is the duration, python the command
+        problem, index, inject = self.an(["timeout", "--sig", "KILL", "9", self.PY, "-I"])
+        self.assertEqual((problem, index, inject), (None, 4, True))
+
+
+class DirtyFileTypes(tq.TempRepo):
+    def run_py(self, code, timeout=20):
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(q.__file__))
+        return subprocess.run([sys.executable, "-c", code, self.repo], capture_output=True,
+                              text=True, timeout=timeout, env=env)
+
+    def test_dirty_fifo_does_not_hang_the_snapshot(self):
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        base = self.commit_all("base")
+        os.unlink(os.path.join(self.repo, "a.txt"))
+        os.mkfifo(os.path.join(self.repo, "a.txt"))
+        code = ("import sys, quality as q; "
+                "s = q.workspace_snapshot(sys.argv[1], %r); print(repr(s['status']))" % base)
+        try:
+            proc = self.run_py(code)
+        except subprocess.TimeoutExpired:
+            self.fail("workspace_snapshot blocked on a FIFO")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("a.txt", proc.stdout)
+        self.assertIn("fifo", proc.stdout)
+
+    def test_content_digest_marks_non_regular_files_without_opening_them(self):
+        fifo = os.path.join(self.dir, "f")
+        os.mkfifo(fifo)
+        code = "import sys, quality as q; print(q._content_digest(sys.argv[1]))"
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(q.__file__))
+        try:
+            proc = subprocess.run([sys.executable, "-c", code, fifo], capture_output=True,
+                                  text=True, timeout=20, env=env)
+        except subprocess.TimeoutExpired:
+            self.fail("_content_digest blocked on a FIFO")
+        self.assertEqual(proc.stdout.strip(), "fifo")
+        sock = os.path.join(self.dir, "s")
+        import socket
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(sock)
+        self.assertEqual(q._content_digest(sock), "socket")
+
+    def test_symlink_and_regular_file_are_still_digested(self):
+        regular = os.path.join(self.dir, "r")
+        write(regular, "x\n")
+        link = os.path.join(self.dir, "l")
+        os.symlink("target", link)
+        self.assertEqual(len(q._content_digest(regular)), 64)
+        self.assertTrue(q._content_digest(link).startswith("link "))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads anything")
+    def test_unreadable_dirty_file_makes_the_snapshot_unreadable(self):
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        base = self.commit_all("base")
+        path = os.path.join(self.repo, "a.txt")
+        write(path, "dirty\n")
+        os.chmod(path, 0)
+        try:
+            self.assertIsNone(q.workspace_snapshot(self.repo, base)["status"])
+        finally:
+            os.chmod(path, 0o644)
 
 
 

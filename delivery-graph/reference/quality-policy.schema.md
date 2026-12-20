@@ -280,6 +280,12 @@ otherwise bypass it. A nested interpreter behind a shell string such as
 `sh -c "python -E ..."`, or behind a wrapper this does not know, is
 not analysed: it runs with the plain environment only.
 
+Known limit of the tamper snapshot: an untracked nested Git repository
+(a directory with its own `.git` that is not a registered submodule)
+appears in the snapshot only as a single directory entry, so changes
+inside it are not detected. Registered submodules, including nested ones,
+are snapshotted by their own status, HEAD and dirty-file contents.
+
 ## Shared candidate records (optional plan field)
 
 `candidate_verifications` is a graph-level list. Each entry is a normal

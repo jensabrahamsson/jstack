@@ -24,6 +24,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1434,24 +1435,40 @@ _DIGEST_LIMIT = 64 * 1024 * 1024
 
 
 def _content_digest(path):
-    """sha256 of a dirty file's bytes (link target for a symlink); size and
-    mtime beyond the size limit; stable markers for directories (submodules
-    are snapshotted separately) and unreadable files."""
+    """Marker for a dirty tracked path, never opening anything that is not a
+    regular file: sha256 of a regular file's bytes (size and mtime beyond the
+    size limit), "link <sha256>" for a symlink, and a type name (dir, fifo,
+    socket, chardev, blockdev, other) for the rest, so a FIFO cannot block
+    the snapshot. OSError when a regular file cannot be read: the caller
+    treats that as an unreadable snapshot (fail closed)."""
+    info = os.lstat(path)
+    mode = info.st_mode
+    if stat.S_ISLNK(mode):
+        return "link " + hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+    if not stat.S_ISREG(mode):
+        for check, name in ((stat.S_ISDIR, "dir"), (stat.S_ISFIFO, "fifo"),
+                            (stat.S_ISSOCK, "socket"), (stat.S_ISCHR, "chardev"),
+                            (stat.S_ISBLK, "blockdev")):
+            if check(mode):
+                return name
+        return "other"
+    if info.st_size > _DIGEST_LIMIT:
+        return "large %d %d" % (info.st_size, info.st_mtime_ns)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
     try:
-        info = os.lstat(path)
-        if os.path.islink(path):
-            return "link " + hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
-        if os.path.isdir(path):
-            return "dir"
-        if info.st_size > _DIGEST_LIMIT:
-            return "large %d %d" % (info.st_size, info.st_mtime_ns)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # swapped since lstat
+            return "other"
         digest = hashlib.sha256()
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
         return digest.hexdigest()
-    except OSError:
-        return "unreadable"
+    finally:
+        os.close(fd)
 
 
 def _status_snapshot(repo, label, depth):
@@ -1485,8 +1502,11 @@ def _status_snapshot(repo, label, depth):
         if xy != b"??" and b"D" not in xy:
             # status shows only " M": further edits of an already-dirty
             # file would be invisible, so bind its current content.
-            kept.append("content %s\0" % _content_digest(os.path.join(
-                repo, os.fsdecode(path))))
+            try:
+                digest = _content_digest(os.path.join(repo, os.fsdecode(path)))
+            except OSError:
+                return None  # a dirty file we cannot read: fail closed
+            kept.append("content %s\0" % digest)
         if source is not None:
             kept.append(label + source.decode("utf-8", "surrogateescape") + "\0")
     submodules = _submodule_paths(repo)
@@ -1911,9 +1931,29 @@ _PYTHON_NAME_RE = re.compile(r"^(python|pypy)[0-9.]*(d|m|t)?(\.exe)?$")
 # separate value are listed so the value is not mistaken for the command.
 _EXEC_WRAPPERS = {"nice": "n", "nohup": "", "command": "", "exec": "", "time": "",
                   "timeout": "sk", "stdbuf": "ioe", "setsid": "", "ionice": "cnp"}
-# Long options of those wrappers that take a separate value.
-_WRAPPER_LONG_VALUED = ("--signal", "--kill-after", "--adjustment", "--input", "--output",
-                        "--error", "--class", "--classdata", "--pid")
+# GNU long options per wrapper: name -> takes a separate value. getopt_long
+# accepts any unambiguous prefix, so scans resolve abbreviations against these.
+_WRAPPER_LONG = {
+    "timeout": {"--foreground": 0, "--kill-after": 1, "--preserve-status": 0,
+                "--signal": 1, "--verbose": 0, "--help": 0, "--version": 0},
+    "nice": {"--adjustment": 1, "--help": 0, "--version": 0},
+    "stdbuf": {"--input": 1, "--output": 1, "--error": 1, "--help": 0, "--version": 0},
+    "ionice": {"--class": 1, "--classdata": 1, "--ignore": 0, "--pid": 1, "--pgid": 1,
+               "--uid": 1, "--notrunc": 0, "--help": 0, "--version": 0},
+}
+_ENV_LONG = {"--ignore-environment": 0, "--unset": 1, "--chdir": 1, "--split-string": 1,
+             "--argv0": 1, "--null": 0, "--debug": 0, "--default-signal": 0,
+             "--ignore-signal": 0, "--block-signal": 0, "--list-signal-handling": 0,
+             "--help": 0, "--version": 0}
+
+
+def _resolve_long(name, table):
+    """Full option for ``name`` (``--sig`` for --signal), None when it is
+    unknown or ambiguous."""
+    if name in table:
+        return name
+    matches = [opt for opt in table if opt.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
 _PYTHON_VALUE_SHORT = "cmWXQ"  # -c/-m end the options; -W/-X/-Q take a value
 _CACHE_ENV_NAMES = ("PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE")
 
@@ -1930,7 +1970,7 @@ def _env_wrapper_scan(args):
             index += 1
             break
         if arg.startswith("--"):
-            name = arg[2:].split("=", 1)[0]
+            name = (_resolve_long(arg.split("=", 1)[0], _ENV_LONG) or "")[2:]
             if name == "ignore-environment":
                 strips = strips or "env --ignore-environment"
             elif name == "unset":
@@ -1942,8 +1982,7 @@ def _env_wrapper_scan(args):
                 continue
             elif name == "split-string":
                 return strips, "env --split-string (not analysed)", index
-            elif name in ("chdir", "argv0", "block-signal", "default-signal",
-                          "ignore-signal") and "=" not in arg:
+            elif name in ("chdir", "argv0") and "=" not in arg:
                 index += 2
                 continue
             index += 1
@@ -2053,7 +2092,9 @@ def analyze_rerun_argv(argv):
             while pos < len(rest):
                 arg = rest[pos]
                 if arg.startswith("--") and len(arg) > 2:
-                    pos += 2 if arg in _WRAPPER_LONG_VALUED else 1
+                    full = _resolve_long(arg.split("=", 1)[0], _WRAPPER_LONG.get(name, {}))
+                    pos += 2 if full and "=" not in arg \
+                        and _WRAPPER_LONG[name][full] else 1
                 elif arg.startswith("-") and len(arg) > 1:
                     pos += 2 if len(arg) == 2 and arg[1] in valued else 1
                 elif not seen_duration:
