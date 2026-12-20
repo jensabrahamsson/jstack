@@ -420,6 +420,26 @@ def _is_installed(ctx, spec):
     return all(os.path.exists(p) for p in paths)
 
 
+def loaded_query(spec):
+    """argv that exits 0 only while the scheduler has the job loaded."""
+    if spec["scheduler"] == "launchd":
+        return ["launchctl", "print", "gui/%d/%s" % (spec["uid"], spec["label"])]
+    return ["systemctl", "--user", "is-active", os.path.basename(spec["timer_path"])]
+
+
+def _is_loaded(ctx, spec):
+    """True if the scheduler reports the job loaded; False if it reports not.
+    If the query itself cannot run (scheduler binary missing, runner broken),
+    the state is unknown: refuse rather than guess, and change nothing."""
+    cmd = loaded_query(spec)
+    try:
+        rc, _ = ctx.runner(cmd)
+    except Exception as exc:
+        raise HeartbeatError("cannot verify that %s is loaded (%s failed: %s); nothing changed"
+                             % (spec["label"], shlex.join(cmd), exc)) from exc
+    return rc == 0
+
+
 # --------------------------------------------------------------------------
 # install / uninstall / status
 # --------------------------------------------------------------------------
@@ -613,6 +633,18 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
 
     if _is_installed(ctx, spec):
         if same_config:
+            # A files-only install (e.g. SIGKILL between the file writes and
+            # the bootstrap) is a phantom: verify the job is actually loaded.
+            if not _is_loaded(ctx, spec):
+                install_cmds, _ = scheduler_commands(spec)
+                for cmd in install_cmds:
+                    # No rollback here: the files are the user's earlier install,
+                    # and a failure may just mean the job is in fact loaded.
+                    rc, out = ctx.runner(cmd)
+                    if rc != 0:
+                        raise HeartbeatError("%s failed (rc=%s): %s; the job is installed but "
+                                             "not loaded" % (shlex.join(cmd), rc, out.strip()))
+                print("installed but not loaded: bootstrapped %s again" % spec["label"])
             if _pinned_is_current(spec):
                 print("already installed: %s (same configuration; nothing changed)" % spec["label"])
             else:
@@ -653,9 +685,14 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
         _remove_job(ctx, spec)
         raise HeartbeatError("%s failed: %s; rolled back"
                              % (shlex.join(cmd), exc)) from exc
+    except BaseException:
+        # Ctrl-C / SystemExit mid-bootstrap: roll back, then let it propagate
+        # unchanged (it must not become an ordinary error).
+        _remove_job(ctx, spec)
+        raise
     try:
         _update_graph(plan, record_heartbeat)
-    except Exception:
+    except BaseException:
         # Mandate moved under us, the plan could not be saved, or saving
         # raised anything else: the scheduler job is already bootstrapped,
         # so roll it back either way (a retry must not see a phantom
@@ -910,24 +947,58 @@ def _restore_lock(grave, lock):
         os.mkdir(lock)
     except OSError:
         return False  # path appeared (or cannot be claimed): leave the grave, touch nothing
+    claim_fd = None
     try:
-        names = os.listdir(grave)
-    except OSError:
-        _rmdir_if_empty(lock)  # drop only our empty claim, never a foreign lock
-        return False
-    names.sort(key=lambda name: (name != "pid", name))  # pid first: a partial restore still names its owner
-    try:
-        for name in names:
-            os.rename(os.path.join(grave, name), os.path.join(lock, name))
-    except OSError:
+        claim_fd = os.open(lock, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        claim = os.fstat(claim_fd)
+        if not _is_claim(lock, claim):
+            return False  # replaced between mkdir and open: not ours
         try:
-            if not os.listdir(lock):
-                _rmdir_if_empty(lock)
+            names = os.listdir(grave)
         except OSError:
-            pass
-        return False  # leave the grave residue rather than delete anything foreign
-    _rmdir_if_empty(grave)
-    return True
+            return False
+        names.sort(key=lambda name: (name != "pid", name))  # pid first: a partial restore still names its owner
+        try:
+            for name in names:
+                # Revalidate before every move, and move through the claimed
+                # directory's own fd so a replaced path cannot receive it.
+                if not _is_claim(lock, claim):
+                    return False
+                _move_into(claim_fd, os.path.join(grave, name), os.path.join(lock, name), name)
+        except OSError:
+            return False  # leave the grave residue rather than delete anything foreign
+        _rmdir_if_empty(grave)
+        return True
+    finally:
+        # Also on BaseException: never leave our empty claim blocking the path,
+        # and never remove a lock that is not our claimed inode.
+        if claim_fd is not None:
+            _drop_claim(lock, claim_fd)
+            os.close(claim_fd)
+
+
+def _is_claim(lock, claim):
+    try:
+        now = os.lstat(lock)
+    except OSError:
+        return False
+    return (now.st_ino, now.st_dev) == (claim.st_ino, claim.st_dev)
+
+
+def _move_into(claim_fd, src, dst, name):
+    if os.rename in getattr(os, "supports_dir_fd", ()):
+        os.rename(src, name, dst_dir_fd=claim_fd)
+    else:
+        os.rename(src, dst)
+
+
+def _drop_claim(lock, claim_fd):
+    """rmdir the lock path only if it is still our (empty) claimed directory."""
+    try:
+        if _is_claim(lock, os.fstat(claim_fd)):
+            os.rmdir(lock)  # fails if non-empty: a partial restore is kept
+    except OSError:
+        pass
 
 
 def acquire_run_lock(ctx, state, stale_after):

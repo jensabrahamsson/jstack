@@ -220,7 +220,9 @@ class InstallTests(Base):
             with contextlib.redirect_stdout(out):
                 self.assertEqual(self.install(), 0)
         self.assertIn("already installed", out.getvalue())
-        self.assertEqual(len(self.runner.calls), n)
+        self.assertEqual(self.runner.calls[n:], [hb.loaded_query(hb.build_spec(
+            self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+            agent_bin="/usr/bin/claude"))])  # verify only
 
     def test_same_config_reinstall_repins_stale_code(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -240,7 +242,7 @@ class InstallTests(Base):
             self.assertEqual(self.install(), 0)
         self.assertIn("pinned code updated", out.getvalue())
         self.assertTrue(hb._pinned_is_current(spec))
-        self.assertEqual(len(self.runner.calls), n)  # no scheduler reload needed
+        self.assertEqual(self.runner.calls[n:], [hb.loaded_query(spec)])  # verify only, no reload
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.install()
@@ -1203,7 +1205,7 @@ class SystemdSpacesTests(Base):
             self.assertEqual(
                 hb.install(ctx, plan, repo, "30m", UNTIL, "claude", False, False), 0)
         self.assertIn("already installed", out.getvalue())
-        self.assertEqual(self.runner.calls, [])  # nothing reinstalled
+        self.assertEqual(self.runner.calls, [hb.loaded_query(spec)])  # verified, nothing reinstalled
 
 
 class ReleaseReviewFixTests(Base):
@@ -1377,6 +1379,194 @@ class ReleaseReviewFixTests(Base):
             hb.release_run_lock(state)
         self.assertEqual(open(os.path.join(lock, "pid")).read(), str(os.getpid()))
         self.assertEqual([n for n in os.listdir(state) if ".release." in n], [])
+
+class R4HeartbeatTests(Base):
+    """Round-4 fixes: BaseException rollback, loaded-job verification, lock restore."""
+
+    def spec(self):
+        return hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+                             agent_bin="/usr/bin/claude")
+
+    def quiet_install(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(), 0)
+        return out.getvalue()
+
+    def interrupting(self, exc):
+        def run(cmd, **kw):
+            if "bootstrap" in cmd:
+                raise exc
+            self.runner.calls.append(list(cmd))
+            return (0, "")
+        return run
+
+    def test_interrupt_during_bootstrap_rolls_back_and_propagates(self):
+        for exc in (KeyboardInterrupt(), SystemExit(2)):
+            self.runner.calls.clear()
+            self.ctx.runner = self.interrupting(exc)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(type(exc)):  # not converted to HeartbeatError
+                    self.install()
+            self.assertFalse(os.path.exists(self.spec()["plist_path"]), exc)
+            self.assertIn(["launchctl", "bootout", "gui/501/" + self.spec()["label"]],
+                          self.runner.calls)
+            self.ctx.runner = self.runner
+            self.runner.calls.clear()
+            out = self.quiet_install()  # retry really bootstraps
+            self.assertNotIn("already installed", out)
+            self.assertIn(["launchctl", "bootstrap", "gui/501", self.spec()["plist_path"]],
+                          self.runner.calls)
+            self.quiet_uninstall()
+
+    def quiet_uninstall(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            hb.uninstall(self.ctx, self.plan, self.repo)
+
+    def test_interrupt_after_bootstrap_during_graph_update_rolls_back(self):
+        with unittest.mock.patch.object(hb, "_update_graph", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.install()
+        self.assertFalse(os.path.exists(self.spec()["plist_path"]))
+        self.assertIn(["launchctl", "bootout", "gui/501/" + self.spec()["label"]],
+                      self.runner.calls)
+
+    def test_same_config_reinstall_bootstraps_a_phantom_launchd_job(self):
+        self.quiet_install()
+        self.runner.calls.clear()
+        self.runner.results = {"launchctl print": (113, "Could not find service")}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(), 0)
+        self.assertIn(["launchctl", "bootstrap", "gui/501", self.spec()["plist_path"]],
+                      self.runner.calls)
+        self.assertIn("not loaded", out.getvalue())
+        _, graph = jc.load_plan(self.plan)
+        self.assertEqual(graph["heartbeat"]["id"], self.spec()["label"])
+
+    def test_same_config_reinstall_of_loaded_job_does_not_bootstrap(self):
+        self.quiet_install()
+        self.runner.calls.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(), 0)
+        self.assertIn("already installed", out.getvalue())
+        self.assertFalse([c for c in self.runner.calls if "bootstrap" in c])
+        self.assertTrue([c for c in self.runner.calls if "print" in c])  # it did verify
+
+    def test_phantom_repair_failure_keeps_files_and_reports(self):
+        self.quiet_install()
+        self.runner.results = {"launchctl print": (113, "gone"), "bootstrap": (5, "boom")}
+        self.runner.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError):
+                self.install()
+        self.assertTrue(os.path.exists(self.spec()["plist_path"]))  # nothing destroyed
+        self.assertFalse([c for c in self.runner.calls if "bootout" in c])
+
+    def test_loaded_query_failure_refuses_without_changes(self):
+        self.quiet_install()
+        self.runner.calls.clear()
+
+        def broken(cmd, **kw):
+            self.runner.calls.append(list(cmd))
+            raise FileNotFoundError(cmd[0])
+        self.ctx.runner = broken
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError) as caught:
+                self.install()
+        self.assertIn("cannot verify", str(caught.exception))
+        self.assertTrue(os.path.exists(self.spec()["plist_path"]))
+        self.assertFalse([c for c in self.runner.calls if "bootstrap" in c or "bootout" in c])
+
+    def linux_ctx(self):
+        return hb.Context(home=os.path.join(self.tmp, "linux-home"), platform="linux",
+                          runner=self.runner, now=lambda: self.now, uid=1000,
+                          path_env="/usr/bin:/bin", which=lambda name: "/usr/bin/" + name)
+
+    def test_systemd_same_config_verifies_timer_and_enables_phantom(self):
+        ctx = self.linux_ctx()
+        args = (self.plan, self.repo, "30m", UNTIL, "claude", False, False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hb.install(ctx, *args), 0)
+        spec = hb.build_spec(ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+                             agent_bin="/usr/bin/claude")
+        timer = os.path.basename(spec["timer_path"])
+        # loaded: only the query, no enable
+        self.runner.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            hb.install(ctx, *args)
+        self.assertIn(["systemctl", "--user", "is-active", timer], self.runner.calls)
+        self.assertFalse([c for c in self.runner.calls if "enable" in c])
+        # phantom: inactive timer is enabled again
+        self.runner.calls.clear()
+        self.runner.results = {"is-active": (3, "inactive")}
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hb.install(ctx, *args), 0)
+        self.assertIn(["systemctl", "--user", "enable", "--now", timer], self.runner.calls)
+
+    def claim_swap(self, lock, grave, foreign_pid):
+        """listdir(grave) hook: replace our claimed dir by a foreign live lock."""
+        real = os.listdir
+        done = []
+
+        def listdir(path="."):
+            if path == grave and not done:
+                done.append(1)
+                os.rmdir(lock)
+                os.mkdir(lock)
+                with open(os.path.join(lock, "pid"), "w") as fh:
+                    fh.write(foreign_pid)
+            return real(path)
+        return listdir
+
+    def make_grave(self, name):
+        state = os.path.join(self.tmp, name)
+        lock = os.path.join(state, "run.lock")
+        grave = lock + ".stale.1.1"
+        os.makedirs(grave)
+        with open(os.path.join(grave, "pid"), "w") as fh:
+            fh.write("111")
+        return lock, grave
+
+    def test_restore_lock_revalidates_claim_and_spares_foreign_lock(self):
+        lock, grave = self.make_grave("restore-race")
+        with unittest.mock.patch("os.listdir", self.claim_swap(lock, grave, "424242")):
+            self.assertFalse(hb._restore_lock(grave, lock))
+        self.assertEqual(open(os.path.join(lock, "pid")).read(), "424242")
+        self.assertEqual(open(os.path.join(grave, "pid")).read(), "111")  # residue kept
+
+    def test_restore_lock_plain_success_still_works(self):
+        lock, grave = self.make_grave("restore-ok")
+        self.assertTrue(hb._restore_lock(grave, lock))
+        self.assertEqual(open(os.path.join(lock, "pid")).read(), "111")
+        self.assertFalse(os.path.exists(grave))
+
+    def test_restore_lock_interrupt_leaves_no_empty_claim(self):
+        lock, grave = self.make_grave("restore-ki")
+        with unittest.mock.patch("os.rename", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                hb._restore_lock(grave, lock)
+        self.assertFalse(os.path.exists(lock))
+        self.assertEqual(open(os.path.join(grave, "pid")).read(), "111")
+
+    def test_restore_lock_interrupt_never_removes_a_foreign_lock(self):
+        lock, grave = self.make_grave("restore-ki-foreign")
+        real = os.listdir
+        done = []
+
+        def listdir(path="."):
+            if path == grave and not done:
+                done.append(1)
+                os.rmdir(lock)
+                os.mkdir(lock)  # foreign, empty lock (pid not written yet)
+                raise KeyboardInterrupt
+            return real(path)
+        with unittest.mock.patch("os.listdir", listdir):
+            with self.assertRaises(KeyboardInterrupt):
+                hb._restore_lock(grave, lock)
+        self.assertTrue(os.path.isdir(lock))  # foreign claim untouched
+
 
 
 if __name__ == "__main__":
