@@ -293,6 +293,42 @@ class TestHashDeclared(unittest.TestCase):
             with self.assertRaises(runs.RunError, msg=rel):
                 runs.hash_file_declared(part, self.repo)
 
+    def test_tokens_and_space_delimited_token_names_refused(self):
+        # tokens.txt, a space-delimited token, and token2.txt are all
+        # token files; tokenizer.md and tokenomics.md stay allowed
+        # because no delimited part equals token/tokens.
+        for rel in ("tokenomics.md", "tokenizer.md"):
+            part = os.path.join(self.repo, "sub", rel)
+            with open(part, "w") as handle:
+                handle.write("docs\n")
+            entry = runs.hash_file_declared("sub/" + rel, self.repo)
+            self.assertEqual(entry["path"], "sub/" + rel)
+        for rel in ("tokens.txt", "api token.txt", "token2.txt"):
+            bad = os.path.join(self.repo, "sub", rel)
+            with open(bad, "w") as handle:
+                handle.write("sentinel\n")
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared("sub/" + rel, self.repo)
+
+    def test_secretary_notes_directory_allowed_secret_dirs_refused(self):
+        # Only a delimited secret/secrets part refuses a directory:
+        # secretary-notes passes, while my-secrets, secret-data,
+        # secrets.d and a space-delimited secret dir stay refused.
+        good = os.path.join(self.repo, "secretary-notes", "doc.md")
+        os.makedirs(os.path.dirname(good), exist_ok=True)
+        with open(good, "w") as handle:
+            handle.write("notes\n")
+        entry = runs.hash_file_declared("secretary-notes/doc.md", self.repo)
+        self.assertEqual(entry["path"], "secretary-notes/doc.md")
+        for rel in ("my-secrets/api.txt", "secret-data/app.json",
+                    "secrets.d/config.txt", "secret data/api.txt"):
+            part = os.path.join(self.repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(part), exist_ok=True)
+            with open(part, "w") as handle:
+                handle.write("sentinel\n")
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared(rel, self.repo)
+
     def test_tokenizer_filename_allowed_token_parts_refused(self):
         # "token" must be a delimited name part: ordinary words that
         # merely contain it (tokenizer.md) pass, while a real token

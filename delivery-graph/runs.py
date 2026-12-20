@@ -163,8 +163,10 @@ def _secret_path_reason(path):
     parts = [p for p in re.split(r"[\\/]", os.path.normpath(path)) if p not in ("", ".", "..")]
     for part in parts[:-1]:
         lowered = part.lower()
+        # "secret"/"secrets" must be a delimited part (_ - . space or
+        # exact), so secretary-notes is not refused.
         if (lowered in _SECRET_DIR_NAMES or lowered.startswith(".env")
-                or "secret" in lowered):
+                or {"secret", "secrets"} & set(re.split(r"[_\-. ]", lowered))):
             return "under secret directory %s" % part
     base = parts[-1].lower() if parts else ""
     if "env" in base.split("."):
@@ -174,11 +176,14 @@ def _secret_path_reason(path):
             return "key file name"
     if base.endswith(_SECRET_SUFFIXES):
         return "key file suffix"
-    # "token" must be a delimited name part (_ - . or exact), so
-    # ordinary words containing it (tokenizer.md) are not refused.
+    # "token"/"tokens" must be a delimited name part (_ - . space or
+    # exact, with an optional trailing digit suffix such as token2),
+    # so ordinary words containing it (tokenizer.md, tokenomics.md)
+    # are not refused.
     if ("credential" in base or "secret" in base
             or "password" in base
-            or "token" in re.split(r"[_\-.]", base)):
+            or any(re.fullmatch(r"tokens?[0-9]*", p)
+                   for p in re.split(r"[_\-. ]", base))):
         return "secret-like file name"
     return None
 
