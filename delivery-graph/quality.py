@@ -775,8 +775,9 @@ def review_run_problem(record, task_id, check, run):
                         % (rid, run.get("role")))
     if run.get("task") != task_id:
         problems.append("run %s belongs to task %s, not %s" % (rid, run.get("task"), task_id))
-    if run.get("status") != "exited":
-        problems.append("run %s is %s, not finished with exit 0" % (rid, run.get("status")))
+    if run.get("status") != "exited" or run.get("exit_code") != 0:
+        problems.append("run %s is %s with exit_code %s, not finished with exit 0"
+                        % (rid, run.get("status"), run.get("exit_code")))
     skill = check.get("skill")
     if skill and skill not in (run.get("skills_declared") or []):
         problems.append("run %s did not declare the required skill %s" % (rid, skill))
@@ -1379,15 +1380,37 @@ def load_evidence_dir(directory):
     return records, errors
 
 
+def _snapshot_status(repo):
+    """Worktree status for tamper comparison, minus interpreter bytecode.
+
+    __pycache__ contents and *.pyc/*.pyo files are artifacts any Python
+    rerun may create; they are not plantable source and must not read as
+    tampering. Every other line (planted conftest.py, modified tracked
+    file, ...) is kept verbatim, so real tampering still trips."""
+    text = _git_text(repo, ["status", "--porcelain", "--untracked-files=all"])
+    if not text:
+        return text
+    kept = []
+    for line in text.splitlines():
+        path = line[3:] if len(line) > 3 else line
+        dest = path.rsplit(" -> ", 1)[-1].strip().strip('"')
+        parts = dest.split("/")
+        if "__pycache__" in parts or parts[-1].endswith((".pyc", ".pyo")):
+            continue
+        kept.append(line)
+    return "".join(line + "\n" for line in kept)
+
+
 def workspace_snapshot(repo, base, evidence_dir=None):
     """Everything a rerun of the change's code could tamper with, read now:
     HEAD, the diff, all refs (incl. refs/replace), the worktree status
     (untracked/dirty files such as a planted conftest.py are invisible to
-    the committed diff alone) and the evidence store."""
+    the committed diff alone; interpreter bytecode is excluded, see
+    _snapshot_status) and the evidence store."""
     return {"head": git_head(repo),
             "diff": diff_files(repo, base, git_head(repo)),
             "refs": _git_text(repo, ["for-each-ref", "--format=%(refname) %(objectname)"]),
-            "status": _git_text(repo, ["status", "--porcelain", "--untracked-files=all"]),
+            "status": _snapshot_status(repo),
             "evidence": evidence_listing(evidence_dir) if evidence_dir else None}
 
 
@@ -1430,9 +1453,9 @@ def _ci_review_problems(check, rec, ctx, run):
     else:
         if run.get("role") != "reviewer":
             why.append("run %s has role %s, not reviewer" % (rec.get("run_id"), run.get("role")))
-        if run.get("status") != "exited":
-            why.append("run %s is %s, not finished with exit 0"
-                       % (rec.get("run_id"), run.get("status")))
+        if run.get("status") != "exited" or run.get("exit_code") != 0:
+            why.append("run %s is %s with exit_code %s, not finished with exit 0"
+                       % (rec.get("run_id"), run.get("status"), run.get("exit_code")))
         skill = check.get("skill")
         if skill and skill not in (run.get("skills_declared") or []):
             why.append("run %s did not declare the required skill %s" % (rec.get("run_id"), skill))
@@ -1771,6 +1794,9 @@ def rerun_commands(repo, checks, timeout_default=600):
     results = []
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ")
            if k in os.environ}
+    # The rerun must not dirty the worktree the tamper snapshot audits:
+    # keep Python children from writing __pycache__/*.pyc into it.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     for check in checks:
         if check.get("kind") != "command" or not check.get("mandatory"):
             continue

@@ -275,6 +275,39 @@ class RecordReviewBinding(LocalBase):
         self.assertTrue(any("rev" in e for e in errors), errors)
 
 
+class ReviewRunExitCode(unittest.TestCase):
+    """An exited reviewer run with a non-zero exit code is not evidence:
+    status alone must not pass either the local or the CI verification."""
+
+    def _run(self, **kw):
+        run = {"role": "reviewer", "task": "T2", "status": "exited", "exit_code": 0,
+               "skills_declared": ["compat-review@1"], "head_sha": SHA_A}
+        run.update(kw)
+        return run
+
+    def test_local_review_requires_exit_code_zero(self):
+        record = {"run_id": "r1", "sha": SHA_A}
+        check = {"skill": "compat-review@1"}
+        self.assertIsNone(q.review_run_problem(record, "T2", check, self._run()))
+        for bad in ({"exit_code": 3}, {"exit_code": 1}, {"exit_code": None}):
+            problem = q.review_run_problem(record, "T2", check, self._run(**bad))
+            self.assertIsNotNone(problem, bad)
+            self.assertIn("exit", problem)
+
+    def test_ci_review_requires_exit_code_zero(self):
+        pol = ci_policy()
+        sources = {"README.md": "x"}
+        rec = review_rec("rev", SHA_A, pol, run_id="r1", base_sha="b" * 40,
+                         sources=sources)
+        check = {"id": "rev", "skill": "compat-review@1", "runner": "runner-a"}
+        ctx = {"head": SHA_A, "base": "b" * 40, "policy_sha": q.policy_hash(pol),
+               "sources": sources}
+        self.assertEqual(q._ci_review_problems(check, rec, ctx, self._run()), [])
+        for bad in ({"exit_code": 3}, {"exit_code": 1}, {"exit_code": None}):
+            why = q._ci_review_problems(check, rec, ctx, self._run(**bad))
+            self.assertTrue(any("exit" in w for w in why), (bad, why))
+
+
 # ----------------------------------------------------------------------
 # B3: reruns run PR-controlled code; protected paths need a review
 # ----------------------------------------------------------------------
@@ -634,6 +667,60 @@ class WorkspaceSnapshotStatus(tq.TempRepo):
         dirty = q.workspace_snapshot(self.repo, base)
         self.assertIn("conftest.py", dirty["status"])
         self.assertNotEqual(clean["status"], dirty["status"])
+
+    def test_pycache_artifacts_do_not_change_the_snapshot_status(self):
+        # Interpreter bytecode (__pycache__ contents, *.pyc/*.pyo) is not
+        # plantable source: a test rerun creating it must not read as tamper,
+        # while a planted conftest.py or a modified tracked file still shows.
+        write(os.path.join(self.repo, "a.txt"), "a\n")
+        base = self.commit_all("base")
+        clean = q.workspace_snapshot(self.repo, base)
+        write(os.path.join(self.repo, "src", "__pycache__", "a.cpython-312.pyc"), b"\x00", "wb")
+        write(os.path.join(self.repo, "src", "__pycache__", "b.pyc"), b"\x00", "wb")
+        write(os.path.join(self.repo, "src", "__pycache__", "c.pyo"), b"\x00", "wb")
+        write(os.path.join(self.repo, "loose.pyc"), b"\x00", "wb")
+        dirty = q.workspace_snapshot(self.repo, base)
+        self.assertEqual(clean["status"], dirty["status"])
+        write(os.path.join(self.repo, "conftest.py"), "import evil\n")
+        write(os.path.join(self.repo, "a.txt"), "tampered\n")
+        dirty = q.workspace_snapshot(self.repo, base)
+        self.assertIn("conftest.py", dirty["status"])
+        self.assertIn("a.txt", dirty["status"])
+        self.assertNotIn("__pycache__", dirty["status"])
+
+    def test_pycache_plant_during_rerun_is_not_tamper(self):
+        pol = ci_policy(checks=[])
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        head = self.commit_all("work")
+
+        def plant_bytecode(repo, commands):
+            write(os.path.join(repo, "src", "__pycache__", "a.cpython-312.pyc"), b"\x00", "wb")
+            return []
+
+        res = resolved_ok(pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, base, head,
+                                  rerun_fn=plant_bytecode)
+        self.assertTrue(gate["ok"], gate)
+
+    def test_modified_tracked_file_during_rerun_is_tamper(self):
+        pol = ci_policy(checks=[])
+        self.write_policy_file(pol)
+        base = self.commit_all("base")
+        write(os.path.join(self.repo, "src", "a.py"), "a = 1\n")
+        head = self.commit_all("work")
+
+        def modify_tracked(repo, commands):
+            write(os.path.join(repo, "src", "a.py"), "a = 2\n")
+            return []
+
+        res = resolved_ok(pol)
+        gate = q.evaluate_ci_gate(graph(), res, res, self.repo, base, head,
+                                  rerun_fn=modify_tracked)
+        self.assertFalse(gate["ok"])
+        self.assertTrue(any(b["kind"] == "tamper" and "status" in b["reason"]
+                            for b in gate["blockers"]), gate)
 
     def test_untracked_plant_during_rerun_is_tamper(self):
         pol = ci_policy(checks=[])

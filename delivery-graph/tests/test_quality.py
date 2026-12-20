@@ -152,7 +152,7 @@ def make_run(repo, task_id="T2", skill="compat-review@1", finish=True, head=None
 
 def stub_lookup(task_id="T2", head=SHA_A, skill="compat-review@1"):
     """run_lookup knowing every run id as a finished reviewer run of task_id at head."""
-    run = {"role": "reviewer", "task": task_id, "status": "exited",
+    run = {"role": "reviewer", "task": task_id, "status": "exited", "exit_code": 0,
            "skills_declared": [skill], "head_sha": head}
     return lambda rid: dict(run, run_id=rid)
 
@@ -469,6 +469,26 @@ class RerunCommands(unittest.TestCase):
         self.assertEqual(by_id["ok"]["result"], "pass")
         self.assertEqual(by_id["bad"]["result"], "fail")
         self.assertEqual(by_id["bad"]["exit_code"], 3)
+
+    def test_rerun_suppresses_bytecode_writes(self):
+        # A rerun must not dirty the worktree it is audited against: with
+        # PYTHONDONTWRITEBYTECODE=1 the child writes no __pycache__/*.pyc.
+        with tempfile.TemporaryDirectory() as repo:
+            with open(os.path.join(repo, "rerunmod.py"), "w") as handle:
+                handle.write("VALUE = 1\n")
+            checks = [{"id": "env", "kind": "command", "mandatory": True, "stage": "task",
+                       "criteria": ["AC1"],
+                       "command": [sys.executable, "-c",
+                                   "import os, sys; sys.exit(0 if os.environ.get("
+                                   "'PYTHONDONTWRITEBYTECODE') == '1' else 3)"]},
+                      {"id": "imp", "kind": "command", "mandatory": True, "stage": "task",
+                       "criteria": ["AC1"],
+                       "command": [sys.executable, "-c", "import rerunmod"]}]
+            results = q.rerun_commands(repo, checks)
+            by_id = {r["check"]: r for r in results}
+            self.assertEqual(by_id["env"]["result"], "pass", by_id)
+            self.assertEqual(by_id["imp"]["result"], "pass", by_id)
+            self.assertFalse(os.path.exists(os.path.join(repo, "__pycache__")))
 
 
 class CliQuality(TempRepo):
