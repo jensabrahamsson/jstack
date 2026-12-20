@@ -1431,5 +1431,78 @@ class Guard(unittest.TestCase):
         ], False)
 
 
+    def test_procsub_function_feed_r4b(self):
+        self._both_modes([
+            "f() { echo 'git push'; }; bash <(f)",
+            "f() { echo 'git push'; }; source <(f)",
+            "f() { echo 'git push'; }; . <(f)",
+            "f() { echo 'git push'; }; bash < <(f)",
+            "f() { echo 'git push'; }; sh < <(f | cat)",
+            "f() { echo 'git push'; }; python3 <(f)",
+            "f() { echo 'git push'; }; bash <({ f; })",
+            "f() { echo ok; echo 'git push'; }; bash <(f)",
+            "f() { echo \"$1\"; }; bash <(f 'git push')",
+            "g() { echo 'git push'; }; f() { g; }; bash <(f)",
+            "x='git push'; f() { echo \"$x\"; }; bash <(f)",
+        ], True)
+        self._both_modes([
+            "f() { echo 'echo ok'; }; bash <(f)",
+            "f() { echo 'git status'; }; source <(f)",
+            "f() { echo 'git push'; }; diff <(f) <(ls)",
+            "f() { echo 'git push'; }; cat <(f)",
+        ], False)
+
+    def test_positional_params_in_functions_r4b(self):
+        self._both_modes([
+            "f() { echo \"$@\"; }; f git push | sh",
+            "f() { echo $@; }; f git push | sh",
+            "f() { echo $*; }; f git push | sh",
+            "f() { echo \"$*\"; }; f git push | sh",
+            "f() { echo \"${1}\"; }; f 'git push' | sh",
+            "f() { echo ${1} ${2}; }; f git push | sh",
+            "f() { shift; echo \"$1\"; }; f x 'git push' | sh",
+            "f() { shift; echo \"$@\"; }; f x git push | sh",
+            "f() { shift 2; echo \"$@\"; }; f x y git push | sh",
+            "f() { echo \"$@\"; }; f git push | python3 -",
+            "f() { echo \"$@\"; }; bash <(f git push)",
+            "f() { \"$@\"; }; f git push",
+            "f() { command \"$@\"; }; f git push",
+            "f() { shift; \"$@\"; }; f x git push",
+            "f() { git \"$@\"; }; f push",
+            "f() { g \"$@\"; }; g() { echo \"$@\"; }; f git push | sh",
+        ], True)
+        self._both_modes([
+            "f() { echo \"$@\"; }; f git status | sh",
+            "f() { echo \"$1\"; }; f 'echo ok' | sh",
+            "f() { shift; echo \"$1\"; }; f 'git push' | sh",
+            "f() { echo \"$#\"; }; f git push | sh",
+            "f() { git \"$@\"; }; f status",
+            "f() { echo \"$@\"; }; f git push | cat",
+        ], False)
+
+    def test_unresolved_function_output_policy_r4b(self):
+        # A known function whose output feeding an interpreter cannot be
+        # resolved: warn in default mode, block in strict.
+        for c in ["f() { echo \"$(cat x)\"; }; f | sh",
+                  "f() { echo \"$1\"; }; f $X | sh",
+                  "f() { echo \"$@\"; }; f $X | bash",
+                  "f() { echo $Y; }; f | sh",
+                  "f() { echo \"$(cat x)\"; }; bash <(f)",
+                  "f() { \"$X\"; }; f | sh"]:
+            with self.subTest(c):
+                r = self.run_guard(c)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(len(r.stderr.strip().splitlines()), 1)
+                self.assertIn("warning: unresolvable command", r.stderr)
+                rs = self.run_guard(c, self.STRICT)
+                self.assertEqual(rs.returncode, 2, rs.stderr)
+                self.assertIn("unresolvable command", rs.stderr)
+        # Unchanged: outputs that were never resolved stay silent, and a
+        # function with fully known output is not flagged.
+        self._both_modes(["cat file | sh", "f() { cat file; }; f | sh",
+                          "echo $X | sh", "f() { echo ok; }; f $X | sh",
+                          "f() { echo \"$(cat x)\"; }; f | cat"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1204,6 +1204,72 @@ class _State:
                       self.pipe_literal, self.cwd)
 
 
+_POSITIONAL_RE = re.compile(r"^\$(?:\{([0-9]+|[@*#])\}|([0-9@*#]))$")
+_ARGS_KEY = "\0args"
+
+
+def _exp_value(p, env):
+    """Value of a `$1`/`${1}`/`$@`/`$*`/`$#` expansion part from the
+    positional parameters set in env, else None."""
+    if p[0] != "exp":
+        return None
+    m = _POSITIONAL_RE.match(p[1])
+    if not m:
+        return None
+    return env.get(m.group(1) or m.group(2))
+
+
+def _set_positional(env, args):
+    """Set the positional parameters in env from a list of call
+    arguments (None entries are unresolved); args None clears them."""
+    for k in [k for k in env if k.isdigit() or k in ("@", "*", "#", _ARGS_KEY)]:
+        del env[k]
+    if args is None:
+        return
+    for n in range(1, max(9, len(args)) + 1):
+        if n <= len(args):
+            if args[n - 1] is not None:
+                env[str(n)] = args[n - 1]
+        else:
+            env[str(n)] = ""
+    env["#"] = str(len(args))
+    if all(a is not None for a in args):
+        env["@"] = env["*"] = " ".join(args)
+    env[_ARGS_KEY] = json.dumps(args)
+
+
+def _shift_positional(env, count):
+    """Apply `shift COUNT` to the positional parameters in env."""
+    try:
+        args = json.loads(env[_ARGS_KEY])
+        n = int(count) if count is not None else 1
+        if n < 0:
+            raise ValueError
+    except (KeyError, ValueError, TypeError):
+        _set_positional(env, None)
+        return
+    _set_positional(env, args[n:])
+
+
+def _uses_positional(node, cache):
+    """True if a tree reads positional parameters or runs `shift`."""
+    key = ("positional", id(node))
+    if key in cache:
+        return cache[key]
+    found, stack = False, [node]
+    while stack and not found:
+        cur = stack.pop()
+        if isinstance(cur, tuple) and cur and cur[0] == "exp" and len(cur) > 1 \
+                and isinstance(cur[1], str) and _POSITIONAL_RE.match(cur[1]):
+            found = True
+        elif isinstance(cur, tuple) and len(cur) == 2 and cur == ("lit", "shift"):
+            found = True
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    cache[key] = found
+    return found
+
+
 def _resolve_word(parts, env, budget=None):
     """Literal value of a word through the env, or None if any part is unknown.
 
@@ -1222,7 +1288,11 @@ def _resolve_word(parts, env, budget=None):
             out.append(env[p[1]])
             total += len(env[p[1]])
         else:
-            return None
+            val = _exp_value(p, env)
+            if val is None:
+                return None
+            out.append(val)
+            total += len(val)
     if budget is not None:
         budget.charge_resolved(total)
     return "".join(out)
@@ -1277,7 +1347,27 @@ def _split_resolved(parts, env):
                     cur.append(seg)
                     has = True
         else:
-            return None
+            val = _exp_value(p, env)
+            if val is None:
+                return None
+            if _part_quoted(p):
+                cur.append(val)
+                has = True
+            else:
+                pos = 0
+                for m in re.finditer(r"[ \t\n]+", val):
+                    seg = val[pos:m.start()]
+                    if seg:
+                        cur.append(seg)
+                        has = True
+                    if has:
+                        fields.append("".join(cur))
+                        cur, has = [], False
+                    pos = m.end()
+                seg = val[pos:]
+                if seg:
+                    cur.append(seg)
+                    has = True
     if has:
         fields.append("".join(cur))
     return fields
@@ -1821,7 +1911,19 @@ def _pipeline_pending(elem, child_state):
     return (target, dict(child_state.env), "here")
 
 
-def _stdin_pending_from_redirs(redirs, env):
+class _Snap(dict):
+    """Env snapshot of a pending stdin entry; `funcs` carries the known
+    function table so a `<(f)` feed can resolve a function's output."""
+    funcs = None
+
+
+def _snapshot(env, funcs):
+    snap = _Snap(env)
+    snap.funcs = dict(funcs) if funcs else None
+    return snap
+
+
+def _stdin_pending_from_redirs(redirs, env, funcs=None):
     """(target parts, env snapshot, kind) if these redirects feed stdin
     as code (a here-string, or `< <(procsub)`); else None."""
     for op, target, _fused in redirs:
@@ -1830,7 +1932,7 @@ def _stdin_pending_from_redirs(redirs, env):
     for op, target, _fused in redirs:
         if target is not None and op.lstrip("0123456789") == "<" \
                 and len(target) == 1 and target[0][0] == "procsub":
-            return (target, dict(env), "procsub")
+            return (target, _snapshot(env, funcs), "procsub")
     return None
 
 
@@ -1998,7 +2100,7 @@ def _procsub_output(parts, env, budget=None):
         prog = _parse_only(parts[0][2], 0, budget)
     except ShellParseError:
         return None
-    out = _node_literal_output(prog, env, budget)
+    out = _node_literal_output(prog, env, budget, funcs=getattr(env, "funcs", None))
     return None if out is _OUT_UNRESOLVED else out
 
 
@@ -2125,22 +2227,34 @@ def _apply_assign_env(env, assign, budget):
         env[name] = val
 
 
-_POSITIONAL_RE = re.compile(r"^\$\{?([0-9])\}?$")
+def _call_args(words, env, budget):
+    """Resolved call arguments of a function call (None where a word
+    cannot be resolved); `"$@"` and unquoted expansions split into
+    fields."""
+    args = []
+    for w in words:
+        fields = _at_fields(w, env)
+        if fields is None and _has_unquoted_expansion(w):
+            fields = _split_resolved(w, env)
+        if fields is not None:
+            args.extend(fields)
+            continue
+        args.append(_resolve_word(w, env, budget))
+    return args
 
 
-def _resolve_out_word(parts, env, budget):
-    """_resolve_word, also resolving `$1`..`$9` from env (set while
-    evaluating a function body's output)."""
-    if any(p[0] == "exp" and _POSITIONAL_RE.match(p[1]) for p in parts):
-        mapped = []
-        for p in parts:
-            m = _POSITIONAL_RE.match(p[1]) if p[0] == "exp" else None
-            if m and m.group(1) in env:
-                mapped.append(("lit", env[m.group(1)]))
-            else:
-                mapped.append(p)
-        parts = mapped
-    return _resolve_word(parts, env, budget)
+def _at_fields(parts, env):
+    """The separate arguments of a lone `"$@"` word, else None."""
+    parts = [p for p in parts if p != ("lit", "")]
+    if len(parts) == 1 and parts[0][0] == "exp" and parts[0][1] in ("$@", "${@}") \
+            and _ARGS_KEY in env:
+        try:
+            args = json.loads(env[_ARGS_KEY])
+        except ValueError:
+            return None
+        if all(a is not None for a in args):
+            return list(args)
+    return None
 
 
 def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0):
@@ -2165,6 +2279,15 @@ def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0):
                 for a in child[1]:
                     _apply_assign_env(env, a, budget)
                 continue
+            if isinstance(child, tuple) and len(child) == 4 and child[0] == "cmd" \
+                    and child[2] and not child[3] and child[2][0] == [("lit", "shift")]:
+                count = None
+                if len(child[2]) > 1:
+                    count = _resolve_word(child[2][1], env, budget)
+                    if count is None:
+                        count = "x"
+                _shift_positional(env, count)
+                continue
             outs.append(_node_literal_output(child, env, budget, prev, funcs, depth))
         return _join_out(outs)
     if not (isinstance(node, tuple) and node):
@@ -2182,28 +2305,23 @@ def _node_literal_output(node, env, budget, prev=None, funcs=None, depth=0):
         _kind, assignments, words, redirs = node
         if redirs or not words:
             return None
-        head = _resolve_out_word(words[0], env, budget)
+        head = _resolve_word(words[0], env, budget)
         if head is None:
-            return None
+            return _OUT_UNRESOLVED if depth > 0 else None
         if funcs and head in funcs:
             budget.lit_steps += 1
             if depth >= _MAX_LIT_DEPTH or budget.lit_steps > _MAX_LIT_STEPS:
                 return _OUT_UNRESOLVED
             fenv = dict(env)
-            for n in range(1, 10):
-                fenv[str(n)] = ""
-            for n, w in enumerate(words[1:], 1):
-                val = _resolve_out_word(w, env, budget)
-                if n > 9:
-                    break
-                if val is None:
-                    fenv.pop(str(n), None)
-                else:
-                    fenv[str(n)] = val
+            _set_positional(fenv, _call_args(words[1:], env, budget))
             return _node_literal_output(funcs[head], fenv, budget, prev, funcs,
                                         depth + 1)
-        vals = [head] + [_resolve_out_word(w, env, budget) for w in words[1:]]
+        vals = [head] + [_resolve_word(w, env, budget) for w in words[1:]]
         if any(v is None for v in vals):
+            # Inside a known function a literal echo/printf that cannot
+            # be resolved leaves the function's output unknown.
+            if depth > 0 and os.path.basename(head) in ("echo", "printf"):
+                return _OUT_UNRESOLVED
             return None
         cmd, args = os.path.basename(vals[0]), vals[1:]
         if cmd == "tee":
@@ -2351,13 +2469,13 @@ def _walk_node(node, state, records, code_depth, nest_depth, budget=None):
     elif kind == "subshell":
         _recurse_redirects(node[2], state, records, code_depth, nest_depth, budget)
         child = state.copy()
-        pend = _stdin_pending_from_redirs(node[2], state.env)
+        pend = _stdin_pending_from_redirs(node[2], state.env, state.funcs)
         if pend is not None:
             child.stdin_pending = pend
         _walk_program(node[1], child, records, code_depth, nest_depth, budget)
     elif kind == "brace":
         _recurse_redirects(node[2], state, records, code_depth, nest_depth, budget)
-        pend = _stdin_pending_from_redirs(node[2], state.env)
+        pend = _stdin_pending_from_redirs(node[2], state.env, state.funcs)
         saved = state.stdin_pending
         if pend is not None:
             state.stdin_pending = pend
@@ -2599,7 +2717,13 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         state.ifs_changed = True
     for w, res in zip(words, word_res):
         raw = _raw_word(w)
-        if res is not None and _has_unquoted_expansion(w):
+        at_fields = _at_fields(w, state.env) if res is not None else None
+        if at_fields is not None:
+            for idx, f in enumerate(at_fields):
+                entries.append(_entry(raw if idx == 0 else "", f, "word", w))
+            if not at_fields:
+                entries.append(_entry(raw, "", "word", w))
+        elif res is not None and _has_unquoted_expansion(w):
             if state.ifs_changed:
                 # IFS was assigned earlier in this scope: the split
                 # points are unknown, so keep one token and flag it.
@@ -2703,11 +2827,11 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             # as is a literal upstream pipeline output named via
             # /dev/stdin or /dev/fd/0.
             script_entry = _scan_shell_options(args)[5]
-            own_pending = _stdin_pending_from_redirs(redirs, state.env)
+            own_pending = _stdin_pending_from_redirs(redirs, state.env, state.funcs)
             if script_entry is not None and _entry_is_stdin_script(script_entry, state.cwd) \
                     and any(p[0] == "procsub" for p in (script_entry.get("parts") or [])):
                 state.stdin_pending = None
-                proc_pend = (script_entry["parts"], dict(state.env), "procsub")
+                proc_pend = (script_entry["parts"], _snapshot(state.env, state.funcs), "procsub")
                 if _consume_stdin(proc_pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
                     unres = True
@@ -2759,11 +2883,11 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         args = aw[eff_idx + 1:]
         arg_entry = _source_first_arg(args)
         if arg_entry is None or _entry_is_stdin_script(arg_entry, state.cwd):
-            own_pending = _stdin_pending_from_redirs(redirs, state.env)
+            own_pending = _stdin_pending_from_redirs(redirs, state.env, state.funcs)
             if arg_entry is not None and any(
                     p[0] == "procsub" for p in (arg_entry.get("parts") or [])):
                 state.stdin_pending = None
-                proc_pend = (arg_entry["parts"], dict(state.env), "procsub")
+                proc_pend = (arg_entry["parts"], _snapshot(state.env, state.funcs), "procsub")
                 if _consume_stdin(proc_pend, state, records, mark, raw_text,
                                   res_text, code_depth, nest_depth, budget):
                     unres = True
@@ -2792,11 +2916,11 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         # as is a literal upstream pipeline output.
         py_args = aw[eff_idx + 1:]
         script_entry = _python_script_entry(py_args)
-        own_pending = _stdin_pending_from_redirs(redirs, state.env)
+        own_pending = _stdin_pending_from_redirs(redirs, state.env, state.funcs)
         if script_entry is not None and _entry_is_stdin_script(script_entry, state.cwd) \
                 and any(p[0] == "procsub" for p in (script_entry.get("parts") or [])):
             state.stdin_pending = None
-            proc_pend = (script_entry["parts"], dict(state.env), "procsub")
+            proc_pend = (script_entry["parts"], _snapshot(state.env, state.funcs), "procsub")
             if _consume_stdin(proc_pend, state, records, mark, raw_text,
                               res_text, code_depth, nest_depth, budget):
                 unres = True
@@ -2837,7 +2961,7 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
             if bare_git:
                 unres = True
         else:
-            own_pending = _stdin_pending_from_redirs(redirs, state.env)
+            own_pending = _stdin_pending_from_redirs(redirs, state.env, state.funcs)
             has_file_redir = any(op.lstrip("0123456789") == "<"
                                  for op, target, _f in redirs if target is not None)
             if own_pending is not None:
@@ -2926,6 +3050,12 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
                     _apply_value(sp, state, budget, val=None)
                 else:
                     _apply_value(sp, state, budget)
+    elif eff is not None and eff_base == "shift":
+        shift_args = [e for e in aw[eff_idx + 1:] if e["kind"] == "word"]
+        if len(shift_args) > 1 or (shift_args and shift_args[0]["res"] is None):
+            _set_positional(state.env, None)
+        else:
+            _shift_positional(state.env, shift_args[0]["res"] if shift_args else None)
     elif eff is not None and eff_base in ("read", "mapfile", "readarray"):
         _invalidate_read(eff_base, aw[eff_idx + 1:], state)
     elif eff is not None and eff_base == "printf":
@@ -2951,16 +3081,19 @@ def _walk_simple(node, state, records, code_depth, nest_depth, budget=None):
         # A call fed stdin as code (its own <<< or < <(procsub), or
         # stdin from an enclosing group/pipeline) re-walks the body so
         # a shell in it sees that stdin, as at the definition walk.
-        call_pending = _stdin_pending_from_redirs(redirs, state.env) \
+        call_pending = _stdin_pending_from_redirs(redirs, state.env, state.funcs) \
             or state.stdin_pending
-        if (call_pending is not None or state.pipe_literal is not None) \
-                and eff_base not in SHELLS:
+        uses_pos = _uses_positional(state.funcs[fname], budget.func_cache)
+        if (call_pending is not None or state.pipe_literal is not None
+                or uses_pos) and eff_base not in SHELLS:
             if code_depth >= 3:
                 unres = True
             else:
                 fchild = state.copy()
                 fchild.stdin_pending = call_pending
                 fchild.pipe_literal = state.pipe_literal
+                _set_positional(fchild.env, [
+                    e["res"] for e in aw[eff_idx + 1:] if e["kind"] == "word"])
                 fmark = len(records)
                 _walk_node(state.funcs[fname], fchild, records,
                            code_depth + 1, nest_depth, budget)
