@@ -636,14 +636,7 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
             # A files-only install (e.g. SIGKILL between the file writes and
             # the bootstrap) is a phantom: verify the job is actually loaded.
             if not _is_loaded(ctx, spec):
-                install_cmds, _ = scheduler_commands(spec)
-                for cmd in install_cmds:
-                    # No rollback here: the files are the user's earlier install,
-                    # and a failure may just mean the job is in fact loaded.
-                    rc, out = ctx.runner(cmd)
-                    if rc != 0:
-                        raise HeartbeatError("%s failed (rc=%s): %s; the job is installed but "
-                                             "not loaded" % (shlex.join(cmd), rc, out.strip()))
+                _repair_bootstrap(ctx, spec)
                 print("installed but not loaded: bootstrapped %s again" % spec["label"])
             if _pinned_is_current(spec):
                 print("already installed: %s (same configuration; nothing changed)" % spec["label"])
@@ -701,6 +694,28 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
         raise
     print("installed %s (every %ds until %s); wrapper %s" % (spec["label"], interval, until, spec["wrapper"]))
     return 0
+
+
+def _repair_bootstrap(ctx, spec):
+    """Load an installed-but-not-loaded job. Never removes the user's files:
+    a failure may mean another actor loaded it first, so re-query before
+    giving up. Runner exceptions become HeartbeatError; BaseException passes."""
+    install_cmds, _ = scheduler_commands(spec)
+    for cmd in install_cmds:
+        try:
+            rc, out = ctx.runner(cmd)
+            failure = None if rc == 0 else "%s failed (rc=%s): %s; the job is installed but " \
+                "not loaded" % (shlex.join(cmd), rc, str(out).strip())
+        except Exception as exc:
+            failure = "%s failed: %s; the job is installed but not loaded" % (shlex.join(cmd), exc)
+        if failure is None:
+            continue
+        try:
+            if _is_loaded(ctx, spec):
+                return  # another actor won the race: the job is loaded
+        except HeartbeatError:
+            pass  # cannot tell: report the original failure
+        raise HeartbeatError(failure)
 
 
 def _remove_job(ctx, spec):
@@ -947,11 +962,19 @@ def _restore_lock(grave, lock):
         os.mkdir(lock)
     except OSError:
         return False  # path appeared (or cannot be claimed): leave the grave, touch nothing
+    # Identity of our claim. The only unclosable window is between os.mkdir
+    # and this lstat: an exception there leaves the empty claim in place (it
+    # ages out like any stale lock) because without an identity we cannot
+    # tell it from a foreign lock, and we never remove one of those.
+    try:
+        claim = os.lstat(lock)
+    except OSError:
+        return False
     claim_fd = None
+    restored = False
     try:
         claim_fd = os.open(lock, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        claim = os.fstat(claim_fd)
-        if not _is_claim(lock, claim):
+        if not _is_claim(lock, os.fstat(claim_fd)) or not _is_claim(lock, claim):
             return False  # replaced between mkdir and open: not ours
         try:
             names = os.listdir(grave)
@@ -968,12 +991,17 @@ def _restore_lock(grave, lock):
         except OSError:
             return False  # leave the grave residue rather than delete anything foreign
         _rmdir_if_empty(grave)
+        restored = True
         return True
+    except OSError:
+        return False  # e.g. os.open failed: leave the grave
     finally:
-        # Also on BaseException: never leave our empty claim blocking the path,
-        # and never remove a lock that is not our claimed inode.
+        # Not restored (failure, OSError or BaseException): never leave our
+        # empty claim blocking the path, and never remove a lock that is not
+        # our claimed inode (rmdir also refuses a non-empty directory).
+        if not restored:
+            _drop_claim(lock, claim)
         if claim_fd is not None:
-            _drop_claim(lock, claim_fd)
             os.close(claim_fd)
 
 
@@ -992,10 +1020,10 @@ def _move_into(claim_fd, src, dst, name):
         os.rename(src, dst)
 
 
-def _drop_claim(lock, claim_fd):
+def _drop_claim(lock, claim):
     """rmdir the lock path only if it is still our (empty) claimed directory."""
     try:
-        if _is_claim(lock, os.fstat(claim_fd)):
+        if _is_claim(lock, claim):
             os.rmdir(lock)  # fails if non-empty: a partial restore is kept
     except OSError:
         pass

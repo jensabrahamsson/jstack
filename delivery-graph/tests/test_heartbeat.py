@@ -1568,6 +1568,140 @@ class R4HeartbeatTests(Base):
         self.assertTrue(os.path.isdir(lock))  # foreign claim untouched
 
 
+class R5HeartbeatTests(Base):
+    """Round-5 leftovers: restore success keeps the lock, claim cleanup, repair races."""
+
+    def spec(self):
+        return hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+                             agent_bin="/usr/bin/claude")
+
+    def make_grave(self, name, entries=("pid",)):
+        state = os.path.join(self.tmp, name)
+        lock = os.path.join(state, "run.lock")
+        grave = lock + ".stale.1.1"
+        os.makedirs(grave)
+        for entry in entries:
+            with open(os.path.join(grave, entry), "w") as fh:
+                fh.write("111")
+        return lock, grave
+
+    def test_restore_of_empty_grave_keeps_the_restored_lock(self):
+        lock, grave = self.make_grave("r5-empty", entries=())
+        self.assertTrue(hb._restore_lock(grave, lock))
+        self.assertTrue(os.path.isdir(lock))
+        self.assertFalse(os.path.exists(grave))
+
+    def test_restore_failure_still_drops_own_empty_claim(self):
+        lock, grave = self.make_grave("r5-fail")
+        with unittest.mock.patch("os.rename", side_effect=OSError("nope")):
+            self.assertFalse(hb._restore_lock(grave, lock))
+        self.assertFalse(os.path.exists(lock))
+        self.assertTrue(os.path.isdir(grave))
+
+    def test_open_oserror_returns_false_and_drops_claim(self):
+        lock, grave = self.make_grave("r5-open")
+        with unittest.mock.patch("os.open", side_effect=OSError("emfile")):
+            self.assertFalse(hb._restore_lock(grave, lock))
+        self.assertFalse(os.path.exists(lock))
+        self.assertEqual(open(os.path.join(grave, "pid")).read(), "111")
+
+    def test_interrupt_in_open_drops_claim_and_propagates(self):
+        lock, grave = self.make_grave("r5-open-ki")
+        with unittest.mock.patch("os.open", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                hb._restore_lock(grave, lock)
+        self.assertFalse(os.path.exists(lock))
+
+    def test_open_failure_never_removes_a_replaced_foreign_lock(self):
+        lock, grave = self.make_grave("r5-open-foreign")
+        real_open = os.open
+
+        def swapping(path, *a, **kw):
+            if path == lock:
+                os.rmdir(lock)
+                os.mkdir(lock)  # foreign empty lock replaces our claim
+                raise OSError("boom")
+            return real_open(path, *a, **kw)
+        with unittest.mock.patch("os.open", swapping):
+            self.assertFalse(hb._restore_lock(grave, lock))
+        self.assertTrue(os.path.isdir(lock))
+
+    def phantom(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(), 0)
+        self.runner.calls.clear()
+        return out
+
+    def scripted(self, print_rcs, bootstrap):
+        """Runner: successive `launchctl print` rcs; `bootstrap` is rc tuple or exception."""
+        rcs = list(print_rcs)
+
+        def run(cmd, **kw):
+            self.runner.calls.append(list(cmd))
+            if "print" in cmd:
+                return (rcs.pop(0) if len(rcs) > 1 else rcs[0], "")
+            if "bootstrap" in cmd:
+                if isinstance(bootstrap, BaseException):
+                    raise bootstrap
+                return bootstrap
+            return (0, "")
+        return run
+
+    def test_failed_repair_bootstrap_but_job_now_loaded_is_success(self):
+        self.phantom()
+        self.ctx.runner = self.scripted([113, 0], (5, "already bootstrapped"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.install(), 0)
+        _, graph = jc.load_plan(self.plan)
+        self.assertEqual(graph["heartbeat"]["id"], self.spec()["label"])
+        self.assertTrue(os.path.exists(self.spec()["plist_path"]))
+
+    def test_failed_repair_bootstrap_and_still_unloaded_raises(self):
+        self.phantom()
+        self.ctx.runner = self.scripted([113, 113], (5, "boom"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError):
+                self.install()
+        self.assertTrue(os.path.exists(self.spec()["plist_path"]))
+
+    def test_requery_failure_after_failed_repair_raises_the_bootstrap_error(self):
+        self.phantom()
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(list(cmd))
+            if "print" in cmd:
+                if sum(1 for c in calls if "print" in c) == 1:
+                    return (113, "")
+                raise FileNotFoundError("launchctl")
+            return (5, "boom")
+        self.ctx.runner = run
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError) as caught:
+                self.install()
+        self.assertIn("rc=5", str(caught.exception))
+
+    def test_repair_runner_exception_becomes_heartbeat_error_keeps_files(self):
+        self.phantom()
+        self.ctx.runner = self.scripted([113], FileNotFoundError("launchctl"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(hb.HeartbeatError):
+                self.install()
+        self.assertTrue(os.path.exists(self.spec()["plist_path"]))
+        self.assertFalse([c for c in self.runner.calls if "bootout" in c])
+
+    def test_repair_interrupt_propagates_unchanged_keeps_files(self):
+        self.phantom()
+        for exc in (KeyboardInterrupt(), SystemExit(3)):
+            self.ctx.runner = self.scripted([113], exc)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(type(exc)):
+                    self.install()
+            self.assertTrue(os.path.exists(self.spec()["plist_path"]))
+
+
 
 if __name__ == "__main__":
     unittest.main()
