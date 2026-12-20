@@ -329,6 +329,27 @@ class TestHashDeclared(unittest.TestCase):
             with self.assertRaises(runs.RunError, msg=rel):
                 runs.hash_file_declared(rel, self.repo)
 
+    def test_digit_suffixed_secret_directories_refused(self):
+        # Like token2: secret2/ and secrets2/ are secret directories.
+        for rel in ("secret2/doc.md", "secrets2/doc.md", "deep/Secrets10/doc.md",
+                    "my-secret2/doc.md", "secret 3/doc.md"):
+            part = os.path.join(self.repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(part), exist_ok=True)
+            with open(part, "w") as handle:
+                handle.write("sentinel\n")
+            with self.assertRaises(runs.RunError, msg=rel):
+                runs.hash_file_declared(rel, self.repo)
+
+    def test_unrelated_digit_directory_names_still_allowed(self):
+        for rel in ("secretary2/doc.md", "secretary-notes2/doc.md", "secret2x/doc.md",
+                    "2secret/doc.md", "secrecy2/doc.md"):
+            part = os.path.join(self.repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(part), exist_ok=True)
+            with open(part, "w") as handle:
+                handle.write("notes\n")
+            entry = runs.hash_file_declared(rel, self.repo)
+            self.assertEqual(entry["path"], rel)
+
     def test_tokenizer_filename_allowed_token_parts_refused(self):
         # "token" must be a delimited name part: ordinary words that
         # merely contain it (tokenizer.md) pass, while a real token

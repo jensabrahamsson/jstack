@@ -164,9 +164,11 @@ def _secret_path_reason(path):
     for part in parts[:-1]:
         lowered = part.lower()
         # "secret"/"secrets" must be a delimited part (_ - . space or
-        # exact), so secretary-notes is not refused.
+        # exact, optional trailing digits such as secret2), so
+        # secretary-notes is not refused.
         if (lowered in _SECRET_DIR_NAMES or lowered.startswith(".env")
-                or {"secret", "secrets"} & set(re.split(r"[_\-. ]", lowered))):
+                or any(re.fullmatch(r"secrets?[0-9]*", p)
+                       for p in re.split(r"[_\-. ]", lowered))):
             return "under secret directory %s" % part
     base = parts[-1].lower() if parts else ""
     if "env" in base.split("."):
