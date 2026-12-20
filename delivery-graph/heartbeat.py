@@ -219,8 +219,10 @@ def agent_command(agent, prompt, expired, cli=None, python=None, plan="PLAN.md",
         return cmd
     if agent == "codex":
         # read-only always: workspace-write allows writing .git and running repo scripts.
+        # --ignore-user-config (as in agents.py) so the user's own config cannot
+        # widen the unattended run (e.g. danger-full-access in ~/.codex/config).
         # Findings come back in the final output, which `run` appends to the heartbeat log.
-        return [binary, "exec", "-s", "read-only", prompt]
+        return [binary, "exec", "-s", "read-only", "--ignore-user-config", prompt]
     if agent == "agy":
         # plan mode only: agy write mode escaped its sandbox in a probe. -p/--print
         # is its non-interactive mode; without it agy would start a TUI and hang.
@@ -643,8 +645,11 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
                                  % (shlex.join(cmd), rc, out.strip()))
     try:
         _update_graph(plan, record_heartbeat)
-    except HeartbeatError:
-        _remove_job(ctx, spec)  # mandate moved under us: roll back, plan untouched
+    except (HeartbeatError, _jc().PlanError):
+        # Mandate moved under us, or the plan could not be saved: the scheduler
+        # job is already bootstrapped, so roll it back either way (a retry must
+        # not see a phantom install whose graph record was never written).
+        _remove_job(ctx, spec)
         raise
     print("installed %s (every %ds until %s); wrapper %s" % (spec["label"], interval, until, spec["wrapper"]))
     return 0
@@ -732,7 +737,11 @@ def status(ctx, plan, repo):
         return 0
     last = lines[-1]
     stamp = last.split(" ", 1)[0]
-    exits = [m.group(1) for l in lines for m in [re.search(r"\bexit=(\S+)", l)] if m]
+    # Only outcome lines count: `finding=` lines carry agent-supplied text,
+    # so an "exit=" inside a finding must never spoof the last exit. An
+    # outcome line is "<ts> outcome=<...> ... exit=<...>" (see _log).
+    exits = [m.group(1) for l in lines
+             for m in [re.search(r"^\S+\s+outcome=\S+.*?\bexit=(\S+)", l)] if m]
     print("last run: %s" % stamp)
     print("last exit: %s" % (exits[-1] if exits else "-"))
     try:
@@ -883,9 +892,29 @@ def _rmtree(path):
 
 
 def release_run_lock(state):
+    """Remove only our own lock, CAS-style like `_acquire_run_lock` recovery.
+
+    The judged identity (pid, inode, mtime) is captured first; the lock is
+    then renamed to a unique grave and deleted only if the grave still has
+    that identity. A lock another runner installed after our pid read (for
+    example after recovering ours as stale by age) is never deleted: it is
+    put back when the grave identity differs."""
     lock = os.path.join(state, "run.lock")
-    if _read(os.path.join(lock, "pid")) == str(os.getpid()):  # never remove another run's lock
-        _rmtree(lock)
+    judged = _lock_identity(lock)
+    if judged is None or judged[0] != str(os.getpid()):
+        return  # never remove another run's lock (or a vanished one)
+    grave = "%s.release.%d.%d" % (lock, os.getpid(), time.monotonic_ns())
+    try:
+        os.rename(lock, grave)  # only the holder who renamed owns the grave
+    except OSError:
+        return
+    if _lock_identity(grave) != judged:
+        try:
+            os.rename(grave, lock)  # not the lock we judged: restore it
+        except OSError:
+            pass  # leave the grave in place rather than clobber a live lock
+        return
+    _rmtree(grave)
 
 
 def _session_dir(ctx, repo):
@@ -901,9 +930,17 @@ def session_live(ctx, state):
         info = json.loads(raw)
         stamp = datetime.datetime.fromisoformat(info["ts"])
         ttl = float(info.get("ttl_seconds", 3600))
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         return False, None
-    if (ctx.now() - stamp).total_seconds() > ttl:
+    if stamp.tzinfo is None:
+        return False, info  # naive (corrupt) ts: stale/unknown, never a crash
+    if ttl != ttl or ttl in (float("inf"), float("-inf")):
+        return False, info  # corrupt ttl (NaN/inf): stale/unknown, never live
+    try:
+        age = (ctx.now() - stamp).total_seconds()
+    except TypeError:
+        return False, info  # mixed naive/aware clocks: stale/unknown
+    if age > ttl:
         return False, info
     pid = info.get("pid")
     if pid is not None and info.get("host") == socket.gethostname() and not _pid_alive(pid):

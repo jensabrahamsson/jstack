@@ -109,6 +109,21 @@ class TestRegister(ProjectsCase):
             projects.register_project(self.plan, home=self.home)
         self.assertEqual(pathlib.Path(self.registry_file()).read_text(), "{not json")
 
+    def test_missing_fcntl_fails_closed(self):
+        """Without fcntl the registry lock refuses instead of writing unlocked."""
+        with mock.patch.object(projects, "fcntl", None):
+            with self.assertRaises(projects.ProjectError) as caught:
+                projects.register_project(self.plan, home=self.home)
+        self.assertIn("fcntl", str(caught.exception))
+        self.assertFalse(os.path.exists(self.registry_file()))
+        entry = projects.register_project(self.plan, home=self.home)
+        with mock.patch.object(projects, "fcntl", None):
+            with self.assertRaises(projects.ProjectError) as caught:
+                projects.unregister_project(entry["id"], home=self.home)
+        self.assertIn("fcntl", str(caught.exception))
+        self.assertEqual(
+            [e["id"] for e in projects.list_projects(home=self.home)], [entry["id"]])
+
     def test_registry_path_under_home(self):
         self.assertEqual(
             projects.registry_path(home="/h"),

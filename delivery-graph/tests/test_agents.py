@@ -136,15 +136,35 @@ class TestNoBypass(AgentCase):
                         self.assertNotIn(banned, token)
 
     def test_audit_catches_bypass_tokens(self):
+        # The prompt is the final element and is not audited itself, so
+        # substring cases carry a trailing prompt element; flag-shaped
+        # tokens are caught in any position.
         for argv in (["x", "--dangerously-skip-permissions"],
                      ["x", "--yolo"],
                      ["x", "--disable-sandbox"],
                      ["x", "--disable-approval"],
-                     ["x", "-s", "danger-full-access"],
-                     ["x", "--permission-mode", "bypassPermissions"],
+                     ["x", "-s", "danger-full-access", "<prompt>"],
+                     ["x", "--permission-mode", "bypassPermissions", "<prompt>"],
                      ["x", "--dangerously-bypass-approvals-and-sandbox"]):
             with self.assertRaises(agents.AgentProfileError):
                 agents.audit_argv(argv, "read")
+
+    def test_audit_does_not_scan_the_prompt_argument(self):
+        # A prompt (final element) that merely mentions a banned setting
+        # in prose is data, not a bypass flag.
+        agents.audit_argv(
+            ["x", "exec", "-s", "read-only",
+             "explain why danger-full-access and bypassPermissions are refused"],
+            "read")
+        # The same substring outside the prompt position still refuses.
+        with self.assertRaises(agents.AgentProfileError):
+            agents.audit_argv(["x", "-s", "danger-full-access", "<prompt>"], "read")
+
+    def test_prompt_mentioning_banned_settings_still_compiles(self):
+        prompt = "explain why danger-full-access and bypassPermissions are refused"
+        for vendor in agents.VENDORS:
+            compiled = self.compile("read", vendor, prompt=prompt)
+            self.assertIn(prompt, compiled.argv)
 
 
 class TestBuildCommit(AgentCase):

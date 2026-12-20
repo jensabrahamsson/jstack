@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
@@ -214,6 +215,23 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(corrupt, 3)  # the ack file is not a message
         self.assertEqual([m["id"] for m in got], [good["id"]])
         self.assertTrue(messages.is_acked(self.msgs, good["id"]))
+
+    def test_missing_fcntl_fails_closed(self):
+        """Without fcntl the queue lock refuses instead of writing unlocked."""
+        msg = self.msg()
+        with mock.patch.object(messages, "fcntl", None):
+            with self.assertRaises(messages.MessageError) as caught:
+                messages.write_message(self.msgs, msg)
+        self.assertIn("fcntl", str(caught.exception))
+        written = [n for n in os.listdir(self.msgs) if n.endswith(".json")] \
+            if os.path.isdir(self.msgs) else []
+        self.assertEqual(written, [])
+        messages.write_message(self.msgs, msg)
+        with mock.patch.object(messages, "fcntl", None):
+            with self.assertRaises(messages.MessageError) as caught:
+                messages.ack_message(self.msgs, msg["id"], "coordinator", now=NOW)
+        self.assertIn("fcntl", str(caught.exception))
+        self.assertFalse(messages.is_acked(self.msgs, msg["id"]))
 
     def test_ack_idempotent_and_unknown_refused(self):
         msg = self.msg()

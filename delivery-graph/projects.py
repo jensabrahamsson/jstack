@@ -244,12 +244,18 @@ def _registry_lock(target):
     no extra file and serialises writers across processes. Callers
     must not nest this context (register/unregister each take it
     once; the helpers below never take it).
+
+    Fails closed where `fcntl` is missing (like machinelock's guard):
+    without the flock the read-modify-write cannot be serialised, so
+    registration refuses instead of silently writing unlocked.
     """
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        raise ProjectError(
+            "cannot register or unregister a project: this platform "
+            "has no fcntl.flock, so the registry lock cannot be held "
+            "safely; refusing instead of writing without the lock")
     directory = os.path.dirname(target) or "."
     os.makedirs(directory, exist_ok=True)
-    if fcntl is None:  # pragma: no cover - non-POSIX platforms
-        yield
-        return
     fd = os.open(directory, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)

@@ -1131,5 +1131,92 @@ class SystemdSpacesTests(Base):
         self.assertEqual(self.runner.calls, [])  # nothing reinstalled
 
 
+class ReleaseReviewFixTests(Base):
+    """Regression tests for the release-review fixes (heartbeat.py)."""
+
+    def spec(self):
+        return hb.build_spec(self.ctx, self.plan, self.repo, 1800, UNTIL, "claude", False,
+                             agent_bin="/usr/bin/claude")
+
+    def test_install_rolls_back_on_plan_error_after_bootstrap(self):
+        # save_plan failing with PlanError after the scheduler bootstrap
+        # must roll the job back just like a mandate refusal does.
+        with unittest.mock.patch.object(hb, "_update_graph",
+                                        side_effect=jc.PlanError("save failed")):
+            with self.assertRaises(jc.PlanError):
+                self.install()
+        self.assertFalse(os.path.exists(self.spec()["plist_path"]))
+        self.assertIn(["launchctl", "bootout", "gui/501/" + self.spec()["label"]],
+                      self.runner.calls)
+
+    def test_codex_argv_ignores_user_config(self):
+        for expired in (False, True):
+            cmd = hb.agent_command("codex", "P", expired)
+            self.assertEqual(cmd, ["codex", "exec", "-s", "read-only",
+                                   "--ignore-user-config", "P"])
+
+    def test_session_live_naive_and_corrupt_ts_is_stale_not_a_crash(self):
+        state = os.path.join(self.tmp, "sess-state")
+        lock = os.path.join(state, "session.lock")
+        os.makedirs(lock)
+        cases = [
+            {"pid": os.getpid(), "host": "h", "ts": "2026-12-05T11:00:00",
+             "ttl_seconds": 3600},  # naive ts: aware ctx.now() minus naive crashed
+            {"pid": os.getpid(), "host": "h", "ts": 12345, "ttl_seconds": 3600},
+            {"pid": os.getpid(), "host": "h", "ts": None, "ttl_seconds": 3600},
+            {"pid": os.getpid(), "host": "h", "ts": "2026-12-05T11:00:00+00:00",
+             "ttl_seconds": "soon"},
+        ]
+        for info in cases:
+            with open(os.path.join(lock, "info.json"), "w") as fh:
+                fh.write(json.dumps(info))
+            live, _info = hb.session_live(self.ctx, state)
+            self.assertFalse(live, info)
+
+    def test_status_exit_not_spoofed_by_finding_text(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.install()
+        with open(os.path.join(self.spec()["state_dir"], "heartbeat.log"), "w") as fh:
+            fh.write("2026-12-05T11:30:00+00:00 outcome=ok exit=0 sha=abc mode=active\n")
+            fh.write('2026-12-05T11:35:00+00:00 finding="agent text exit=999"\n')
+            fh.write('2026-12-05T11:40:00+00:00 finding="outcome=ok exit=998"\n')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hb.status(self.ctx, self.plan, self.repo)
+        self.assertIn("last exit: 0", out.getvalue())
+
+    def test_release_run_lock_removes_own_lock(self):
+        state = os.path.join(self.tmp, "rel-state")
+        lock = os.path.join(state, "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write(str(os.getpid()))
+        hb.release_run_lock(state)
+        self.assertFalse(os.path.exists(lock))
+
+    def test_release_run_lock_never_deletes_a_replacement_lock(self):
+        state = os.path.join(self.tmp, "rel-race-state")
+        lock = os.path.join(state, "run.lock")
+        os.makedirs(lock)
+        with open(os.path.join(lock, "pid"), "w") as fh:
+            fh.write(str(os.getpid()))
+        real_rmtree = hb._rmtree
+
+        def racing(path):
+            # Another runner's replacement lock takes the lock path while
+            # our release is in flight.
+            if not os.path.exists(lock):
+                os.mkdir(lock)
+                with open(os.path.join(lock, "pid"), "w") as fh:
+                    fh.write("424242")
+            real_rmtree(path)
+
+        with unittest.mock.patch.object(hb, "_rmtree", racing):
+            hb.release_run_lock(state)
+        self.assertTrue(os.path.isdir(lock))
+        self.assertEqual(open(os.path.join(lock, "pid")).read(), "424242")
+        self.assertEqual([n for n in os.listdir(state) if ".release." in n], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,7 @@ import uuid
 
 try:
     import fcntl
-except ImportError:  # Windows: atomic replaces still apply, no lock.
+except ImportError:  # Windows: writes fail closed (see _messages_lock).
     fcntl = None
 
 MESSAGE_VERSION = 1
@@ -292,10 +292,16 @@ def validate_message(msg, graph=None):
 
 @contextlib.contextmanager
 def _messages_lock(directory):
-    """Exclusive flock on `<messages>/.messages.lock` where fcntl exists."""
-    if fcntl is None:
-        yield
-        return
+    """Exclusive flock on `<messages>/.messages.lock`.
+
+    Fails closed where `fcntl` is missing (like machinelock's guard):
+    without the flock the existence checks and the write cannot be
+    serialised, so the write refuses instead of proceeding unlocked."""
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        raise MessageError(
+            "cannot write to the message queue: this platform has no "
+            "fcntl.flock, so the queue lock cannot be held safely; "
+            "refusing instead of writing without the lock")
     handle = open(os.path.join(directory, ".messages.lock"), "a+", encoding="utf-8")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX)

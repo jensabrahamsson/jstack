@@ -187,17 +187,36 @@ class AgentProfileError(Exception):
     """A (profile, vendor) pair, or the request for it, is refused."""
 
 
-def audit_argv(argv, profile):
-    """Raise AgentProfileError if argv carries a permission-bypass token."""
-    for token in argv:
+def audit_argv(argv, profile, prompt_index=None):
+    """Raise AgentProfileError if argv carries a permission-bypass token.
+
+    The prompt argument itself is data, not a flag: it is never scanned
+    for banned substrings, so a prompt that merely mentions e.g.
+    ``danger-full-access`` in prose still compiles (a prompt that could
+    be parsed as a flag is refused separately, in compile_agent_argv).
+    ``prompt_index`` names the prompt element; when it is not given, the
+    final element is the prompt (the codex/muse/agy argv shape), which
+    is likewise exempt from the substring scan. Prefix (flag-shaped)
+    checks still apply to an unlocated final element."""
+    argv = list(argv)
+    if prompt_index is None:
+        prompt_index = len(argv) - 1 if argv else None
+        located = False
+    else:
+        located = True
+    for index, token in enumerate(argv):
         if not isinstance(token, str):
             raise AgentProfileError("argv element %r is not a string" % (token,))
+        if located and index == prompt_index:
+            continue  # the prompt argument itself is never audited
         for prefix in BANNED_PREFIXES:
             if token == prefix or token.startswith(prefix + "=") \
                     or token.startswith(prefix + "-"):
                 raise AgentProfileError(
                     "refused: argv element %r is a permission-bypass flag; "
                     "profile %s never compiles one" % (token, profile))
+        if index == prompt_index:
+            continue  # final prompt element: no banned-substring scan
         for needle in BANNED_SUBSTRINGS:
             if needle in token:
                 raise AgentProfileError(
@@ -847,7 +866,10 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
     else:
         argv, writable, enforcement, provenance, warnings = _compile_agy(
             profile, binary, prompt, worktree, allow_commit, model)
-    audit_argv(argv, profile)
+    # The prompt sits after "-p" (claude, agy) or as the final element
+    # (codex, muse); either way it is data and is not audited itself.
+    prompt_at = argv.index("-p") + 1 if "-p" in argv else len(argv) - 1
+    audit_argv(argv, profile, prompt_index=prompt_at)
     limits = _base_limits(profile, allow_commit, test_commands, writable)
     # m3: network_expressed says only that a flag asks for the limit;
     # nothing in T7 is live-probed as enforced until T8.
