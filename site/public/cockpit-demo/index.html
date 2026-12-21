@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Makeitso cockpit - Markdown formatter</title>
-<style nonce="cZhbXYHcjfv2DFop2YYw_KKRehZ1h-Tw">
+<style nonce="3GpjKliMIfW84o5egmuYNZuj8Ud9cVGR">
 :root{
   --bg:#0b0f14; --panel:#131a22; --panel2:#18212c; --line:#263241; --line2:#334257;
   --ink:#e8eef4; --muted:#9db0c0; --faint:#6f8496;
@@ -248,7 +248,7 @@ h2{font-size:18px;font-weight:600;letter-spacing:-.025em}
 <div class="overlay" id="overlay"></div>
 <aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="Detail panel"></aside>
 <div class="toast" id="toast" role="status"></div>
-<script nonce="cZhbXYHcjfv2DFop2YYw_KKRehZ1h-Tw">
+<script nonce="3GpjKliMIfW84o5egmuYNZuj8Ud9cVGR">
 "use strict";
 const STATIC_EXPORT = true;
 const SNAPSHOT_URL = "/api/snapshot.json";
@@ -490,7 +490,7 @@ function panelEvidence(p){
   }).join("");
   const tl = (p.timeline||[]).map(e=>'<li><time>'+esc(String(e.at||"").slice(0,16))+'</time><span class="dot dot-'+(e.kind==="ok"?"ok":e.kind==="red"?"red":e.kind==="amber"?"amber":"cyan")+'">'+(SHAPE[e.kind]||"◐")+'</span><span class="ev-muted">'+esc(e.text)+"</span></li>").join("");
   return '<section class="panel span12"><header><h2>Evidence and flight recorder</h2><span class="src">graph evidence · heartbeat ticks · registry</span></header>' +
-    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the makeitso run itself. Briefs, reports and LOG.md are not shown as content.</p>' +
+    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the Makeitso run itself. Briefs, reports and LOG.md are not shown as content.</p>' +
     (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Task</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ No evidence recorded yet.</div>') +
     '<h3 class="mt14">Flight recorder — timeline</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ No events in the snapshot.</span></li>')+"</ol></section>";
 }
@@ -541,7 +541,7 @@ let section="Overview", scopeFilter="All", paused=false, returnTo=null;
 const navItems=["Overview","Tasks","Agents","Quality","Resources","Evidence"];
 const symbol=(path)=>'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+path+'"/></svg>';
 const icons=["M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z","M4 5l2 2 3-4 M12 5h9 M4 12l2 2 3-4 M12 12h9 M4 19l2 2 3-4 M12 19h9","M5 6h14a2 2 0 0 1 2 2v10H3V8a2 2 0 0 1 2-2 M12 3v3 M8 11v2 M16 11v2 M7 18v2 M17 18v2","M12 2l8 3v7q0 6-8 10-8-4-8-10V5z M8 12l3 3 5-6","M2 12h5l3-9 4 18 3-9h5","M5 3h10l4 4v14H5z M9 11h6 M9 15h6 M9 7h2"];
-const mark='<span class="brand" aria-label="MAKEITSO COCKPIT"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path fill="currentColor" d="M1 8 15 1l14 7-14 7zM1 15l4-2 10 5 10-5 4 2-14 7zM1 22l4-2 10 5 10-5 4 2-14 7z"/></svg>Makeitso <span>Cockpit</span></span>';
+const mark='<span class="brand" aria-label="MAKEITSO COCKPIT"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M11 18H27"/><path d="M27 18L41 28"/><path d="M11 46H27"/><path d="M27 46L41 36"/><path d="M41 28L53 32"/><path d="M41 36L53 32"/></g><g fill="currentColor"><circle cx="11" cy="18" r="5"/><circle cx="27" cy="18" r="5"/><circle cx="41" cy="28" r="5"/><circle cx="11" cy="46" r="5"/><circle cx="27" cy="46" r="5"/><circle cx="41" cy="36" r="5"/><circle cx="53" cy="32" r="7"/></g></svg>Makeitso <span>Cockpit</span></span>';
 function agentTime(r){
   if(r.runtime_seconds==null) return "Unknown";
   const seconds=Number(r.runtime_seconds);

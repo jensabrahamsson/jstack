@@ -1,5 +1,5 @@
 ---
-// The Makeitso mark: "staggered trace", four nodes joined by three edges, ending in a larger landing node.
+// The Makeitso mark: "parallel lanes", a small delivery graph: two lanes of tasks converge on one landing node.
 const { size = 22 } = Astro.props;
 ---
-<svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 12 L32 12"/><path d="M32 12 L32 32"/><path d="M32 32 L50 50"/><circle cx="10" cy="12" r="8" fill="currentColor"/><circle cx="32" cy="12" r="8" fill="currentColor"/><circle cx="32" cy="32" r="8" fill="currentColor"/><circle cx="50" cy="50" r="11" fill="currentColor"/></g></svg>
+<svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true" focusable="false"><g fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M11 18H27"/><path d="M27 18L41 28"/><path d="M11 46H27"/><path d="M27 46L41 36"/><path d="M41 28L53 32"/><path d="M41 36L53 32"/></g><g fill="currentColor"><circle cx="11" cy="18" r="5"/><circle cx="27" cy="18" r="5"/><circle cx="41" cy="28" r="5"/><circle cx="11" cy="46" r="5"/><circle cx="27" cy="46" r="5"/><circle cx="41" cy="36" r="5"/><circle cx="53" cy="32" r="7"/></g></svg>
