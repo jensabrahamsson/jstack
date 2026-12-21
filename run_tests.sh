@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run every jstack test with the Python standard library only.
+# Run every Makeitso test with the Python standard library only.
 set -eu
 cd "$(dirname "$0")"
 python3 -m unittest discover -s delivery-graph/tests

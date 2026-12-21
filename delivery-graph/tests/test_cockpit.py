@@ -1174,7 +1174,7 @@ class TestHandlerLogic(CockpitCase):
     def test_routes_headers_and_no_cors(self):
         status, headers, body = run_handler_once(self._snapshot_fn, "GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn("JSTACK COCKPIT", body)
+        self.assertIn("MAKEITSO COCKPIT", body)
         self.assert_csp_nonce(headers, body)
         self.assertNotIn("access-control-allow-origin", headers)
         status, _h, body = run_handler_once(self._snapshot_fn, "HEAD", "/")
@@ -1253,7 +1253,7 @@ class TestServer(CockpitCase):
     def test_routes_headers_and_no_cors(self):
         resp, data = self.request("GET", "/")
         self.assertEqual(resp.status, 200)
-        self.assertIn(b"JSTACK COCKPIT", data)
+        self.assertIn(b"MAKEITSO COCKPIT", data)
         # Blocker: CSP nonce in the header must match both inline tags.
         headers = {k.lower(): v for k, v in resp.getheaders()}
         TestHandlerLogic("test_routes_headers_and_no_cors").assert_csp_nonce(

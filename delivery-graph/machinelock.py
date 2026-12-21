@@ -1,11 +1,11 @@
-"""Machine-wide heavy-work lock for jstack (T4).
+"""Machine-wide heavy-work lock for makeitso (T4).
 
 One heavy job at a time on the whole machine, not per repository
 (R5): heavy tests, GPU work and similar machine-wide work acquire
 this lock before they start and release it when they are done, so
-two jstack projects on one machine never run them at the same time.
+two makeitso projects on one machine never run them at the same time.
 
-The lock lives in the machine's shared jstack surface,
+The lock lives in the machine's shared makeitso surface,
 ``~/.local/share/jstack/`` (the same directory as the projects
 registry), next to a small guard file used only to serialise lock
 operations themselves:
@@ -22,7 +22,7 @@ operations themselves:
 
 The holder record is a claim, not proof: no lock command reads or
 writes any plan file, and holding the lock moves no task. The CLI
-never defaults the pid to its own short-lived process: ``jstack
+never defaults the pid to its own short-lived process: ``makeitso
 lock acquire`` without ``--pid`` records no pid, because the CLI
 exits at once while the heavy job it announces keeps running under
 another pid. A holder without a pid reads as liveness ``unknown``

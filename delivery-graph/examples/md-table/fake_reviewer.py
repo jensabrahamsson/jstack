@@ -6,7 +6,7 @@ with a blocker AC3 finding when a second table parser was introduced
 (a new/changed file other than src/table_parser.py that defines its own
 ``parse_table``/``split_cells``, or a *parser2* file). Otherwise it
 passes. Output is the structured result JSON that
-``jstack quality record-review`` consumes.
+``makeitso quality record-review`` consumes.
 """
 
 import argparse

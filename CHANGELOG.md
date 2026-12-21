@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.0 - 2026-12-21
+
+### Changed
+- The project is renamed from J-stack to Makeitso, because the old name and its `jstack` command collide with the JDK's `jstack` tool. Docs, skills, templates, Cockpit and the site use the new name; the site moves to makeitso.se.
+- The command is now `delivery-graph/makeitso` (`makeitso --version` prints `makeitso 2.1.0`). `delivery-graph/jstack` stays as an alias with identical output; when stderr is a terminal it prints a one-line note to stderr. The alias will be removed in 3.0.
+- The safety hook prefixes its messages with `makeitso guard:`; its rules are unchanged. The MCP server reports itself as `makeitso`, and `version --json` names the project `makeitso`.
+- Machine identifiers keep their `jstack` names, so plans, policies, locks and heartbeats from 2.0.0 keep working: `JSTACK_*` environment variables, the `jstack-graph` plan block, `.jstack/quality.json`, `.jstack/quality.proposed.json` and `~/.jstack/allow-once`, `~/.local/share/jstack/`, `*.jstack.lock` files, `com.jstack.heartbeat.*` labels, the `jstack_*` MCP tool names and the Python module names.
+
 ## 2.0.0 - 2026-12-20
 
 First stable 2.0 release. It consolidates 2.0.0-rc1 to rc5 (entries below) and the review fixes made after rc5. The final test plan is [TESTING-2.0.0.md](TESTING-2.0.0.md).

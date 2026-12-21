@@ -7,7 +7,6 @@ import Mark from './Mark.astro';
   .bar { display: flex; align-items: center; gap: 1rem; min-height: 4rem; }
   .brand { display: inline-flex; align-items: center; gap: .55rem; color: var(--ink); text-decoration: none; white-space: nowrap; font-size: 1.25rem; font-weight: 650; letter-spacing: -.045em; }
   .brand :global(svg) { color: var(--mint); }
-  .brand .dash { color: var(--mint); }
   .ver { margin-left: .15rem; }
   nav { margin-left: auto; }
   nav ul { display: flex; align-items: center; gap: clamp(.9rem, 2vw, 1.75rem); list-style: none; margin: 0; padding: 0; font-size: .9375rem; }
@@ -24,7 +23,7 @@ import Mark from './Mark.astro';
 </style>
 <header>
   <div class="wrap bar">
-    <a class="brand" href="/" aria-label="J-stack home"><Mark size={24} /><span aria-hidden="true">J<span class="dash">-</span>stack</span></a>
+    <a class="brand" href="/" aria-label="Makeitso home"><Mark size={24} /><span aria-hidden="true">Makeitso</span></a>
     <span class:list={['badge', 'ver', IS_PRERELEASE && 'rc']} title={IS_PRERELEASE ? VERSION_LABEL : `Version ${VERSION}`}>v{VERSION}</span>
     <nav aria-label="Primary">
       <ul>

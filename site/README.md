@@ -1,6 +1,6 @@
-# J-stack website (preview skeleton)
+# Makeitso website (preview skeleton)
 
-Astro, static output, plain CSS. Source for the public site; lives in `site/` of the jstack repo.
+Astro, static output, plain CSS. Source for the public site; lives in `site/` of this repo.
 
 ## Develop
 
@@ -44,7 +44,7 @@ Create the project yourself; do not deploy from this repo automatically. Setting
 - Keep "Include source files outside of the Root Directory" enabled (the build reads the version from `delivery-graph/`; without it the fallback constant is used)
 - Build Command: `npm run build`, Output Directory: `dist`, Install Command: `npm ci` (all also set in `vercel.json`)
 - Node.js version: 22.x or newer
-- Project name `j-stack` gives `j-stack.vercel.app`
+- Project name `makeitso`; the production domain is `makeitso.se`
 - Enable Web Analytics in the project's Analytics tab. The `@vercel/analytics` component is already in the layout; it is cookie-free.
 
 `vercel.json` also sets `ignoreCommand` (`git diff --quiet HEAD^ HEAD -- .`) so builds are skipped when `site/` is unchanged, a long immutable cache for `/media/*`, and basic security headers. There is deliberately no CSP, because `/cockpit-demo/` is a page with an inline script.

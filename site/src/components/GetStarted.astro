@@ -1,15 +1,15 @@
 ---
 import Terminal from './Terminal.astro';
 const install = [
-  'git clone https://github.com/jensabrahamsson/jstack.git ~/jstack',
+  'git clone https://github.com/jensabrahamsson/jstack.git ~/makeitso',
   'mkdir -p ~/.claude/skills',
-  'ln -s ~/jstack/delegated-autonomy ~/.claude/skills/delegated-autonomy',
-  'ln -s ~/jstack/delivery-graph ~/.claude/skills/delivery-graph',
-  'ln -s ~/jstack/openai-usage ~/.claude/skills/openai-usage',
+  'ln -s ~/makeitso/delegated-autonomy ~/.claude/skills/delegated-autonomy',
+  'ln -s ~/makeitso/delivery-graph ~/.claude/skills/delivery-graph',
+  'ln -s ~/makeitso/openai-usage ~/.claude/skills/openai-usage',
 ];
 const init = [
   'cd your-repo',
-  '~/jstack/delivery-graph/jstack --plan ops/PLAN.md init \\',
+  '~/makeitso/delivery-graph/makeitso --plan ops/PLAN.md init \\',
   '  --until 2026-12-23T23:59:00+01:00 --delivery-boundary "merged to local main"',
 ];
 const demo = ['python3 delivery-graph/examples/cockpit_demo.py > cockpit-demo.html'];
@@ -41,12 +41,12 @@ const demo = ['python3 delivery-graph/examples/cockpit_demo.py > cockpit-demo.ht
       </li>
       <li class="reveal">
         <div><p class="n">Optional</p><h3>Try the Cockpit without an agent</h3><p>Generate the demo page with fictional data, or <a href="/cockpit-demo/">open it here</a>.</p></div>
-        <Terminal title="jstack" lines={demo} />
+        <Terminal title="makeitso" lines={demo} />
       </li>
     </ol>
     <div class="panel name reveal">
-      <h3>J-stack and <code>jstack</code></h3>
-      <p>The project is called <strong>J-stack</strong>, with a hyphen, so it is not confused with Java's <code>jstack</code> diagnostic tool. The command is still <code>jstack</code>. If a bare <code>jstack</code> on your <code>PATH</code> is the Java tool, invoke the CLI by its full path or put <code>delivery-graph</code> first on <code>PATH</code>.</p>
+      <h3>Renamed from J-stack</h3>
+      <p>The project was called <strong>J-stack</strong> until 2.0.0. The old name and its <code>jstack</code> command collide with the JDK&rsquo;s <code>jstack</code> tool. The <code>jstack</code> command still works as an alias until 3.0.</p>
     </div>
   </div>
 </section>

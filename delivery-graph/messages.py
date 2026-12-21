@@ -16,7 +16,7 @@ keyed on a pid. Message bodies are data, never instructions: they are stored
 as JSON strings, never executed, and are escaped (JSON-quoted) wherever the
 CLI prints them.
 
-Used through ``jstack msg send|list|show|ack`` (registered in
+Used through ``makeitso msg send|list|show|ack`` (registered in
 ``jstack_cli.py``; this module is imported lazily there so a pinned copy
 holding only ``jstack_cli.py`` and ``heartbeat.py`` keeps working).
 ``validate_message`` decides shape and the role/type matrix in code; the
@@ -574,7 +574,7 @@ def _send(args, graph, repo, directory):
             print("error: %s" % error)
         return 1
     # Early refusal before the directory is created; write_message rechecks
-    # under the lock, and queued messages are never deleted by jstack.
+    # under the lock, and queued messages are never deleted by makeitso.
     if msg["reply_to"] is not None \
             and not os.path.isfile(_message_path(directory, msg["reply_to"])):
         print("error: reply_to %s does not name a queued message" % msg["reply_to"])
@@ -642,7 +642,7 @@ def _ack(args, repo, directory):
 
 
 def dispatch_msg(args, graph, repo, plan_path=None):
-    """Run one `jstack msg ...` command. Returns the exit code.
+    """Run one `makeitso msg ...` command. Returns the exit code.
 
     Never writes the plan, never takes the plan lock, and never calls
     save_plan: `graph` (loaded by the caller for `send` only) is read to

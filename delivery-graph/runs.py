@@ -9,7 +9,7 @@ has no evidential force for any delivery-graph transition. Only hashes
 and sizes are stored, never file contents, prompts, secrets or
 environment variables.
 
-Used through ``jstack run register|bind|touch|finish|list|show|
+Used through ``makeitso run register|bind|touch|finish|list|show|
 attribution`` (registered in ``jstack_cli.py``; this module is imported
 lazily there so a pinned copy holding only ``jstack_cli.py`` and
 ``heartbeat.py`` keeps working). Python standard library only.
@@ -838,7 +838,7 @@ def _attribution(args, directory, plan_path):
 
 
 def dispatch_run(args, graph, repo, plan_path=None):
-    """Run one `jstack run ...` command. Returns the exit code.
+    """Run one `makeitso run ...` command. Returns the exit code.
 
     Never reads or writes the plan file beyond the graph the caller
     already loaded; every write lands in the runs directory only.

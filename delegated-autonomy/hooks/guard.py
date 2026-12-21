@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""jstack optional safety net: Claude Code PreToolUse hook for Bash.
+"""Makeitso optional safety net: Claude Code PreToolUse hook for Bash.
 
 Reads the hook JSON on stdin ({"tool_name", "tool_input": {"command"}, "cwd"}).
-Blocks (exit 2, reason on stderr) only a short list of commands the jstack
+Blocks (exit 2, reason on stderr) only a short list of commands the Makeitso
 skills already forbid. Everything else exits 0 silently. On any internal
 error it allows and warns on stderr: this is a safety net, not a gate.
 
@@ -4592,14 +4592,14 @@ def main():
         if not reason and not allowed.commit():
             reason = "allow-once marker could not be consumed; blocked fail-closed."
     except Exception as e:  # safety net: never block on our own failure
-        print(f"jstack guard: skipped ({type(e).__name__}: {e})", file=sys.stderr)
+        print(f"makeitso guard: skipped ({type(e).__name__}: {e})", file=sys.stderr)
         return 0
     if reason:
-        print(f"jstack guard: blocked. {reason} Operator override: JSTACK_ALLOW=\"<command prefix>\" "
+        print(f"makeitso guard: blocked. {reason} Operator override: JSTACK_ALLOW=\"<command prefix>\" "
               f"or a line in ~/.jstack/allow-once.", file=sys.stderr)
         return 2
     for w in warnings:
-        print(f"jstack guard: {w}", file=sys.stderr)
+        print(f"makeitso guard: {w}", file=sys.stderr)
     return 0
 
 

@@ -47,7 +47,7 @@ registry (`runs.py`). Four distinct states must not be conflated:
 
 1. **Declared skill** — a name in a run record (`skills_declared`). A
    claim made before the agent starts; never proof anything loaded.
-2. **Loaded skill** — the agent actually loaded it. jstack cannot prove
+2. **Loaded skill** — the agent actually loaded it. makeitso cannot prove
    this generically; at best a run report asserts it. Still not a result.
 3. **Attempted review** — a reviewer run was started (a run record for the
    review role, a brief generated). Exit code 0 of the reviewer process
@@ -97,7 +97,7 @@ list) or `skill` (`name@version`) plus optional `runner` allowlist and
 `timeout_seconds`.
 
 Run-specific additions live only in the graph (`quality.run_checks`, or
-per-task via `jstack quality add-run-check`) and are never written to the
+per-task via `makeitso quality add-run-check`) and are never written to the
 policy file. Whether an addition is run-scoped or proposed as policy is
 the operator's explicit choice; nothing is persisted silently:
 `add-run-check --propose-policy` writes the check to
@@ -106,7 +106,7 @@ proposals, and only an operator edit of the policy puts one in effect.
 
 ### Preflight (read-only preview + interactive conversation)
 
-`jstack quality preflight` prints, from the actual plan and resolved
+`makeitso quality preflight` prints, from the actual plan and resolved
 policy: understood goal (task titles/criteria), applicable requirements
 and decisions, what is authorized now vs blocked, which checks are
 mandatory/advisory and when they run, and missing inputs/reviewers.
@@ -115,7 +115,7 @@ machine-readably. Unanswered graph questions are listed; required ones
 block only their dependent tasks, optional ones never block and never
 wait in non-interactive/CI runs (exit 0). `--interactive` (TTY only)
 asks focused questions with a recommended option; answers bind via
-`jstack quality answer QID --text ...`; every answer path (also
+`makeitso quality answer QID --text ...`; every answer path (also
 `--answer QID=text` on preflight and `--interactive`) records the bound
 task's input hash and the task-plus-policy hash, and `ready`, `start`,
 `transition` and preflight reopen the question when either changed, so
@@ -149,8 +149,8 @@ resume never re-asks otherwise.
   diff listing is `git -c core.quotePath=false diff --name-only -z
   --no-renames`, so both sides of a rename and non-ASCII paths match.
 - Independent reviews run through existing agent profiles (coordinator
-  invokes; jstack compiles and refuses). Results are recorded with
-  `jstack quality record-review TASK --result-file F`: a structured JSON
+  invokes; makeitso compiles and refuses). Results are recorded with
+  `makeitso quality record-review TASK --result-file F`: a structured JSON
   result (verdict, findings with criterion + severity, reviewed SHA,
   skill+version, run id, reviewer/runner). The run id must name a
   `reviewer` run of the same task in the run registry (so never the
@@ -179,7 +179,7 @@ Core principle: in CI nothing the change itself can write is trusted. A
 pull request controls `PLAN.md`, every verification and review recorded
 in it, `.jstack/quality.json` at HEAD and any result file in the checkout.
 
-`jstack quality gate --ci --base BASE --evidence-dir DIR [--json]
+`makeitso quality gate --ci --base BASE --evidence-dir DIR [--json]
 [--require-policy] [--no-rerun | --rerun-only]` (CI mode is also implied
 by the `$CI` environment variable alone) trusts only:
 
@@ -191,14 +191,14 @@ by the `$CI` environment variable alone) trusts only:
   `required` off or dropping a source is itself a blocker;
 - the **real diff** `BASE..HEAD`. Checks are selected from the changed
   paths, independent of plan tasks; an empty or missing task list never
-  means "nothing applies", and changes made outside jstack are covered.
+  means "nothing applies", and changes made outside makeitso are covered.
   Plan task ids cannot narrow a check. Authorization is the policy
   ceiling (plan `authorized_scope` is ignored);
 - **commands CI reruns itself**: every applicable mandatory command check
   is rerun at the checked-out HEAD; plan-recorded command evidence is
   ignored. `--candidate` must equal HEAD or the gate exits 2;
 - **review results from `--evidence-dir`**, filled by a trusted reviewer
-  job through `jstack quality bind-evidence --result-file F --base BASE
+  job through `makeitso quality bind-evidence --result-file F --base BASE
   --out-dir DIR`. Each result must bind the reviewed SHA == HEAD, the
   base SHA, the base policy sha256, the skill name+version, the covered
   criteria, a runner identity inside the check's `runner`/`runners`
@@ -236,7 +236,7 @@ not only the `protected_paths` entries.
 **CI authorization comes from the plan committed at BASE.** CI maps the
 task ids of the plan as committed at `--base` through the policy's
 `authorization.tasks`; the change's own plan, including its
-`authorized_scope`, is ignored. jstack's usual agent-owned plan,
+`authorized_scope`, is ignored. makeitso's usual agent-owned plan,
 `ops/PLAN.md`, is git-ignored, so it is usually absent at BASE and CI
 then uses the policy's `default_scope` only. That fails closed, by
 design.
@@ -288,7 +288,7 @@ the plan as committed at `--base` (or the policy's default scope when
 there is none); tasks a change adds to its own plan never widen it.
 
 In CI mode a missing plan file is an empty graph, so repositories
-without jstack can use the gate (the policy still comes from `--base`).
+without makeitso can use the gate (the policy still comes from `--base`).
 
 The gate also validates the plan graph and blocks on errors. Non-CI
 `gate` keeps the plan-based flow for local use (candidate defaults to
@@ -303,9 +303,9 @@ Required repository setup (otherwise the gate is advisory):
 
 1. The gate job is a **required status check** on the protected branch;
    no bypass, no force-push.
-2. `.jstack/quality.json`, the workflow files and the jstack copy the job
+2. `.jstack/quality.json`, the workflow files and the makeitso copy the job
    runs are protected by **CODEOWNERS / owner review**.
-3. The job runs the **jstack and policy from the protected base**, not
+3. The job runs the **makeitso and policy from the protected base**, not
    from the PR checkout, with the PR checked out only as the tree under
    test at HEAD (use `--base` for the policy).
 4. The **evidence dir** is produced by a trusted job (for example a CI

@@ -150,7 +150,7 @@ class Guard(unittest.TestCase):
         for raw in ("not json", "", '{"tool_input": 5}'):
             r = self.run_guard("", raw=raw)
             self.assertEqual(r.returncode, 0)
-            self.assertIn("jstack guard: skipped", r.stderr)
+            self.assertIn("makeitso guard: skipped", r.stderr)
 
     def test_unbalanced_quote_does_not_crash(self):
         self.assertEqual(self.run_guard("echo 'oops").returncode, 0)

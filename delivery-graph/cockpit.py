@@ -3098,7 +3098,7 @@ function panelEvidence(p){
   }).join("");
   const tl = (p.timeline||[]).map(e=>'<li><time>'+esc(String(e.at||"").slice(0,16))+'</time><span class="dot dot-'+(e.kind==="ok"?"ok":e.kind==="red"?"red":e.kind==="amber"?"amber":"cyan")+'">'+(SHAPE[e.kind]||"◐")+'</span><span class="ev-muted">'+esc(e.text)+"</span></li>").join("");
   return '<section class="panel span12"><header><h2>Evidence and flight recorder</h2><span class="src">graph evidence · heartbeat ticks · registry</span></header>' +
-    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the jstack run itself. Briefs, reports and LOG.md are not shown as content.</p>' +
+    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the makeitso run itself. Briefs, reports and LOG.md are not shown as content.</p>' +
     (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Task</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ No evidence recorded yet.</div>') +
     '<h3 class="mt14">Flight recorder — timeline</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ No events in the snapshot.</span></li>')+"</ol></section>";
 }
@@ -3127,7 +3127,7 @@ function sourceAges(p){
 }
 function projectCards(p){
   const list = p.projects||[];
-  if(!list.length) return '<section class="panel"><div class="notice">□ No projects are registered yet. Register a project with <span class="mono">jstack project register PLAN.md</span> — the machine registry lives in <span class="mono">~/.local/share/jstack/projects.json</span>.</div></section>';
+  if(!list.length) return '<section class="panel"><div class="notice">□ No projects are registered yet. Register a project with <span class="mono">makeitso project register PLAN.md</span> — the machine registry lives in <span class="mono">~/.local/share/jstack/projects.json</span>.</div></section>';
   return list.map(card=>'<a class="card" href="/p/'+esc(card.id)+'/" aria-label="Open cockpit for '+esc(card.name)+'">' +
     '<span class="card-head"><h2>'+esc(card.name)+"</h2>"+chip(card.worst_level, "worst lamp: "+(card.worst_word||"UNKNOWN"))+"</span>" +
     '<span class="faint mono card-plan">'+esc(card.plan_path||"unknown")+" · HEAD "+esc(card.repo_head_short||"unknown")+"</span>" +
@@ -3149,7 +3149,7 @@ let section="Overview", scopeFilter="All", paused=false, returnTo=null;
 const navItems=["Overview","Tasks","Agents","Quality","Resources","Evidence"];
 const symbol=(path)=>'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+path+'"/></svg>';
 const icons=["M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z","M4 5l2 2 3-4 M12 5h9 M4 12l2 2 3-4 M12 12h9 M4 19l2 2 3-4 M12 19h9","M5 6h14a2 2 0 0 1 2 2v10H3V8a2 2 0 0 1 2-2 M12 3v3 M8 11v2 M16 11v2 M7 18v2 M17 18v2","M12 2l8 3v7q0 6-8 10-8-4-8-10V5z M8 12l3 3 5-6","M2 12h5l3-9 4 18 3-9h5","M5 3h10l4 4v14H5z M9 11h6 M9 15h6 M9 7h2"];
-const mark='<span class="brand" aria-label="JSTACK COCKPIT"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path fill="currentColor" d="M1 8 15 1l14 7-14 7zM1 15l4-2 10 5 10-5 4 2-14 7zM1 22l4-2 10 5 10-5 4 2-14 7z"/></svg>jstack <span>Cockpit</span></span>';
+const mark='<span class="brand" aria-label="MAKEITSO COCKPIT"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path fill="currentColor" d="M1 8 15 1l14 7-14 7zM1 15l4-2 10 5 10-5 4 2-14 7zM1 22l4-2 10 5 10-5 4 2-14 7z"/></svg>Makeitso <span>Cockpit</span></span>';
 function agentTime(r){
   if(r.runtime_seconds==null) return "Unknown";
   const seconds=Number(r.runtime_seconds);
@@ -3262,7 +3262,7 @@ function renderOverview(p){
     (STATIC_EXPORT? '<span class="pill">static export</span>' : '<button class="refreshbtn" id="refreshBtn" type="button">Refresh now</button><span class="pill">polling '+p.poll_seconds+' s · last success '+fmtTime(lastOkAt)+'</span>') +
     "</span></div></div>" +
     '<main class="wrap">' +
-    '<div class="pagehead"><h1>Control tower — all jstack projects on this machine</h1></div>' +
+    '<div class="pagehead"><h1>Control tower — all Makeitso projects on this machine</h1></div>' +
     '<p class="muted">One server and one port for the whole machine. Each card is a project with its own plan, its own worktrees and its own run registry. Click a project to open its cockpit. Read-only overview — the plan and CLI gates of each project still decide its status.</p>' +
     '<div class="stale" id="stale">◆ STALE SNAPSHOT — last successful fetch '+fmtTime(lastOkAt)+'.</div>' +
     ((p.registry&&p.registry.error)? '<p class="muted">Registry error: '+esc(p.registry.error)+' Never overwrite a broken registry — fix or unregister the entry in the terminal.</p>' : "") +
@@ -3517,10 +3517,10 @@ def render_html(snapshot, static=False, nonce=None,
     everything else. A static export generates its own nonce; a
     file has no CSP header to match it against.
     """
-    name = "jstack cockpit"
+    name = "Makeitso cockpit"
     project = (snapshot or {}).get("project") or {}
     if project.get("name"):
-        name = "jstack cockpit - %s" % project["name"]
+        name = "Makeitso cockpit - %s" % project["name"]
     if not nonce:
         nonce = secrets.token_urlsafe(24)
     nonce_attr = ' nonce="%s"' % html.escape(nonce, quote=True)
@@ -4091,9 +4091,9 @@ def find_existing_cockpit(all_mode=False, plan_path=None, registry_path=None,
 
 
 def jstack_wrapper_path():
-    """The real jstack executable next to this module (never bare
-    `jstack`, which may resolve to an unrelated tool on PATH)."""
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "jstack")
+    """The real makeitso executable next to this module (never bare
+    `makeitso`, which may resolve to an unrelated tool on PATH)."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "makeitso")
 
 
 def _spawn_cockpit_child(all_mode=False, plan_path=None, registry_path=None,

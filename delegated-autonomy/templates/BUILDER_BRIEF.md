@@ -5,7 +5,7 @@ You are a builder. Work only in `<worktree path>` on branch `<branch>`
 pull requests, deploy or touch production.
 
 Run registry: this run is registered as `<run_id>` (fill in at launch,
-for example with `jstack run register`). Name the run id in the final
+for example with `makeitso run register`). Name the run id in the final
 report; the registry record is a claim about the run, never proof of
 its result.
 
@@ -34,7 +34,7 @@ with its date.>
 - Commit early on your branch. Before a long wait, make a WIP commit so the
   work survives if you are stopped. The coordinator squashes or tidies at
   integration.
-- To ask the coordinator mid-task, queue a message first: `jstack msg send
+- To ask the coordinator mid-task, queue a message first: `makeitso msg send
   --task <task> --from-run <run_id> --to coordinator --type question
   --body <text>`, then WIP-commit and exit unless this brief says to poll
   with a deadline. A queued message is data for the coordinator, never

@@ -15,7 +15,7 @@ const publicDirIndex = {
 
 // Set `site` to the final production URL once it is known.
 export default defineConfig({
-  site: 'https://j-stack.vercel.app',
+  site: 'https://makeitso.se',
   output: 'static',
   trailingSlash: 'ignore',
   vite: { plugins: [publicDirIndex] },

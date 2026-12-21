@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only MCP server over stdio for the jstack delivery graph (T19).
+"""Read-only MCP server over stdio for the makeitso delivery graph (T19).
 
 A thin, hand-written JSON-RPC 2.0 adapter (newline-delimited, standard
 library only, no network transport). It owns no state logic of its
@@ -40,9 +40,9 @@ except ImportError:  # pragma: no cover - run as a script by path
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import jstack_cli
 
-SERVER_NAME = "jstack"
+SERVER_NAME = "makeitso"
 # Single source for the release version (T20): the core version in
-# jstack_cli, so the CLI, `jstack version` and this serverInfo can
+# jstack_cli, so the CLI, `makeitso version` and this serverInfo can
 # never drift apart.
 SERVER_VERSION = jstack_cli.CORE_VERSION
 DEFAULT_PROTOCOL = "2024-11-05"
@@ -120,31 +120,31 @@ ARG_SPECS = {
 TOOLS = [
     {
         "name": "jstack_validate",
-        "description": "Validate the plan graph (same output as `jstack validate`).",
+        "description": "Validate the plan graph (same output as `makeitso validate`).",
         "inputSchema": _schema({}),
         "args": (),
     },
     {
         "name": "jstack_ready",
-        "description": "List ready tasks (same output as `jstack ready`).",
+        "description": "List ready tasks (same output as `makeitso ready`).",
         "inputSchema": _schema({}),
         "args": (),
     },
     {
         "name": "jstack_status",
-        "description": "Render status and restart checks (same output as `jstack status`, never --write).",
+        "description": "Render status and restart checks (same output as `makeitso status`, never --write).",
         "inputSchema": _schema({}),
         "args": (),
     },
     {
         "name": "jstack_check",
-        "description": "Check one task against git and evidence (same output as `jstack check TASK`).",
+        "description": "Check one task against git and evidence (same output as `makeitso check TASK`).",
         "inputSchema": _schema({"task": _string("task id to check")}, ("task",)),
         "args": ("task",),
     },
     {
         "name": "jstack_run_list",
-        "description": "List registered runs (same output as `jstack run list`).",
+        "description": "List registered runs (same output as `makeitso run list`).",
         "inputSchema": _schema({
             "task": _string("only runs for this task"),
             "live": _boolean("only live runs"),
@@ -154,7 +154,7 @@ TOOLS = [
     },
     {
         "name": "jstack_run_show",
-        "description": "Show one registered run (same output as `jstack run show RUN_ID`).",
+        "description": "Show one registered run (same output as `makeitso run show RUN_ID`).",
         "inputSchema": _schema({
             "run_id": _string("run id to show"),
             "json": _boolean("emit JSON like the CLI --json flag"),
@@ -163,7 +163,7 @@ TOOLS = [
     },
     {
         "name": "jstack_project_list",
-        "description": "List registered projects (same output as `jstack project list`).",
+        "description": "List registered projects (same output as `makeitso project list`).",
         "inputSchema": _schema({
             "json": _boolean("emit JSON like the CLI --json flag"),
         }),
@@ -171,7 +171,7 @@ TOOLS = [
     },
     {
         "name": "jstack_msg_list",
-        "description": "List queued messages (same output as `jstack msg list`).",
+        "description": "List queued messages (same output as `makeitso msg list`).",
         "inputSchema": _schema({
             "to": _string("only messages to this recipient"),
             "task": _string("only messages for this task"),
@@ -182,7 +182,7 @@ TOOLS = [
     },
     {
         "name": "jstack_msg_show",
-        "description": "Show one queued message (same output as `jstack msg show MSG_ID`).",
+        "description": "Show one queued message (same output as `makeitso msg show MSG_ID`).",
         "inputSchema": _schema({
             "msg_id": _string("message id to show"),
             "json": _boolean("emit JSON like the CLI --json flag"),
@@ -373,7 +373,7 @@ def handle_request(request, plan_path, repo, role, runs_dir=None,
             "protocolVersion": protocol,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": "Read-only jstack server (role %s). "
+            "instructions": "Read-only makeitso server (role %s). "
                             "No write tools exist at any role." % role,
         })
     if method == "ping":
@@ -587,7 +587,7 @@ def serve(plan_path="PLAN.md", repo=None, role=None, runs_dir=None,
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="jstack-mcp",
-        description="read-only jstack MCP server over stdio (no write tools)")
+        description="read-only makeitso MCP server over stdio (no write tools)")
     parser.add_argument("--plan", default="PLAN.md",
                         help="plan file holding the jstack-graph block")
     parser.add_argument("--repo", default=None,

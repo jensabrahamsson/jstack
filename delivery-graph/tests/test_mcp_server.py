@@ -267,7 +267,7 @@ class McpServerTests(unittest.TestCase):
             "capabilities": {}, "clientInfo": {"name": "t", "version": "1"},
         })["result"]
         self.assertEqual(result["protocolVersion"], "2024-11-05")
-        self.assertEqual(result["serverInfo"]["name"], "jstack")
+        self.assertEqual(result["serverInfo"]["name"], "makeitso")
         self.assertIn("tools", result["capabilities"])
         client.notify("notifications/initialized")
         tools = client.tools()

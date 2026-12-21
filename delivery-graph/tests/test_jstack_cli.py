@@ -3141,7 +3141,7 @@ class Init(TempDir):
         self.assertIn("# Plan: repo", text)
         self.assertIn("- Window: until 2026-12-30T10:00:00+01:00", text)
         self.assertNotIn("T3 <task needing T1 and Q1>", text)  # template example rows are gone
-        self.assertIn("jstack init", open(os.path.join(repo, "ops", "LOG.md")).read())
+        self.assertIn("makeitso init", open(os.path.join(repo, "ops", "LOG.md")).read())
         self.assertIn("not git-ignored", out)
 
     def test_second_run_keeps_every_file(self):
@@ -3303,7 +3303,7 @@ class DispatchDryRun(TempDir):
         self.assertIn("--create", out)
         self.assertIn("start check: ok", out)
         self.assertIn("/usr/local/bin/muse", out)
-        self.assertIn("jstack lock acquire", out)
+        self.assertIn("makeitso lock acquire", out)
         self.assertEqual(open(plan).read(), before)
         self.assertEqual(git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
 
@@ -3312,7 +3312,7 @@ class DispatchDryRun(TempDir):
         code, out = self.dispatch(plan, repo, "--dry-run", "--json")
         self.assertEqual(code, 0, out)
         row = json.loads(out)["tasks"][0]
-        argv = row["start"][1:]  # drop the "jstack" program name
+        argv = row["start"][1:]  # drop the "makeitso" program name
         argv[argv.index("--plan") + 1] = plan
         self.assertEqual(run_cli("--repo", repo, *argv)[0], 0)
         _, g = jc.load_plan(plan)

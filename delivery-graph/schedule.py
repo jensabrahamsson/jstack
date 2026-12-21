@@ -1,6 +1,6 @@
 """Quality scheduling: the next required action per task (planning only).
 
-`jstack quality next` derives, from the quality policy, the plan graph and
+`makeitso quality next` derives, from the quality policy, the plan graph and
 the recorded evidence, what each task needs next. It reuses
 ``quality.evaluate_checks`` and the bounded-repair guards; it never runs a
 command, starts an agent or writes the plan. Callers pass the CLI's own
@@ -25,7 +25,7 @@ NEXT_STATUS = {"in_progress": "review", "review": "integrated"}
 
 
 def _cmd(plan, *argv, repo=None):
-    full = ["jstack", "--plan", plan]
+    full = ["makeitso", "--plan", plan]
     if repo:
         full.extend(["--repo", repo])
     full.extend(str(a) for a in argv)

@@ -8,17 +8,17 @@ import { fileURLToPath } from 'node:url';
  */
 export const PREVIEW = true;
 
-export const SITE_NAME = 'J-stack';
-export const SITE_URL = 'https://j-stack.vercel.app';
+export const SITE_NAME = 'Makeitso';
+export const SITE_URL = 'https://makeitso.se';
 export const GITHUB_URL = 'https://github.com/jensabrahamsson/jstack';
-export const TITLE = 'J-stack – delegate multi-day work to coding agents';
+export const TITLE = 'Makeitso – delegate multi-day work to coding agents';
 export const DESCRIPTION =
-  'J-stack is a set of agent skills and a Python CLI for delegating multi-day work to coding agents, with a read-only Cockpit dashboard. Not the JDK jstack tool.';
+  'Makeitso is a set of agent skills and a Python CLI for delegating multi-day work to coding agents, with a read-only Cockpit dashboard.';
 export const OG_IMAGE = '/media/og.png'; // 1200x630, rendered from scripts/og.html
 
 // Fallback used only if the repo source is not reachable at build time.
 // Keep in sync with CORE_VERSION in delivery-graph/jstack_cli.py.
-const FALLBACK_VERSION = '2.0.0';
+const FALLBACK_VERSION = '2.1.0';
 
 function readVersion(): string {
   try {

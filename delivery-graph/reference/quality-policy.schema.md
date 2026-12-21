@@ -1,7 +1,7 @@
 # Project quality policy schema (v1)
 
 Opt-in file: `.jstack/quality.json` at the repository root. No file means
-the project never opted in and jstack behaves exactly as before. A
+the project never opted in and makeitso behaves exactly as before. A
 complete example lives at `delivery-graph/examples/md-table/.jstack/quality.json`.
 
 ## Resolution and precedence
@@ -245,7 +245,7 @@ is stale and rejected. Advisory failures are reported, never blocking.
 
 ## CI gate and trust boundary
 
-`jstack quality gate --ci --base BASE --evidence-dir DIR [--json]
+`makeitso quality gate --ci --base BASE --evidence-dir DIR [--json]
 [--require-policy]` exits 1 with machine-readable blockers when
 mandatory checks are unmet and 2 on a usage error (no `--base`,
 `--candidate` not HEAD, a dirty work tree including untracked files,
@@ -258,7 +258,7 @@ rename, unquoted paths; checks are selected from changed paths, never
 from plan tasks), commands it reruns itself, and review results in `DIR`
 that bind reviewed SHA == HEAD, base SHA, base policy hash, skill,
 runner, run id and the hashes of the policy `sources` files (write them
-with `jstack quality bind-evidence`). Everything recorded in the change's
+with `makeitso quality bind-evidence`). Everything recorded in the change's
 plan is ignored; a plan-only review is reported "untrusted
 (plan-recorded)". Head-policy weakening versus the base (checks,
 authorization, `required`, `sources`, `protected_paths`) is a blocker.
@@ -270,7 +270,7 @@ protected ones. Locally, review evidence is attestation-level (a builder
 can register its own reviewer run). See
 `quality-checks-design.md` for the trust boundary and the required
 repository settings (required status check, CODEOWNERS on
-`.jstack/quality.json` and workflows, jstack and policy run from the
+`.jstack/quality.json` and workflows, makeitso and policy run from the
 protected base, trusted evidence job, no secrets to untrusted jobs).
 
 Known limit of the rerun's bytecode protection: it recognises `python`
@@ -304,7 +304,7 @@ canonical JSON context. Version 1 binds these fields.
 Example for a check requiring AC1 on both tasks.
 
 ```sh
-jstack run-verification --candidate --candidate-worktree ../combined --check-id suite --tasks T1,T2 --covers T1=AC1,T2=AC1
+makeitso run-verification --candidate --candidate-worktree ../combined --check-id suite --tasks T1,T2 --covers T1=AC1,T2=AC1
 ```
 
 All required check criteria must be present. Extra criteria must belong
@@ -394,7 +394,7 @@ job uses base task IDs and the protected policy. Changing or removing a base
 rule requires separate policy review. Pair `--rerun-only` with `--no-rerun`
 to separate command execution from the evidence job.
 
-**Trust limit.** The publisher authenticates human decisions. jstack
+**Trust limit.** The publisher authenticates human decisions. makeitso
 validates the handoff and artifact hashes. A user who controls the store,
 environment or publisher can substitute a report. A saved report alone
 cannot establish current human authority. Never grant the change author

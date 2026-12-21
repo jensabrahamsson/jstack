@@ -50,7 +50,7 @@ Stay sequential when:
   larger one, and split any task that changes both code and production
   data: land the code first, then run the data as its own task, which
   starts with the real-data dry run (delegated-autonomy §3). A task that
-  touches production data says so in its title or brief. `jstack validate`
+  touches production data says so in its title or brief. `makeitso validate`
   warns above `limits.max_acceptance_criteria` (default 5).
 - Put enabling refactors first, as their own tasks.
 - A wide mechanical change that can't land green in slices goes expand,
@@ -97,7 +97,7 @@ The **frontier** is every `ready` task. Recompute it after each status
 change. A blocker is satisfied when its work is merged into the revision
 the dependent task starts from, not when its branch looks finished.
 
-### Machine-checkable graph: the `jstack` CLI
+### Machine-checkable graph: the `makeitso` CLI
 
 Do not track the rules in this section by hand when a plan carries a
 graph. The plan file holds one fenced ` ```jstack-graph ` JSON block
@@ -108,59 +108,59 @@ the single source of truth. The human task table is generated from it
 between `jstack:status` markers and is never hand-edited. Tool:
 `jstack_cli.py` in this skill (Python 3.10+, standard library only),
 run as `python3 <skill>/jstack_cli.py [--plan PLAN.md] [--repo PATH] <command>`
-or via the `jstack` entry script next to it (`--plan` defaults to
+or via the `makeitso` entry script next to it (`--plan` defaults to
 `PLAN.md`; `--repo` defaults to the git repo containing the plan).
 Tests: `python3 -m unittest discover -s <skill>/tests` (or `./run_tests.sh`
 from the repo root).
 
-In the examples below, `jstack` means the entry script `delivery-graph/jstack` in the jstack clone (or `~/.claude/skills/delivery-graph/jstack` when linked). A bare `jstack` on `PATH` can be the JDK's unrelated Java tool.
+In the examples below, `makeitso` means the entry script `delivery-graph/makeitso` in the makeitso clone (or `~/.claude/skills/delivery-graph/makeitso` when linked).
 
 | Command | What it enforces |
 |---|---|
-| `jstack init [--log F] [--requirements F] [--title T] [--until ISO] [--delivery-boundary TEXT] [--add-graph] [--heartbeat EVERY [--agent A] [--caffeinate]] [--dry-run]` | One-step setup from the delegated-autonomy templates (they must sit next to this skill): `--plan` from `templates/PLAN.md` with an empty graph (the template's example tasks removed), the generated view and, with `--until`, the mandate window line and a graph `mandate` object (`until`, optional `delivery_boundary`, `advance_allowed: false`); the log (default `LOG.md` next to the plan) with a first `jstack init` line; `REQUIREMENTS.md` (default at the repo root). An existing file is never overwritten: it is kept and reported. An existing plan without a graph refuses unless `--add-graph`, which appends an empty graph section. Refuses `--heartbeat` or `--delivery-boundary` without `--until` and an `--until` without a timezone, before writing anything. Warns when the plan or log is not git-ignored. `--heartbeat` then runs `heartbeat install` with the same plan, log and `--until`; `--dry-run` writes nothing |
-| `jstack version [--json]` | Print the core version and every host surface with its owner module and version (the README table). `--json` emits the machine-readable capabilities. Loads no plan, writes nothing. `jstack --version` prints the core version only |
-| `jstack validate` |
-| `jstack ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
-| `jstack check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), files changed from the recorded `base_sha` to `tip_sha` (or the branch head) outside `scope` plus `artifacts` (same prefix and glob rules as scope overlap; a diff that cannot be read is reported as `unknown`, never invented, and tasks already `integrated`/`verified`/`done` only get a warning), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (below), and restart warnings for that task (including worktree presence). Exits 1 when files outside scope and artifacts changed before integration, when such a task is not proven merged into its target, when no git repository is available, or when a `done` task has no landed record. Earlier statuses need no merge proof |
-| `jstack status [--write]` | Validates the graph, prints the generated status view (including `MANDATE EXPIRED` when the mandate end has passed, named separately from any heartbeat expiry) and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |
-| `jstack start T3 --branch B --base SHA --worktree PATH [--create\|--adopt]` | Only from `ready`. Validates the graph, checks the worktree is not used by another active task and has no live run in the T1 registry, records where the task runs (base must be a full 40-hex SHA that exists and contains every landed blocker), then moves it to `in_progress` with the start guard (which also refuses a task whose `artifacts` overlap an in-flight task's scope or artifacts, before any branch, worktree or plan write). Without `--create`, the worktree must already be a registered worktree of the repo holding branch `B` at exactly `SHA` (a dirty worktree only warns). With `--create`, `start` runs `git worktree add -b B -- PATH SHA` under the plan lock (refusing an existing path or branch first), writes the plan only after the creation succeeds, and rolls the creation back if the plan write fails: rollback only ever removes a path this call created (never a pre-existing path, never by recursive deletion), and any remainder is reported with a non-zero exit. The plan records the resolved absolute worktree path. Ref-ambiguous branch names (`refs/...`, `heads/...`, `tags/...`, `remotes/...`, `HEAD`) are refused, and a run-registry read failure warns instead of failing silently. Writes nothing on any refusal. With `--adopt`, for a branch already built before the task was started in the graph (a builder or reviewer began first), the worktree must hold branch `B` and its head may be ahead of `SHA`: `SHA` must be an ancestor of the head and every file changed from `SHA` to the head must lie within `scope` plus `artifacts` (a diff that cannot be read refuses); the head is recorded as `tip_sha`, the task moves to `in_progress`, and `transition` takes it to `review`. `--adopt` and `--create` are exclusive. Without either flag, a branch whose head is past `SHA` is refused with a hint to pass `--adopt` |
-| `jstack dispatch --dry-run --vendor V --binary ABS [--profile build] [--allow-commit] [--model M] [--test-command C ...] [--task T ...] [--base SHA] [--worktree-root DIR] [--brief-dir DIR] [--json]` | Plans the next starts without making them. For each ready task (or the named ones; an unknown or unready `--task` refuses) it prints the `start --create` command (branch `<id>-<first three title words>`, worktree under `--worktree-root`, default `<repo>-wt` next to the repo, base defaulting to the head of the delivery branch), whether `start` would accept it now (the same `start_errors` the real command runs, so an overlap or a missing blocker landing shows as `start would refuse`), the compiled agent argv rooted in that worktree (as `agent argv`, refusals shown per task; the prompt names `<brief-dir>/<TASK>.md`, else a placeholder), and the machine-lock `acquire`/`release` lines for heavy gates. Ready tasks whose scopes overlap each other are listed as `serialize: A and B`. Without `--dry-run` it refuses: it never starts an agent, creates a worktree or writes the plan |
-| `jstack transition T3 <status>` | Moves a task to a new status (alongside `start` for `ready -> in_progress`). Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
-| `jstack render [--write]` | Print or write the generated status view |
-| `jstack record-review T3 --sha S --verdict pass\|fail --reviewer R` | Record review evidence (full 40-hex SHA) without editing the JSON block by hand. Each `fail` adds one to the task's `review_rounds` |
-| `jstack record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a hand-written (attested) verification record at an exact revision: the caller's claim, marked `attested: true` / `kind: attested` and shown as attested in `render`/`status` and the cockpit. For external systems the CLI cannot run itself |
-| `jstack run-verification --candidate [--candidate-worktree PATH] --check-id ID [--tasks T1,T2] [--covers T1=AC1,T2=AC1] [--again]` | Verify a shared candidate once and record a cv-N for the selected tasks |
-| `jstack run-verification T3 --candidate-worktree PATH --criteria AC1 --check-id ID` | Record a single task check at the combined SHA |
-| `jstack run-verification T3 --criteria AC1,AC2 [--check-id ID] [--timeout SECONDS] [--lock-timeout SECONDS] [--lock-dir DIR] [--env KEY=VALUE ...] [--environment E] -- CMD ARG...` | Run CMD itself (an argv list after `--`, never a shell string) in the task's recorded worktree behind the machine lock (T4) and the plan lock, with a finite command timeout and a cleaned environment (only `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ` and explicit `--env` values reach the command; parent secrets never do). The CLI writes the record itself: `result` is `pass` only at exit code 0 (a failed or timed-out run records `fail` and exits 1), `revision` is the worktree `HEAD` at run time, plus `exit_code`, `started_at`/`ended_at`, `output_sha256` of the full combined output, its byte count and a short scrubbed `output_tail` (explicit `--env` values are replaced with `***`; note the command's own output may still contain secrets it read itself, so keep the tail short and treat it as untrusted). Command arguments are stored verbatim in the record (`command` and `argv`), so never pass a secret as a command argument; pass secrets through `--env` instead, whose values are not stored. HEAD and cleanliness are re-checked after the run: if the worktree changed during the run (HEAD moved or the tree became dirty) the record is `fail`, never `pass`. Refuses before writing anything (and before running) on a missing/dirty/non-worktree worktree, an unexecutable command, bad timeouts, or when the machine lock is held (`--lock-timeout` waits first), so two heavy verifications never run at once. Prefer this over `record-verification` whenever the CLI can run the check. With `--check-id ID` it runs exactly the quality policy's argv for that check (omit the argv after `--`; a different argv is refused) and stamps the check id, the policy hash/version and the source hashes, which is the evidence a mandatory command check requires |
-| `jstack quality policy [--policy F \| --policy-base SHA] [--require-policy] [--json]` | Show the resolved project quality policy from `.jstack/quality.json` (v1 schema: `reference/quality-policy.schema.md`), its hash, source and errors. Absent means the project never opted in and every quality rule is a no-op; `--require-policy` (or graph `quality.require_policy`) makes absence a distinct blocker. Read-only |
-| `jstack quality preflight [--task T] [--available-skill S@V ...] [--answer Q=TEXT ...] [--interactive] [--json]` | Read-only preview before first dispatch: understood goal, applicable requirements/decisions, authorized vs blocked work, mandatory/advisory checks and when they run, missing inputs/reviewers, and open questions with recommendations. Required questions block only their dependent tasks; optional ones never stall work and non-interactive/CI runs never wait for input. Answers bind to task/run with a context hash and are not re-asked on resume unless inputs change. Writes nothing (except bound `--answer`/`--interactive` answers) and starts no agents |
-| `jstack quality answer Q1 --text T [--task T3]` | Record a binding preflight answer in the graph (`answered`, text, context hash, timestamp) under the plan lock. A conversational answer cannot override a mandatory policy rule |
-| `jstack quality add-run-check T3 --id ID --kind command\|review [--mandatory] [--stage task\|candidate] --criteria AC1 [--command 'argv ...' \| --skill name@version]` | Add a run-scoped quality check to the plan only. Never writes the policy file and never silently persists a preference as project policy. With `--propose-policy` the check goes to `.jstack/quality.proposed.json` as a pending proposal instead (preflight lists it; it has no effect until an operator edits the policy) |
-| `jstack quality record-review T3 --result-file F` | Record a structured review result (check_id, verdict, status, reviewed SHA, skill `name@version`, reviewer/runner, run id, criteria, findings with severity `blocker`/`major`/`minor`/`advisory`/`info`) as completed-review evidence, stamped with the policy hash/version. The run id must be a `reviewer` run of the same task, finished with exit 0, registered with `--skill name@version` and `--head` equal to the reviewed SHA, and not already backing a review; gated transitions re-check this. Malformed files record nothing; `fail` increments `review_rounds`; a declared/loaded/attempted skill is not a pass — only this completed result counts. Invoke the reviewer through the existing agent profiles |
-| `jstack quality next --wave --json` | Read `start_wave` for compatible starts, `deferred` for conflicts and `checks` for unique commands |
-| `jstack quality advance [--max-steps N] [--run-checks]` | Locally move eligible blocked tasks to ready. Only opt into mandatory command execution in a trusted checkout. Never starts agents |
-| `jstack quality next [--task T] [--json]` | Read-only scheduling: per task, the next required action derived from the policy, the graph and the evidence (`delivery-graph/schedule.py`). Kinds: `run_check` (exact `run-verification --check-id` line), `run_review` (register the reviewer run with `--skill name@version --head SHA`, run it through an agent profile, then `quality record-review`), `repair` (failed check or blocking findings; carries the remaining repair budget), `escalate` (repair budget or review rounds exhausted, or invalid policy: operator), `answer_question` (blocked on a decision, not a code defect), `candidate_verification`, `start`, `transition` (everything satisfied; the move), `wait` (a builder or another task is working). Independent tasks are listed side by side (`parallel`), a task blocked on a decision never blocks others (`operator` lists tasks needing the human). Never executes, starts an agent or writes the plan. Exit 0 nothing required, 1 actions remain, 2 error |
-| `jstack quality gate [--ci] [--base SHA] [--evidence-dir DIR] [--task T] [--candidate SHA] [--policy-base SHA] [--require-policy] [--rerun-commands] [--json]` | Gate: exit 1 with machine-readable blockers when mandatory checks lack valid bound evidence. `--ci` (implied by `$CI` alone; `--no-rerun` / `--rerun-only` split the evidence job from the job that runs the change code) needs `--base`, trusts only the base policy, the real BASE..HEAD diff, commands it reruns itself and review evidence from `--evidence-dir` (outside the work tree; exit 2 otherwise); plan-recorded evidence is ignored. Non-CI mode keeps the plan-based flow and `--rerun-commands`. Works for changes made outside jstack. `jstack quality bind-evidence` writes a reviewer result bound to base/HEAD/policy/sources into the evidence dir. CI refuses a dirty work tree and, in the combined mode, a writable evidence dir (exit 2). Advisory failures are listed, not blocking |
-| `jstack record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
-| `jstack set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
-| `jstack heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. Install refuses (writing nothing, `--dry-run` included) when `--until` is past the graph mandate's end or the mandate object is invalid; the refusal names heartbeat end and mandate end separately. See delegated-autonomy, Heartbeats |
-| `jstack session start [--pid N] [--ttl SECONDS]`, `session stop`, `session status` | Coordinator session lock that heartbeat ticks respect. `start` takes or refreshes it (`--pid` ties it to the coordinator process, `--ttl` defaults to twice the heartbeat interval); `stop` releases it; `status` says whether a session is active (exit 1 when none) |
-| `jstack run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
-| `jstack msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
-| `jstack agent argv\|profiles` | Agent profiles (below): compile one profile+vendor pair to its exact argv, or refuse it with exit 1. Writes nothing, never touches the plan, starts no agent |
-| `jstack cockpit [--port 7654] [--runs-dir DIR] [--poll-seconds N]` | Foreground read-only loopback cockpit for this one project (below), until stopped. Binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and never writes the plan. Its state record `~/.local/share/jstack/cockpit.json` (pid, port, mode) lets `--open` and `--stop` find it. `--poll-seconds` sets the browser refresh interval (default 120; 300 for occasional monitoring) |
-| `jstack cockpit --open [--poll-seconds N]` | Single action (below): reuse a verified running cockpit for this project, or start a detached loopback server, open the browser once it responds, print the URL and exit. Serves this project's plan only. Registers nothing, starts no agent, writes no plan. Besides `cockpit.json`, writes `cockpit.lock` and `cockpit-server.log` in the same state directory |
-| `jstack cockpit --all --open` | The same single action for the machine-wide overview of every project in the registry ("Show all projects"). When port 7654 is taken by any other service, including a project cockpit, the OS picks a free port |
-| `jstack cockpit --stop` | Stop cockpit servers recorded in `~/.local/share/jstack/cockpit.json` (only identity-proven pids are signalled) and exit |
-| `jstack cockpit --all [--registry FILE] [--port 7654]` | Machine-wide cockpit: one server on the one port for every project in the registry — air-traffic-control overview at `/` (worst lamp per project), one cockpit per project at `/p/<registry-id>/` with a project switcher, shared account quota fetched once, git serialised across projects. `--html FILE` with `--all` exports the overview page. `--registry FILE` alone also enters machine-wide mode (it implies `--all`) |
-| `jstack project register [PLAN] [--name NAME] [--registry FILE]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
-| `jstack project list [--json]` | List registered projects; broken entries are flagged and counted, never fatal |
-| `jstack project unregister ID` | Remove one project by registry id (writes the registry file only; unknown id exits 1) |
-| `jstack lock acquire [--project NAME] (--run-id ID \| --pid N) [--pid-start TEXT] [--label TEXT] [--timeout SECONDS]` | Take the machine-wide heavy-work lock (below): one heavy job per machine, not per repo. Needs a run id or a pid so it can be released later. Waits up to `--timeout` (finite seconds only), then refuses with exit 1 naming the holder |
-| `jstack lock show [--json]` | Show the current lock holder and its honest liveness (`live`/`dead`/`unknown`/`corrupt`); read-only, creates nothing |
-| `jstack lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; for a pid-only holder the recorded start time must match: given with `--pid-start`, or, when omitted, probed from the live `--pid` (so a holder that let acquire probe its start can release by pid alone while alive). A dead or reused pid, or a wrong identity, exits 1 with a hint and removes nothing. The lock directory defaults to `~/.local/share/jstack`; `JSTACK_LOCK_DIR` (or `--lock-dir`) points every party, including sandboxed builders that cannot write under `~/.local`, at one shared writable directory |
-| `jstack cockpit --html FILE` | Static snapshot: one self-contained HTML file, written atomically, then exit. No port, no polling, no state record. `--all --html FILE` exports the overview |
-| `jstack mcp [--role R]` | Read-only MCP server over stdio (below): hand-written JSON-RPC 2.0, standard library only, no network transport. Exposes only the read tools, at every role; the heartbeat never uses it |
+| `makeitso init [--log F] [--requirements F] [--title T] [--until ISO] [--delivery-boundary TEXT] [--add-graph] [--heartbeat EVERY [--agent A] [--caffeinate]] [--dry-run]` | One-step setup from the delegated-autonomy templates (they must sit next to this skill): `--plan` from `templates/PLAN.md` with an empty graph (the template's example tasks removed), the generated view and, with `--until`, the mandate window line and a graph `mandate` object (`until`, optional `delivery_boundary`, `advance_allowed: false`); the log (default `LOG.md` next to the plan) with a first `makeitso init` line; `REQUIREMENTS.md` (default at the repo root). An existing file is never overwritten: it is kept and reported. An existing plan without a graph refuses unless `--add-graph`, which appends an empty graph section. Refuses `--heartbeat` or `--delivery-boundary` without `--until` and an `--until` without a timezone, before writing anything. Warns when the plan or log is not git-ignored. `--heartbeat` then runs `heartbeat install` with the same plan, log and `--until`; `--dry-run` writes nothing |
+| `makeitso version [--json]` | Print the core version and every host surface with its owner module and version (the README table). `--json` emits the machine-readable capabilities. Loads no plan, writes nothing. `makeitso --version` prints the core version only |
+| `makeitso validate` |
+| `makeitso ready` | The frontier: tasks in `blocked`/`ready` whose blockers are `integrated`/`verified`/`done` and whose questions are answered |
+| `makeitso check T3` | Validates the graph and checks one task against git: stale review (reviewed SHA vs current branch head), files changed from the recorded `base_sha` to `tip_sha` (or the branch head) outside `scope` plus `artifacts` (same prefix and glob rules as scope overlap; a diff that cannot be read is reported as `unknown`, never invented, and tasks already `integrated`/`verified`/`done` only get a warning), merged-ness for `integrated`/`verified`/`done` tasks by the merged-branch rules (below), and restart warnings for that task (including worktree presence). Exits 1 when files outside scope and artifacts changed before integration, when such a task is not proven merged into its target, when no git repository is available, or when a `done` task has no landed record. Earlier statuses need no merge proof |
+| `makeitso status [--write]` | Validates the graph, prints the generated status view (including `MANDATE EXPIRED` when the mandate end has passed, named separately from any heartbeat expiry) and runs restart checks for every task (below). Warns when a task has `review_rounds` >= `limits.max_review_rounds` (default 4): split it or re-examine its design instead of running more fix rounds. `--write` re-renders the view into the plan |
+| `makeitso start T3 --branch B --base SHA --worktree PATH [--create\|--adopt]` | Only from `ready`. Validates the graph, checks the worktree is not used by another active task and has no live run in the T1 registry, records where the task runs (base must be a full 40-hex SHA that exists and contains every landed blocker), then moves it to `in_progress` with the start guard (which also refuses a task whose `artifacts` overlap an in-flight task's scope or artifacts, before any branch, worktree or plan write). Without `--create`, the worktree must already be a registered worktree of the repo holding branch `B` at exactly `SHA` (a dirty worktree only warns). With `--create`, `start` runs `git worktree add -b B -- PATH SHA` under the plan lock (refusing an existing path or branch first), writes the plan only after the creation succeeds, and rolls the creation back if the plan write fails: rollback only ever removes a path this call created (never a pre-existing path, never by recursive deletion), and any remainder is reported with a non-zero exit. The plan records the resolved absolute worktree path. Ref-ambiguous branch names (`refs/...`, `heads/...`, `tags/...`, `remotes/...`, `HEAD`) are refused, and a run-registry read failure warns instead of failing silently. Writes nothing on any refusal. With `--adopt`, for a branch already built before the task was started in the graph (a builder or reviewer began first), the worktree must hold branch `B` and its head may be ahead of `SHA`: `SHA` must be an ancestor of the head and every file changed from `SHA` to the head must lie within `scope` plus `artifacts` (a diff that cannot be read refuses); the head is recorded as `tip_sha`, the task moves to `in_progress`, and `transition` takes it to `review`. `--adopt` and `--create` are exclusive. Without either flag, a branch whose head is past `SHA` is refused with a hint to pass `--adopt` |
+| `makeitso dispatch --dry-run --vendor V --binary ABS [--profile build] [--allow-commit] [--model M] [--test-command C ...] [--task T ...] [--base SHA] [--worktree-root DIR] [--brief-dir DIR] [--json]` | Plans the next starts without making them. For each ready task (or the named ones; an unknown or unready `--task` refuses) it prints the `start --create` command (branch `<id>-<first three title words>`, worktree under `--worktree-root`, default `<repo>-wt` next to the repo, base defaulting to the head of the delivery branch), whether `start` would accept it now (the same `start_errors` the real command runs, so an overlap or a missing blocker landing shows as `start would refuse`), the compiled agent argv rooted in that worktree (as `agent argv`, refusals shown per task; the prompt names `<brief-dir>/<TASK>.md`, else a placeholder), and the machine-lock `acquire`/`release` lines for heavy gates. Ready tasks whose scopes overlap each other are listed as `serialize: A and B`. Without `--dry-run` it refuses: it never starts an agent, creates a worktree or writes the plan |
+| `makeitso transition T3 <status>` | Moves a task to a new status (alongside `start` for `ready -> in_progress`). Refuses illegal moves and moves whose evidence does not hold (below); writes the block and the generated view back |
+| `makeitso render [--write]` | Print or write the generated status view |
+| `makeitso record-review T3 --sha S --verdict pass\|fail --reviewer R` | Record review evidence (full 40-hex SHA) without editing the JSON block by hand. Each `fail` adds one to the task's `review_rounds` |
+| `makeitso record-verification T3 --command C --result pass\|fail --revision S --environment E --criteria AC1,AC2` | Append a hand-written (attested) verification record at an exact revision: the caller's claim, marked `attested: true` / `kind: attested` and shown as attested in `render`/`status` and the cockpit. For external systems the CLI cannot run itself |
+| `makeitso run-verification --candidate [--candidate-worktree PATH] --check-id ID [--tasks T1,T2] [--covers T1=AC1,T2=AC1] [--again]` | Verify a shared candidate once and record a cv-N for the selected tasks |
+| `makeitso run-verification T3 --candidate-worktree PATH --criteria AC1 --check-id ID` | Record a single task check at the combined SHA |
+| `makeitso run-verification T3 --criteria AC1,AC2 [--check-id ID] [--timeout SECONDS] [--lock-timeout SECONDS] [--lock-dir DIR] [--env KEY=VALUE ...] [--environment E] -- CMD ARG...` | Run CMD itself (an argv list after `--`, never a shell string) in the task's recorded worktree behind the machine lock (T4) and the plan lock, with a finite command timeout and a cleaned environment (only `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ` and explicit `--env` values reach the command; parent secrets never do). The CLI writes the record itself: `result` is `pass` only at exit code 0 (a failed or timed-out run records `fail` and exits 1), `revision` is the worktree `HEAD` at run time, plus `exit_code`, `started_at`/`ended_at`, `output_sha256` of the full combined output, its byte count and a short scrubbed `output_tail` (explicit `--env` values are replaced with `***`; note the command's own output may still contain secrets it read itself, so keep the tail short and treat it as untrusted). Command arguments are stored verbatim in the record (`command` and `argv`), so never pass a secret as a command argument; pass secrets through `--env` instead, whose values are not stored. HEAD and cleanliness are re-checked after the run: if the worktree changed during the run (HEAD moved or the tree became dirty) the record is `fail`, never `pass`. Refuses before writing anything (and before running) on a missing/dirty/non-worktree worktree, an unexecutable command, bad timeouts, or when the machine lock is held (`--lock-timeout` waits first), so two heavy verifications never run at once. Prefer this over `record-verification` whenever the CLI can run the check. With `--check-id ID` it runs exactly the quality policy's argv for that check (omit the argv after `--`; a different argv is refused) and stamps the check id, the policy hash/version and the source hashes, which is the evidence a mandatory command check requires |
+| `makeitso quality policy [--policy F \| --policy-base SHA] [--require-policy] [--json]` | Show the resolved project quality policy from `.jstack/quality.json` (v1 schema: `reference/quality-policy.schema.md`), its hash, source and errors. Absent means the project never opted in and every quality rule is a no-op; `--require-policy` (or graph `quality.require_policy`) makes absence a distinct blocker. Read-only |
+| `makeitso quality preflight [--task T] [--available-skill S@V ...] [--answer Q=TEXT ...] [--interactive] [--json]` | Read-only preview before first dispatch: understood goal, applicable requirements/decisions, authorized vs blocked work, mandatory/advisory checks and when they run, missing inputs/reviewers, and open questions with recommendations. Required questions block only their dependent tasks; optional ones never stall work and non-interactive/CI runs never wait for input. Answers bind to task/run with a context hash and are not re-asked on resume unless inputs change. Writes nothing (except bound `--answer`/`--interactive` answers) and starts no agents |
+| `makeitso quality answer Q1 --text T [--task T3]` | Record a binding preflight answer in the graph (`answered`, text, context hash, timestamp) under the plan lock. A conversational answer cannot override a mandatory policy rule |
+| `makeitso quality add-run-check T3 --id ID --kind command\|review [--mandatory] [--stage task\|candidate] --criteria AC1 [--command 'argv ...' \| --skill name@version]` | Add a run-scoped quality check to the plan only. Never writes the policy file and never silently persists a preference as project policy. With `--propose-policy` the check goes to `.jstack/quality.proposed.json` as a pending proposal instead (preflight lists it; it has no effect until an operator edits the policy) |
+| `makeitso quality record-review T3 --result-file F` | Record a structured review result (check_id, verdict, status, reviewed SHA, skill `name@version`, reviewer/runner, run id, criteria, findings with severity `blocker`/`major`/`minor`/`advisory`/`info`) as completed-review evidence, stamped with the policy hash/version. The run id must be a `reviewer` run of the same task, finished with exit 0, registered with `--skill name@version` and `--head` equal to the reviewed SHA, and not already backing a review; gated transitions re-check this. Malformed files record nothing; `fail` increments `review_rounds`; a declared/loaded/attempted skill is not a pass — only this completed result counts. Invoke the reviewer through the existing agent profiles |
+| `makeitso quality next --wave --json` | Read `start_wave` for compatible starts, `deferred` for conflicts and `checks` for unique commands |
+| `makeitso quality advance [--max-steps N] [--run-checks]` | Locally move eligible blocked tasks to ready. Only opt into mandatory command execution in a trusted checkout. Never starts agents |
+| `makeitso quality next [--task T] [--json]` | Read-only scheduling: per task, the next required action derived from the policy, the graph and the evidence (`delivery-graph/schedule.py`). Kinds: `run_check` (exact `run-verification --check-id` line), `run_review` (register the reviewer run with `--skill name@version --head SHA`, run it through an agent profile, then `quality record-review`), `repair` (failed check or blocking findings; carries the remaining repair budget), `escalate` (repair budget or review rounds exhausted, or invalid policy: operator), `answer_question` (blocked on a decision, not a code defect), `candidate_verification`, `start`, `transition` (everything satisfied; the move), `wait` (a builder or another task is working). Independent tasks are listed side by side (`parallel`), a task blocked on a decision never blocks others (`operator` lists tasks needing the human). Never executes, starts an agent or writes the plan. Exit 0 nothing required, 1 actions remain, 2 error |
+| `makeitso quality gate [--ci] [--base SHA] [--evidence-dir DIR] [--task T] [--candidate SHA] [--policy-base SHA] [--require-policy] [--rerun-commands] [--json]` | Gate: exit 1 with machine-readable blockers when mandatory checks lack valid bound evidence. `--ci` (implied by `$CI` alone; `--no-rerun` / `--rerun-only` split the evidence job from the job that runs the change code) needs `--base`, trusts only the base policy, the real BASE..HEAD diff, commands it reruns itself and review evidence from `--evidence-dir` (outside the work tree; exit 2 otherwise); plan-recorded evidence is ignored. Non-CI mode keeps the plan-based flow and `--rerun-commands`. Works for changes made outside makeitso. `makeitso quality bind-evidence` writes a reviewer result bound to base/HEAD/policy/sources into the evidence dir. CI refuses a dirty work tree and, in the combined mode, a writable evidence dir (exit 2). Advisory failures are listed, not blocking |
+| `makeitso record-attempt T3 --failure-signature F --diagnosis D --result pass\|fail [--started-at T --ended-at T]` | Append a repair attempt (ISO timestamps feed `repair.max_seconds`) |
+| `makeitso set-tip T3 --sha S` | Record the branch tip SHA (full 40-hex) |
+| `makeitso heartbeat install\|status\|uninstall\|run` | Durable OS-scheduler heartbeat (launchd/systemd); ticks observe and record only. `install` takes `--every`, `--until`, optional `--plan`, `--agent claude\|codex\|agy`, `--log`, `--caffeinate`, `--allow-unenforced-sandbox`, `--dry-run`; `run` is called by the wrapper. Install refuses (writing nothing, `--dry-run` included) when `--until` is past the graph mandate's end or the mandate object is invalid; the refusal names heartbeat end and mandate end separately. See delegated-autonomy, Heartbeats |
+| `makeitso session start [--pid N] [--ttl SECONDS]`, `session stop`, `session status` | Coordinator session lock that heartbeat ticks respect. `start` takes or refreshes it (`--pid` ties it to the coordinator process, `--ttl` defaults to twice the heartbeat interval); `stop` releases it; `status` says whether a session is active (exit 1 when none) |
+| `makeitso run register\|bind\|touch\|finish\|list\|show\|attribution` | Run registry (below): one claim record per agent run in the shared git directory. Never writes the plan, and a registry claim is never proof for a transition |
+| `makeitso msg send\|list\|show\|ack` | Message queue (below): one JSON file per message in the shared git directory, sender identified by a registered run. Carries messages, never authority; never writes the plan |
+| `makeitso agent argv\|profiles` | Agent profiles (below): compile one profile+vendor pair to its exact argv, or refuse it with exit 1. Writes nothing, never touches the plan, starts no agent |
+| `makeitso cockpit [--port 7654] [--runs-dir DIR] [--poll-seconds N]` | Foreground read-only loopback cockpit for this one project (below), until stopped. Binds `127.0.0.1` only, `GET`/`HEAD` only, three paths (`/`, `/api/snapshot.json`, `/healthz`). Never takes the plan lock and never writes the plan. Its state record `~/.local/share/jstack/cockpit.json` (pid, port, mode) lets `--open` and `--stop` find it. `--poll-seconds` sets the browser refresh interval (default 120; 300 for occasional monitoring) |
+| `makeitso cockpit --open [--poll-seconds N]` | Single action (below): reuse a verified running cockpit for this project, or start a detached loopback server, open the browser once it responds, print the URL and exit. Serves this project's plan only. Registers nothing, starts no agent, writes no plan. Besides `cockpit.json`, writes `cockpit.lock` and `cockpit-server.log` in the same state directory |
+| `makeitso cockpit --all --open` | The same single action for the machine-wide overview of every project in the registry ("Show all projects"). When port 7654 is taken by any other service, including a project cockpit, the OS picks a free port |
+| `makeitso cockpit --stop` | Stop cockpit servers recorded in `~/.local/share/jstack/cockpit.json` (only identity-proven pids are signalled) and exit |
+| `makeitso cockpit --all [--registry FILE] [--port 7654]` | Machine-wide cockpit: one server on the one port for every project in the registry — air-traffic-control overview at `/` (worst lamp per project), one cockpit per project at `/p/<registry-id>/` with a project switcher, shared account quota fetched once, git serialised across projects. `--html FILE` with `--all` exports the overview page. `--registry FILE` alone also enters machine-wide mode (it implies `--all`) |
+| `makeitso project register [PLAN] [--name NAME] [--registry FILE]` | Register a project plan in the machine registry `~/.local/share/jstack/projects.json` (the registry file is the only file written; invalid plan paths are refused with exit 1 and no write) |
+| `makeitso project list [--json]` | List registered projects; broken entries are flagged and counted, never fatal |
+| `makeitso project unregister ID` | Remove one project by registry id (writes the registry file only; unknown id exits 1) |
+| `makeitso lock acquire [--project NAME] (--run-id ID \| --pid N) [--pid-start TEXT] [--label TEXT] [--timeout SECONDS]` | Take the machine-wide heavy-work lock (below): one heavy job per machine, not per repo. Needs a run id or a pid so it can be released later. Waits up to `--timeout` (finite seconds only), then refuses with exit 1 naming the holder |
+| `makeitso lock show [--json]` | Show the current lock holder and its honest liveness (`live`/`dead`/`unknown`/`corrupt`); read-only, creates nothing |
+| `makeitso lock release (--run-id ID \| --pid N) [--pid-start TEXT]` | Release the lock, only as the recorded holder; for a pid-only holder the recorded start time must match: given with `--pid-start`, or, when omitted, probed from the live `--pid` (so a holder that let acquire probe its start can release by pid alone while alive). A dead or reused pid, or a wrong identity, exits 1 with a hint and removes nothing. The lock directory defaults to `~/.local/share/jstack`; `JSTACK_LOCK_DIR` (or `--lock-dir`) points every party, including sandboxed builders that cannot write under `~/.local`, at one shared writable directory |
+| `makeitso cockpit --html FILE` | Static snapshot: one self-contained HTML file, written atomically, then exit. No port, no polling, no state record. `--all --html FILE` exports the overview |
+| `makeitso mcp [--role R]` | Read-only MCP server over stdio (below): hand-written JSON-RPC 2.0, standard library only, no network transport. Exposes only the read tools, at every role; the heartbeat never uses it |
 
 **Quality checks (optional project policy).** A project may add
 `.jstack/quality.json` (schema v1, `reference/quality-policy.schema.md`;
@@ -256,7 +256,7 @@ advisory `fcntl.flock` on `<plan>.jstack.lock`, so two agents cannot
 lose each other's update. On Windows (no `fcntl`) writes stay atomic
 but are unlocked.
 
-**Run registry.** `jstack run` keeps one JSON record per agent run at
+**Run registry.** `makeitso run` keeps one JSON record per agent run at
 `<git-common-dir>/jstack/runs/` (override with `--runs-dir`), so a run
 registered in a linked worktree is visible from the main checkout and
 nothing lands in code history. A record claims the task, attempt, role,
@@ -291,7 +291,7 @@ heartbeat never writes the registry. Unknown task, role or vendor, a
 base that is not a full 40-hex SHA, or a refused declared file exits 1
 and writes no file.
 
-**Message queue.** `jstack msg` keeps one immutable JSON file per
+**Message queue.** `makeitso msg` keeps one immutable JSON file per
 message at `<git-common-dir>/jstack/messages/` (override with
 `--msg-dir`), so a question sent from a linked worktree is visible from
 the main checkout; an ack is a separate `<id>.ack.json` file beside it,
@@ -325,7 +325,7 @@ unless its brief explicitly says to poll with a deadline; the
 coordinator answers in the queue and restarts the builder with the
 answer in its brief.
 
-**Read-only MCP server.** `jstack mcp --role <role>` (or
+**Read-only MCP server.** `makeitso mcp --role <role>` (or
 `python3 delivery-graph/mcp_server.py --plan <plan> --role <role>`)
 serves newline-delimited JSON-RPC 2.0 on stdio: `initialize`, `ping`,
 `tools/list` and `tools/call`, with notifications ignored (never
@@ -354,14 +354,14 @@ calls, input lines are bounded (1 MiB), and malformed JSON,
 oversized lines, unknown methods and invalid arguments each get a
 structured JSON-RPC error (`-32700`/`-32600`/`-32601`/`-32602`)
 without crashing. Results never include environment values. To
-register it in an MCP client (an operator step; jstack installs
+register it in an MCP client (an operator step; makeitso installs
 nothing), point the client at the server command, for example with
-absolute paths: `{"mcpServers": {"jstack": {"command": "python3",
+absolute paths: `{"mcpServers": {"makeitso": {"command": "python3",
 "args": ["<abs>/delivery-graph/jstack_cli.py", "--plan",
 "<abs>/PLAN.md", "mcp", "--role", "read"]}}}`.
 
-**Machine-wide heavy-work lock.** `jstack lock` serialises heavy
-tests, GPU work and similar heavy jobs across every jstack project
+**Machine-wide heavy-work lock.** `makeitso lock` serialises heavy
+tests, GPU work and similar heavy jobs across every makeitso project
 on the machine — one heavy job at a time on the whole machine, not
 per repo. The holder record lives at
 `~/.local/share/jstack/heavy-lock.json` (override the directory
@@ -418,7 +418,7 @@ and stays an open question, as do the cockpit lamp for the holder
 line and any `nice`/RAM wiring, which belong to the jobs that
 acquire the lock rather than to the lock itself.
 
-**Cockpit.** `jstack cockpit` serves one read-only page for this
+**Cockpit.** `makeitso cockpit` serves one read-only page for this
 project at `http://127.0.0.1:7654/` (override with `--port`; never use
 5000-5002). It binds the literal `127.0.0.1`, answers only `GET` and
 `HEAD` (anything else is 405), rejects a foreign `Host` with 400,
@@ -438,11 +438,10 @@ characters) from the registry, marks observed context as not observed,
 and never shows brief, report, log or `last-run.out` contents.
 
 **"Show Cockpit" in one action.** When the operator says "Show Cockpit"
-(or "Show all projects"), run exactly one command with the real jstack
-executable: `delivery-graph/jstack` in the jstack clone (for example
-`~/jstack/delivery-graph/jstack`), or `~/.claude/skills/delivery-graph/jstack`
-when the skill is linked. Never a bare `jstack`: on a machine with a JDK it
-resolves to an unrelated Java tool.
+(or "Show all projects"), run exactly one command with the real makeitso
+executable: `delivery-graph/makeitso` in the makeitso clone (for example
+`~/makeitso/delivery-graph/makeitso`), or `~/.claude/skills/delivery-graph/makeitso`
+when the skill is linked.
 
 - `cockpit --open` for the current project. The plan is `--plan`, default
   `PLAN.md` in the working directory.
@@ -471,7 +470,7 @@ lives in `~/.local/share/jstack/` (`cockpit.json`, `cockpit.lock`,
 a file instead of a server, use `cockpit --html FILE`.
 
 Starting and stopping detached servers (`--open`, `--stop`) is POSIX-only
-(macOS and Linux). On Windows use the foreground `jstack cockpit`; the
+(macOS and Linux). On Windows use the foreground `makeitso cockpit`; the
 detached mode is not supported there.
 
 Refresh is tiered: the browser polls every 120 seconds by default
@@ -529,7 +528,7 @@ top-level `mandate` object: `until` (ISO timestamp with timezone,
 required when the object is present), `delivery_boundary` (non-empty
 string, optional) and `advance_allowed` (boolean, optional). Unknown
 fields are refused so a typo cannot pass silently. Plans without the
-object validate and behave exactly as before. `jstack status` prints
+object validate and behave exactly as before. `makeitso status` prints
 `MANDATE EXPIRED` once the mandate end has passed, and `heartbeat
 install` refuses a `--until` past the mandate end. The cockpit
 mandate lamp and its gauge read this object only: grey `unknown`
@@ -538,13 +537,13 @@ the end, red when expired. The mandate end and the heartbeat expiry
 are shown separately, in text and in value, never filled from each
 other.
 
-**Agent profiles.** `jstack agent argv --profile P --vendor V
+**Agent profiles.** `makeitso agent argv --profile P --vendor V
 --binary <absolute path, required> [--prompt T] [--worktree DIR] [--model M]
 [--allow-commit] [--test-command C ...] [--json]` compiles one
 (profile, vendor) pair to the exact headless argv in `agents.py`, or
 refuses it (exit 1, reason named, nothing written) when the pair's
 limits cannot be expressed with flags that vendor's CLI actually
-offers. `jstack agent profiles` prints the whole matrix. The
+offers. `makeitso agent profiles` prints the whole matrix. The
 **caller sets the working directory**: run the compiled argv inside
 the worktree (`--json` carries it as `working_directory`) until T13
 owns execution; codex also gets `-C <worktree>` explicitly, muse
@@ -583,7 +582,7 @@ with `-` is refused for every vendor (no vendor `--help` proves a
 subcommand word. A caller `--settings` is refused for every profile
 and every vendor, in file form and inline form alike, an empty
 value included (as are
-`--log`/`--state-dir` for non-claude vendors): jstack generates the
+`--log`/`--state-dir` for non-claude vendors): makeitso generates the
 Claude sandbox settings itself and embeds them inline as validated
 JSON, never as a path to a file that can change after compilation.
 The only settings path a compiled argv may carry is the
@@ -604,7 +603,7 @@ cwd, while relative plan/log paths anchor at the worktree. The vendor binary
 must be an absolute `--binary`; it is required, never resolved from
 PATH, so argv[0] is never a bare PATH lookup. `--json` also returns
 the registry note (`profile`, `argv0`, `argv_origin`): `profile` and
-`argv0` are recordable via `jstack run register --profile/--argv0`,
+`argv0` are recordable via `makeitso run register --profile/--argv0`,
 but **there is no field for `argv_origin` yet — recording it is a
 T13 gap**, so the note is returned for T13, not recorded today.
 **Enforcement is unproven in T7**: every
@@ -628,7 +627,7 @@ boundary. A profile governs what a process may do while it runs; it
 never makes a transition valid — scope, review and verification gates
 still decide what counts.
 
-**Projects registry and machine-wide cockpit.** `jstack project
+**Projects registry and machine-wide cockpit.** `makeitso project
 register|list|unregister` maintains `~/.local/share/jstack/projects.json`
 (schema version 1: registry id, display name, absolute plan path,
 optional repo, registration time). Registering is idempotent per plan
@@ -638,7 +637,7 @@ registry is never silently overwritten. Reading is tolerant: a broken
 entry is flagged and counted, never fatal. The registry is discovery
 only — the run registry stays per repo, each project's plan and CLI
 gates still decide its status, and nothing in the registry carries
-proof. `jstack cockpit --all` serves one machine-wide cockpit on the
+proof. `makeitso cockpit --all` serves one machine-wide cockpit on the
 one loopback port: `/` is an air-traffic-control overview with one card
 per project (worst lamp — red over amber over unknown over green — live
 agents, blockers, open questions, reserved decisions, progress, next
@@ -764,7 +763,7 @@ flagged. A branch pre-created for the brief, with no commits and no
 dirty worktree, is quiet, so a restart does not start
 the same task or delivery twice.
 
-**Dispatch plan, not a scheduler.** `jstack dispatch --dry-run` prints,
+**Dispatch plan, not a scheduler.** `makeitso dispatch --dry-run` prints,
 for every ready task, the exact `start --create` command, whether `start`
 would accept it now, the agent argv rooted in the new worktree and the
 machine-lock lines, and flags ready tasks whose scopes overlap. The
@@ -775,7 +774,7 @@ automatically is deliberately not implemented.
 
 **Work that began before `start`.** When a builder or reviewer started
 on a branch before the task was recorded, do not edit the JSON by hand:
-`jstack start T --branch B --base SHA --worktree PATH --adopt` proves
+`makeitso start T --branch B --base SHA --worktree PATH --adopt` proves
 the branch descends from `SHA`, refuses files outside the task's scope,
 records the tip and moves the task to `in_progress`.
 
@@ -788,7 +787,7 @@ Start a ready task next to others only when every row holds:
 | Dependencies | Every blocker is merged into its base | Wait |
 | Write scope | No overlap with any running task | Serialize, or merge the two tasks |
 | Shared artifacts | No lockfile, migration number, generated fixture, snapshot, checksum, changelog or registry that a running task also touches; declare such files in the optional per-task `artifacts` list so `validate` warns and `start` refuses a parallel start on the same artifact | One task owns the artifact, or the coordinator writes it at integration |
-| Machine | Its tests can wait behind the machine-wide heavy-work lock (`jstack lock`) | Fewer builders. Parallel builders still test one at a time |
+| Machine | Its tests can wait behind the machine-wide heavy-work lock (`makeitso lock`) | Fewer builders. Parallel builders still test one at a time |
 | Routing and review | The recorded AI routing and quota allow it, and you can review each branch when it reports | Queue it |
 
 Two or three builders at once is a practical ceiling. More branches than
@@ -889,10 +888,10 @@ plan change, not a quiet edit.
 | A task hits a stop rule | Mark it `stopped`. Its dependents stay `blocked` on it; independent tasks continue (§1). Don't merge it. If it is already merged and causes a failure, revert it on the integration branch in its own commit. Landing without it is a plan change (§2) |
 | A builder died or was stopped | Inspect its worktree, commit the WIP, and resume with a brief that names that commit (§2). Don't relaunch from scratch |
 | A canary must roll back | Run its terminal verifier first, then roll back. Tearing the canary down destroys its evidence (§5 of delegated-autonomy) |
-| Resume after a crash | Rebuild the frontier from the plan file and git, not from memory: run `jstack status` (which flags duplicate in-flight branches, missing worktrees and moved tips) and `jstack ready` (which lists the frontier) first, then check which task branches are merged (the `landed` record matches, see [`merged-branch-check.md`](../delegated-autonomy/reference/merged-branch-check.md); a branch that only looks unmerged is kept, never force-deleted), which worktrees hold uncommitted work, which agents are alive. Never start a task the restart checks flag as already in flight |
+| Resume after a crash | Rebuild the frontier from the plan file and git, not from memory: run `makeitso status` (which flags duplicate in-flight branches, missing worktrees and moved tips) and `makeitso ready` (which lists the frontier) first, then check which task branches are merged (the `landed` record matches, see [`merged-branch-check.md`](../delegated-autonomy/reference/merged-branch-check.md); a branch that only looks unmerged is kept, never force-deleted), which worktrees hold uncommitted work, which agents are alive. Never start a task the restart checks flag as already in flight |
 
 Clean up task worktrees and branches as §3 says, right after each task
-lands; `jstack status` warns while an integrated task's worktree or branch
+lands; `makeitso status` warns while an integrated task's worktree or branch
 is left, and a merged worktree is never reused for another task. Delete the integration
 branch only after main holds it.
 

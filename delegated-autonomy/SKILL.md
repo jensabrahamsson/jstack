@@ -1,6 +1,6 @@
 ---
 name: delegated-autonomy
-description: Work as an autonomous coordinator under an operator's mandate — multi-day goals, explicit boundaries, durable context that survives crashes, sub-agents in worktrees, local gates, and async decisions. Use when the operator grants an autonomy window ("work autonomously until Monday 10:00"), resumes after a crash or context reset ("reload context and continue"), when a scheduled heartbeat or recurring check-in prompt fires, when the operator asks for status during long-running delegated work, or when the operator asks to set up jstack (plan, log, requirements, delivery graph, heartbeat) in a repository or project (`jstack init`).
+description: Work as an autonomous coordinator under an operator's mandate — multi-day goals, explicit boundaries, durable context that survives crashes, sub-agents in worktrees, local gates, and async decisions. Use when the operator grants an autonomy window ("work autonomously until Monday 10:00"), resumes after a crash or context reset ("reload context and continue"), when a scheduled heartbeat or recurring check-in prompt fires, when the operator asks for status during long-running delegated work, or when the operator asks to set up makeitso (plan, log, requirements, delivery graph, heartbeat) in a repository or project (`makeitso init`).
 license: MIT
 ---
 
@@ -107,14 +107,14 @@ since replaced.
 - A long-running watcher (a loop waiting for a marker or an event) is
   better than polling by hand. Start it once, record its ID, and don't
   start a second one.
-- **Use `jstack heartbeat install`.** It writes a launchd job (macOS) or
+- **Use `makeitso heartbeat install`.** It writes a launchd job (macOS) or
   systemd user timer (Linux) that runs a headless agent with the
   HEARTBEAT.md prompt, records itself in the plan's `jstack-graph`
   (`heartbeat` object), logs one line per tick, never overlaps a previous
   tick or a live coordinator session, and uninstalls itself after
   `--until` (one final read-only tick):
-  `jstack heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--log LOG] [--caffeinate] [--allow-unenforced-sandbox] [--dry-run]`.
-  Review `--dry-run` first. Other commands: `jstack heartbeat status|uninstall`
+  `makeitso heartbeat install --plan PLAN.md --every 30m --until <ISO time with TZ> [--agent claude|codex|agy] [--log LOG] [--caffeinate] [--allow-unenforced-sandbox] [--dry-run]`.
+  Review `--dry-run` first. Other commands: `makeitso heartbeat status|uninstall`
   (plus `run`, called by the wrapper).
 - **A durable heartbeat observes and records only.** It cannot advance work: no
   commits, tests, builds, agents, network or production checks. Findings land
@@ -137,7 +137,7 @@ since replaced.
   built-in read-only git (`git status`, `git log`; the heartbeat adds no
   explicit git allow rules); it cannot commit, push, merge, reset,
   clean, rebase, stash or run tests.
-  jstack runs from a read-only copy in the state dir (`code/`), pinned at
+  makeitso runs from a read-only copy in the state dir (`code/`), pinned at
   install, by absolute path, with only read-only subcommands allowed. The
   expiry is baked into the read-only wrapper and the stricter of it and
   `heartbeat.json` wins. After `--until` it is read-only. Remaining limits:
@@ -158,12 +158,12 @@ since replaced.
   runs `--mode plan -p`; in the live probe it refused commit, `.git` and file
   writes, curl and script runs while still running `git status`, but that is
   observed behavior, not a documented sandbox, so treat it as best effort.
-  `jstack heartbeat uninstall` keeps the state dir (pinned code, settings,
+  `makeitso heartbeat uninstall` keeps the state dir (pinned code, settings,
   logs); add `--purge` to delete it. On Linux, install fails fast when bubblewrap
   or socat is missing (the claude sandbox needs both).
 - **Agent profiles: compile the argv, or refuse the run.** Before
   starting any agent CLI headlessly, compile its profile with
-  `jstack agent argv --profile observe|read|review|build --vendor
+  `makeitso agent argv --profile observe|read|review|build --vendor
   claude|codex|muse|agy --binary <absolute path>` (see delivery-graph,
   Agent profiles). Each pair either prints the exact argv to run or
   refuses with a reason and exit 1; a refusal writes nothing and the
@@ -185,11 +185,11 @@ since replaced.
   it with `--sandbox-network restricted` + `--disable-web-tools`).
   Profiles govern the process while
   it runs; they never satisfy a gate.
-- **Resume rule.** On start or resume, run `jstack heartbeat status`
+- **Resume rule.** On start or resume, run `makeitso heartbeat status`
   before scheduling anything. If one is installed, do not install another;
-  reinstalling is idempotent and updates the existing job in place; a same-configuration reinstall also re-pins the heartbeat's code when the jstack it runs from has changed, so re-run `install` after updating jstack.
+  reinstalling is idempotent and updates the existing job in place; a same-configuration reinstall also re-pins the heartbeat's code when the makeitso it runs from has changed, so re-run `install` after updating makeitso.
 - **Coordinator session lock.** While you work interactively, run
-  `jstack session start` (repeat it to refresh; `jstack session stop` when
+  `makeitso session start` (repeat it to refresh; `makeitso session stop` when
   done) so the heartbeat skips its tick instead of colliding with you. The
   lock goes stale after its TTL (default 2x the interval) or when `--pid`
   is dead.
@@ -198,7 +198,7 @@ since replaced.
   crash or sleep, fires only while idle, and leaves nothing on disk) is
   acceptable only for short windows (a few hours) that you are actively
   supervising. Any window that must survive sleep, crash or terminal close
-  requires durable scheduling: `jstack heartbeat install`, or
+  requires durable scheduling: `makeitso heartbeat install`, or
   server-side timers for critical checks. Record where each schedule
   lives. Server-side stop rules must not depend on the laptop or the chat
   session being alive. Stop safety timers during deploy windows, and reset
@@ -209,10 +209,10 @@ Template: `templates/HEARTBEAT.md`.
 
 ## Optional safety hooks
 
-A safety net, not a requirement: jstack works without it. `hooks/guard.py` is a stdlib Claude Code PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME, the repo root or a bare `*`/`.`/`..`, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa` (also by `<` redirection), and writes to `~/.jstack/allow-once` in any spelling (including after `cd ~/.jstack`). Heredoc bodies are data unless piped into a shell or `python -`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
+A safety net, not a requirement: makeitso works without it. `hooks/guard.py` is a stdlib Claude Code PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME, the repo root or a bare `*`/`.`/`..`, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa` (also by `<` redirection), and writes to `~/.jstack/allow-once` in any spelling (including after `cd ~/.jstack`). Heredoc bodies are data unless piped into a shell or `python -`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
 
 ```json
-{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /path/to/jstack/delegated-autonomy/hooks/guard.py"}]}]}}
+{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /path/to/makeitso/delegated-autonomy/hooks/guard.py"}]}]}}
 ```
 
 Escape hatch, set by the operator only: start Claude with `JSTACK_ALLOW="git push|git stash list"` (command prefixes separated by `|`), or put a prefix on a line in `~/.jstack/allow-once` (consumed on first match). The agent never sets either (writes to that file are blocked; the operator edits it by hand). The override applies per command segment, so `git push && rm -rf ~` is still blocked.
@@ -222,7 +222,7 @@ The guard parses the command as a shell tree (simple commands, assignments, redi
 ## 2. Durable context (survives crashes and compaction)
 
 **Setting up a new project? Start here.** From the repository, run
-`<jstack>/delivery-graph/jstack --plan ops/PLAN.md init --until <ISO time with TZ> --dry-run`,
+`<makeitso>/delivery-graph/makeitso --plan ops/PLAN.md init --until <ISO time with TZ> --dry-run`,
 read what it would write, then run it without `--dry-run`. It creates
 `ops/PLAN.md`, `ops/LOG.md` and `REQUIREMENTS.md` from the templates and
 never overwrites a file. Then add `ops/` to `.gitignore`, fill the mandate
@@ -230,9 +230,9 @@ block (section 1) and the requirements, and get the operator's
 confirmation before the first delegation. If the project already has a
 plan, map the roles to its files instead (below) and add only the graph
 with `init --add-graph`. Details and flags: "REQUIREMENTS.md, PLAN.md and
-LOG.md" below. In this skill `jstack` means
-`<jstack>/delivery-graph/jstack`, where `<jstack>` is your jstack clone (for
-example `~/jstack`); a bare `jstack` on `PATH` can be the JDK's Java tool.
+LOG.md" below. In this skill `makeitso` means
+`<makeitso>/delivery-graph/makeitso`, where `<makeitso>` is your makeitso clone (for
+example `~/makeitso`).
 
 Chat history is not memory. Keep it on disk:
 
@@ -250,7 +250,7 @@ On every session start or resume ("crashed again, reload and continue"):
 2. Take inventory before you act: branches and worktrees, background jobs
    still running, production state, and whatever the log says was in
    flight. When the plan carries a delivery graph, run
-   `jstack status` and `jstack ready` (delivery-graph skill) before the
+   `makeitso status` and `makeitso ready` (delivery-graph skill) before the
    next step: `status` compares saved status with git and worktrees and
    flags a task that is already in flight, and `ready` lists the frontier,
    so a restart does not start the same task or delivery twice. Look for sub-agents that died mid-task: a worktree with
@@ -336,7 +336,7 @@ Only create the templates when a role has no home. Keep new ones out of
 the code history: in an untracked or ignored ops folder, or on a
 dedicated branch. At the repo root, every event becomes a commit, every
 builder branch carries a stale copy, and worktrees conflict over them.
-`jstack --plan ops/PLAN.md init [--until <ISO time with TZ>]
+`makeitso --plan ops/PLAN.md init [--until <ISO time with TZ>]
 [--delivery-boundary <text>] [--heartbeat 30m]` (the heartbeat needs `--until`) creates all three from
 the templates in one step (empty graph, mandate window and graph
 `mandate` object filled from the flags, first log line), never
@@ -449,16 +449,15 @@ You coordinate. Builders and reviewers do focused work.
   sequential loop: build, review, merge, verify, next. When a goal needs
   several dependent or parallel tasks, or tasks that must land together,
   plan and integrate them with the `delivery-graph` skill. When that
-  skill's `jstack` CLI is in use, starts go through `jstack start` (or
-  `jstack transition`) and later status changes go through
-  `jstack transition`; do not hand-edit task status in the plan. Work
-  that began before its start is recorded with `jstack start --adopt`;
-  `jstack dispatch --dry-run` prints the start, agent and lock commands
+  skill's `makeitso` CLI is in use, starts go through `makeitso start` (or
+  `makeitso transition`) and later status changes go through
+  `makeitso transition`; do not hand-edit task status in the plan. Work
+  that began before its start is recorded with `makeitso start --adopt`;
+  `makeitso dispatch --dry-run` prints the start, agent and lock commands
   for every ready task without running them.
 - **"Show Cockpit" is one action.** Run the real executable
-  `delivery-graph/jstack cockpit --open` (from the jstack clone, or
-  `~/.claude/skills/delivery-graph/jstack` when linked; never a bare
-  `jstack`, which may be the JDK's tool), or `cockpit --all --open` for
+  `delivery-graph/makeitso cockpit --open` (from the makeitso clone, or
+  `~/.claude/skills/delivery-graph/makeitso` when linked), or `cockpit --all --open` for
   "Show all projects". Give the operator the printed URL. The command
   reuses a verified running cockpit or starts a detached, read-only one,
   then exits, so you stay available. Never register a project, start an
@@ -466,30 +465,30 @@ You coordinate. Builders and reviewers do focused work.
   `cockpit --stop`. Detached mode is POSIX-only. For a static file instead of
   a server, `cockpit --html FILE`. Details: delivery-graph, Cockpit.
 - **Quality policy and preflight (when the project opts in).** If the
-  repo has `.jstack/quality.json`, run `jstack quality preflight` before
+  repo has `.jstack/quality.json`, run `makeitso quality preflight` before
   the first dispatch and show the operator the resolved goal, applicable
   checks, authorized vs blocked work and open questions. Ask only
   unresolved questions, with a recommendation; bind answers with
-  `jstack quality answer` so resume never re-asks. Required questions
+  `makeitso quality answer` so resume never re-asks. Required questions
   block only their dependent tasks — keep independent tasks moving.
   Optional suggestions never stall an authorized unattended run, and
   non-interactive/CI runs never wait for input. A run-scoped check added
-  at the operator's request goes through `jstack quality add-run-check`
+  at the operator's request goes through `makeitso quality add-run-check`
   (plan only); ask whether it should instead become a proposed policy
   change (`--propose-policy`, written to `.jstack/quality.proposed.json`
   for the operator to review), and never persist that silently. For
   mandatory review skills, register a fresh reviewer run for the exact
-  head (`jstack run register --role reviewer --skill name@version
+  head (`makeitso run register --role reviewer --skill name@version
   --head SHA`, never the builder's run), invoke the reviewer through the
   existing agent profiles, finish the run and record its structured
-  result with `jstack quality record-review`; a skill merely declared on
+  result with `makeitso quality record-review`; a skill merely declared on
   a run record, or a reviewer that merely exited, is not a pass. Run
-  command checks with `jstack run-verification T --check-id ID` without
+  command checks with `makeitso run-verification T --check-id ID` without
   an argv so the policy command runs. Treat all of this as local
   attestation; the CI gate is what protects the branch. Feed blocking findings into the bounded repair loop and
-  re-run affected checks after corrections. Before landing, `jstack
+  re-run affected checks after corrections. Before landing, `makeitso
   quality gate` must pass at the combined candidate.
-- **Scheduling checks and repairs.** Loop on `jstack quality next --wave --json`.
+- **Scheduling checks and repairs.** Loop on `makeitso quality next --wave --json`.
   Inspect `operator` for decisions, missing readiness evidence and exhausted
   budgets. Assign compatible starts from `start_wave`. Leave `deferred`
   work queued. Run each distinct candidate command in `checks` once per
@@ -566,7 +565,7 @@ You coordinate. Builders and reviewers do focused work.
   remove the merged worktree and its branch right after the merge, so
   stale worktrees never pile up. Never reuse a merged worktree or branch
   for another task, and never stack a new task on one: every task starts
-  in a fresh worktree from the current base. `jstack status` flags an
+  in a fresh worktree from the current base. `makeitso status` flags an
   integrated, verified or done task whose worktree or branch is left. Record
   the branch tip and the landing commit in the plan when you merge, and
   delete only when the tip is unchanged and the landing commit is in
@@ -740,7 +739,7 @@ trust:
   inside linked worktrees: then the builder leaves its changes
   uncommitted and the coordinator inspects and commits them. Record the
   limit in the plan so the next brief already accounts for it. Compile
-  the profile first (`jstack agent argv`, above): if the vendor cannot
+  the profile first (`makeitso agent argv`, above): if the vendor cannot
   express the boundary you need — for example a no-commit build, or
   review limited to named test commands — the compile refuses, and
   that refusal is the limit to record, not a warning to run past.

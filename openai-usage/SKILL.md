@@ -163,7 +163,7 @@ file is missing, and planning that was never measured.
    (`codex exec --json`) or the UUID at the end of the session file name.
    Every retry gets its own entry with the next attempt number. List the
    orchestrator's own OpenAI runs too. When the runs are registered with
-   `jstack run register` (the delivery-graph skill), `jstack run attribution
+   `makeitso run register` (the delivery-graph skill), `makeitso run attribution
    --goal <goal> --out ops/usage-attribution.json` writes this form from the
    run registry: measurable Codex runs keep their thread id, and every other
    run is `source: none` with a note. Work that is not an OpenAI call,

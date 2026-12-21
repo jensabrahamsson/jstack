@@ -1,6 +1,6 @@
 # Fictional Markdown table formatter: quality-checks example
 
-A self-contained, invented example for jstack's project quality checks.
+A self-contained, invented example for makeitso's project quality checks.
 `src/mdtable.py` formats Markdown tables and reuses the existing parser in
 `src/table_parser.py`. The acceptance criteria are in `REQUIREMENTS.md`:
 AC1 preserve fenced code blocks, AC2 identical output when formatting
@@ -26,8 +26,8 @@ twice, AC3 reuse the existing parser (decision D1 in
 
 ## Walkthrough (real output)
 
-Run it in a scratch directory with `delivery-graph/jstack` on your
-`PATH` as `jstack`. The output below is from one run: commit SHAs and run
+Run it in a scratch directory with `delivery-graph/makeitso` on your
+`PATH` as `makeitso`. The output below is from one run: commit SHAs and run
 ids (`T2-reviewer-a1-...`) differ in yours.
 
 ```sh
@@ -42,7 +42,7 @@ The preview is read-only. T1 may only plan, T3 can start now, and T2
 waits for Q1 (exit 1 because a required question is open).
 
 ```text
-$ jstack --plan PLAN.md quality preflight
+$ makeitso --plan PLAN.md quality preflight
 preflight: T1: Plan the formatter T2: Add table formatting T3: Document the command
 policy: ok (version 1, source worktree)
 requirements: REQUIREMENTS.md
@@ -69,15 +69,15 @@ The answer binds to T2 and to the policy hash, so a resumed run does not
 ask again unless T2 or the policy changes.
 
 ```text
-$ jstack --plan PLAN.md quality answer Q1 --text "Change only the column separators"
+$ makeitso --plan PLAN.md quality answer Q1 --text "Change only the column separators"
 Q1: answered (bound to T2)
 (exit 0)
 
-$ jstack --plan PLAN.md transition T2 ready
+$ makeitso --plan PLAN.md transition T2 ready
 T2: ready
 (exit 0)
 
-$ jstack --plan PLAN.md start T2 --branch task/t2 --base $BASE --worktree ../demo-t2 --create
+$ makeitso --plan PLAN.md start T2 --branch task/t2 --base $BASE --worktree ../demo-t2 --create
 T2: in_progress (branch task/t2, base dd0c395c4a8b2c332affa2a61c7f76483b521df7)
 (exit 0)
 ```
@@ -92,11 +92,11 @@ against D1, then commits it there and records the tip
 fails, and a declared skill alone would not change that:
 
 ```text
-$ jstack --plan PLAN.md set-tip T2 --sha $BAD
+$ makeitso --plan PLAN.md set-tip T2 --sha $BAD
 T2: tip e5ed06767db57034e1cfa91054daec97b6460946
 (exit 0)
 
-$ jstack --plan PLAN.md quality gate --task T2 --base $BASE
+$ makeitso --plan PLAN.md quality gate --task T2 --base $BASE
 quality gate: FAIL (3 blocker(s))
   blocker [T2] parser-tests: no cli-run evidence recorded for check parser-tests
   blocker [T2] compat-review: no completed review recorded for compat-review (skill compat-review@1); a declared or attempted review is not a pass
@@ -109,7 +109,7 @@ the run finishes and its structured result is recorded. The review fails
 with a blocker finding, so the gate still fails:
 
 ```text
-$ RID=$(jstack --plan PLAN.md run register --task T2 --role reviewer --vendor local --model fake-reviewer --skill compat-review@1 --head $BAD | cut -d: -f1)
+$ RID=$(makeitso --plan PLAN.md run register --task T2 --role reviewer --vendor local --model fake-reviewer --skill compat-review@1 --head $BAD | cut -d: -f1)
 T2-reviewer-a1-4d2975a0: registered (task T2, role reviewer, vendor local, status starting)
 (exit 0)
 
@@ -117,15 +117,15 @@ $ python3 fake_reviewer.py --repo ../demo-t2 --base $BASE --head $BAD --run-id $
 fake reviewer: fail (1 finding(s)) -> ../r1.json
 (exit 1)
 
-$ jstack --plan PLAN.md run finish $RID --exit-code 0
+$ makeitso --plan PLAN.md run finish $RID --exit-code 0
 T2-reviewer-a1-4d2975a0: finished (exit_code 0, status exited)
 (exit 0)
 
-$ jstack --plan PLAN.md quality record-review T2 --result-file ../r1.json
+$ makeitso --plan PLAN.md quality record-review T2 --result-file ../r1.json
 T2: quality review compat-review fail @ e5ed06767db57034e1cfa91054daec97b6460946 (skill compat-review@1, runner fake-runner)
 (exit 0)
 
-$ jstack --plan PLAN.md quality gate --task T2 --base $BASE
+$ makeitso --plan PLAN.md quality gate --task T2 --base $BASE
 quality gate: FAIL (3 blocker(s))
   blocker [T2] parser-tests: no cli-run evidence recorded for check parser-tests
   blocker [T2] compat-review: review for compat-review failed
@@ -142,23 +142,23 @@ refused and omitting it runs the policy command. A new reviewer run
 reviews `GOOD` (one run backs one review):
 
 ```text
-$ jstack --plan PLAN.md set-tip T2 --sha $GOOD
+$ makeitso --plan PLAN.md set-tip T2 --sha $GOOD
 T2: tip 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb
 (exit 0)
 
-$ jstack --plan PLAN.md run-verification T2 --criteria AC1,AC2 --check-id parser-tests -- python3 -m unittest discover -s tests
+$ makeitso --plan PLAN.md run-verification T2 --criteria AC1,AC2 --check-id parser-tests -- python3 -m unittest discover -s tests
 error: T2: --check-id parser-tests runs exactly the policy command python3 -I -m unittest discover -s tests, not python3 -m unittest discover -s tests; omit the argv after -- to run the policy command
 (exit 1)
 
-$ jstack --plan PLAN.md run-verification T2 --criteria AC1,AC2 --check-id parser-tests
+$ makeitso --plan PLAN.md run-verification T2 --criteria AC1,AC2 --check-id parser-tests
 T2: verification cli-run pass @ 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb (exit 0, output sha256 33060fd73862c5e1af97335504d5b45211fce6d229657f556d8deceeadc52ce4)
 (exit 0)
 
-$ jstack --plan PLAN.md run-verification T2 --criteria AC1,AC2 --check-id candidate-tests
+$ makeitso --plan PLAN.md run-verification T2 --criteria AC1,AC2 --check-id candidate-tests
 T2: verification cli-run pass @ 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb (exit 0, output sha256 33060fd73862c5e1af97335504d5b45211fce6d229657f556d8deceeadc52ce4)
 (exit 0)
 
-$ RID2=$(jstack --plan PLAN.md run register --task T2 --role reviewer --vendor local --model fake-reviewer --skill compat-review@1 --head $GOOD | cut -d: -f1)
+$ RID2=$(makeitso --plan PLAN.md run register --task T2 --role reviewer --vendor local --model fake-reviewer --skill compat-review@1 --head $GOOD | cut -d: -f1)
 T2-reviewer-a1-aed4c55c: registered (task T2, role reviewer, vendor local, status starting)
 (exit 0)
 
@@ -166,15 +166,15 @@ $ python3 fake_reviewer.py --repo ../demo-t2 --base $BASE --head $GOOD --run-id 
 fake reviewer: pass (0 finding(s)) -> ../r2.json
 (exit 0)
 
-$ jstack --plan PLAN.md run finish $RID2 --exit-code 0
+$ makeitso --plan PLAN.md run finish $RID2 --exit-code 0
 T2-reviewer-a1-aed4c55c: finished (exit_code 0, status exited)
 (exit 0)
 
-$ jstack --plan PLAN.md quality record-review T2 --result-file ../r2.json
+$ makeitso --plan PLAN.md quality record-review T2 --result-file ../r2.json
 T2: quality review compat-review pass @ 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb (skill compat-review@1, runner fake-runner)
 (exit 0)
 
-$ jstack --plan PLAN.md quality gate --task T2 --base $BASE --candidate $GOOD
+$ makeitso --plan PLAN.md quality gate --task T2 --base $BASE --candidate $GOOD
 quality gate: pass (policy ok, candidate 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb)
 (exit 0)
 ```
@@ -192,7 +192,7 @@ same repository. If that checkout is at `../demo-candidate` relative to the
 repository root, run the candidate check for T2 with
 
 ```sh
-jstack --plan PLAN.md run-verification T2 --candidate-worktree ../demo-candidate \
+makeitso --plan PLAN.md run-verification T2 --candidate-worktree ../demo-candidate \
   --criteria AC1,AC2 --check-id candidate-tests
 ```
 
@@ -220,24 +220,24 @@ the evidence and never runs the change's code. The combined mode is
 refused while the evidence directory is writable:
 
 ```text
-$ jstack --plan PLAN.md quality bind-evidence --result-file ../r2.json --base $BASE --out-dir ../evidence
+$ makeitso --plan PLAN.md quality bind-evidence --result-file ../r2.json --base $BASE --out-dir ../evidence
 bound review evidence for compat-review at 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb -> ../evidence/compat-review-2371f1c3be6c.json
 (exit 0)
 
-$ jstack --plan PLAN.md quality gate --ci --rerun-only --base $BASE
+$ makeitso --plan PLAN.md quality gate --ci --rerun-only --base $BASE
 quality gate: pass (policy ok, candidate 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb)
   advisory [-] compat-review: delegated (not evaluated here (--rerun-only); the evidence job must pass)
   rerun parser-tests: pass (exit 0)
   rerun candidate-tests: pass (exit 0)
 (exit 0)
 
-$ jstack --plan PLAN.md quality gate --ci --no-rerun --base $BASE --evidence-dir ../evidence
+$ makeitso --plan PLAN.md quality gate --ci --no-rerun --base $BASE --evidence-dir ../evidence
 quality gate: pass (policy ok, candidate 2371f1c3be6c8c250ccbb7e3c5a7f078ae018cdb)
   advisory [-] parser-tests: delegated (not rerun here (--no-rerun); the --rerun-only job must pass)
   advisory [-] candidate-tests: delegated (not rerun here (--no-rerun); the --rerun-only job must pass)
 (exit 0)
 
-$ jstack --plan PLAN.md quality gate --ci --base $BASE --evidence-dir ../evidence
+$ makeitso --plan PLAN.md quality gate --ci --base $BASE --evidence-dir ../evidence
 error: combined CI mode reruns the change's code in the job that reads evidence, so the evidence dir ../evidence must be read-only for this process, but it is writable; mount it read-only or use the two-job split (--rerun-only and --no-rerun --evidence-dir)
 (exit 2)
 ```

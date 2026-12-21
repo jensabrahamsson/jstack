@@ -23,7 +23,7 @@ outside the worktree, no model override, and a verified
 byte-identical to the heartbeat argv for the same inputs.
 ``live_probed`` is False for every pair in T7, that one included.
 Unproven is not a warning to ignore: it means the argv asks the vendor
-for a boundary jstack has not yet attacked and verified.
+for a boundary makeitso has not yet attacked and verified.
 
 Hard rules baked in here:
 
@@ -44,7 +44,7 @@ Hard rules baked in here:
 - Compilation writes nothing: refusals and successes alike leave the
   filesystem untouched.  A caller-supplied ``--settings`` is refused
   for every profile and every vendor, in file form and inline form
-  alike: jstack generates the Claude sandbox settings itself and
+  alike: makeitso generates the Claude sandbox settings itself and
   embeds them inline as validated JSON, never as a path to a file
   that can change after compilation.  The one exception is the
   heartbeat-proven Claude ``observe`` form, which keeps the exact
@@ -74,7 +74,7 @@ Hard rules baked in here:
   inside the worktree until T13 owns execution; the compiled result
   carries that directory as ``working_directory``.
 
-Used through ``jstack agent argv|profiles`` (registered in
+Used through ``makeitso agent argv|profiles`` (registered in
 ``jstack_cli.py``; imported lazily there so a pinned copy holding only
 ``jstack_cli.py`` and ``heartbeat.py`` keeps working).  Python
 standard library only.
@@ -179,7 +179,7 @@ _CODEX_SUBCOMMANDS = ("review", "resume", "fork", "help")
 # such as ``Read(//path)`` or ``Edit(//path)``.
 _RULE_META = set("(),\n\r")
 
-UNPROVEN_NOTE = ("unproven: jstack has not live-probed this pair yet "
+UNPROVEN_NOTE = ("unproven: makeitso has not live-probed this pair yet "
                  "(T8); treat the boundary as a request, not proof")
 
 
@@ -434,7 +434,7 @@ def _refuse_caller_settings(settings_path):
     jstack generates the settings itself and embeds them inline."""
     if settings_path is not None:
         raise AgentProfileError(
-            "refused: caller-supplied --settings %r; jstack generates "
+            "refused: caller-supplied --settings %r; makeitso generates "
             "the Claude sandbox settings itself and embeds them inline "
             "as validated JSON, so no caller settings value (file or "
             "inline) is accepted for any profile" % (settings_path,))
@@ -574,7 +574,7 @@ def _compile_claude_observe(binary, prompt, worktree, model, state_dir,
         argv = argv[:at] + ["--model", model] + argv[at:]
     if state and not proven and "--settings" in argv:
         # Fail closed: never leave the argv pointing at a settings file
-        # jstack has not verified (missing, weakened, differing, or a
+        # makeitso has not verified (missing, weakened, differing, or a
         # model override changing the construction).  Embed the
         # generated settings inline instead.
         argv[argv.index("--settings") + 1] = json.dumps(
@@ -687,7 +687,7 @@ def _compile_codex(profile, binary, prompt, worktree, allow_commit, model):
 
 def _compile_muse(profile, binary, prompt, worktree, allow_commit, model):
     warnings = [UNPROVEN_NOTE,
-                "muse sandbox enforcement is unproven here: jstack has "
+                "muse sandbox enforcement is unproven here: makeitso has "
                 "no live probe for muse yet (T8); --disable-write and "
                 "--disable-shell are the vendor's own switches, taken "
                 "from `muse exec --help`."]
@@ -818,7 +818,7 @@ def compile_agent_argv(profile, vendor, prompt="", binary=None,
             "path (argv[0] is never looked up on PATH)" % vendor)
     if not os.path.isabs(binary):
         raise AgentProfileError(
-            "refused: vendor binary %r is not an absolute path; jstack "
+            "refused: vendor binary %r is not an absolute path; makeitso "
             "never resolves agent binaries from PATH" % binary)
     if "\x00" in binary:
         raise AgentProfileError("vendor binary path contains a NUL byte")
@@ -940,7 +940,7 @@ def _resolve_binary(vendor, binary):
 
 
 def dispatch_agent(args):
-    """`jstack agent argv|profiles`.  Pure compilation: writes nothing,
+    """`makeitso agent argv|profiles`.  Pure compilation: writes nothing,
     never loads or saves the plan, and starts no agent process."""
     if args.agent_command == "profiles":
         for row in matrix():
@@ -968,7 +968,7 @@ def dispatch_agent(args):
     binary = _resolve_binary(args.vendor, args.binary)
     if not binary:
         print("error: refused: --binary %r is missing or not an "
-              "absolute path; jstack never resolves agent binaries "
+              "absolute path; makeitso never resolves agent binaries "
               "from PATH -- pass --binary with an absolute path"
               % (args.binary,))
         return 1

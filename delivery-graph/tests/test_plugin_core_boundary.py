@@ -195,7 +195,7 @@ class CoreBoundary(unittest.TestCase):
             self.skipTest("vendored copy: the jstack repo root is not present")
         code, text = self.run_core("--version")
         self.assertEqual(code, 0, text)
-        self.assertIn("jstack %s" % jc.CORE_VERSION, text)
+        self.assertIn("makeitso %s" % jc.CORE_VERSION, text)
 
         code, text = self.run_core("version")
         self.assertEqual(code, 0, text)
@@ -236,8 +236,8 @@ class CoreBoundary(unittest.TestCase):
         for surface in jc.core_capabilities()["surfaces"]:
             self.assertIn(surface["name"], readme)
             self.assertIn(surface["owner"], readme)
-        self.assertIn("jstack version --json", readme)
-        self.assertIn("jstack --version", readme)
+        self.assertIn("makeitso version --json", readme)
+        self.assertIn("makeitso --version", readme)
 
 
 if __name__ == "__main__":

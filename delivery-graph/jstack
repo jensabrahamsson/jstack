@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Entry point: `jstack validate|ready|check|status|start|transition|render`."""
+"""Compatibility alias for `makeitso` (the project was called J-stack until 2.0.0).
+
+Runs the same main as `makeitso`. The alias will be removed in 3.0.
+"""
 import os
 import sys
 
@@ -8,4 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from jstack_cli import main
 
 if __name__ == "__main__":
+    if sys.stderr.isatty():
+        print("note: jstack is now called makeitso; the jstack alias will be removed in 3.0",
+              file=sys.stderr)
     sys.exit(main())

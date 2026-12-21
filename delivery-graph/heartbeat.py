@@ -1,4 +1,4 @@
-"""Durable heartbeats for jstack: `jstack heartbeat ...` and `jstack session ...`.
+"""Durable heartbeats for makeitso: `makeitso heartbeat ...` and `makeitso session ...`.
 
 Vendor adapter surface, not vendor-neutral core (T20): launching a
 headless vendor agent and generating its sandbox settings are
@@ -20,7 +20,7 @@ Layout (one heartbeat per repo, keyed by a slug):
   Linux: <home>/.config/systemd/user/<label>.{service,timer}
 
 The graph's top-level "heartbeat" object records id, scheduler, interval,
-expiry and wrapper path, so `jstack status` shows it and a resumed session
+expiry and wrapper path, so `makeitso status` shows it and a resumed session
 never installs a second one. Python 3.10+ standard library only. Nothing
 here installs anything unless an operator runs `heartbeat install` without
 --dry-run. Credentials are never written: the agent reads its own.
@@ -124,7 +124,7 @@ READONLY_SUBCOMMANDS = ("status", "ready", "validate", "check", "heartbeat statu
 
 
 def jstack_prefix(python, cli, plan):
-    """Absolute, unambiguous jstack invocation (`jstack` on PATH may be the JDK tool)."""
+    """Absolute, unambiguous makeitso invocation (never a bare name looked up on PATH)."""
     return shlex.join([python, cli, "--plan", plan])
 
 
@@ -349,7 +349,7 @@ def render_systemd(spec):
 
 def render_wrapper(spec):
     """POSIX sh. The expiry check runs before anything else and does not need the
-    repo or the jstack checkout: if either is gone after --until, it uninstalls
+    repo or the makeitso checkout: if either is gone after --until, it uninstalls
     itself, so launchd cannot keep firing forever."""
     prefix = "caffeinate -i " if spec["caffeinate"] and spec["scheduler"] == "launchd" else ""
     _, uninstall_cmds = scheduler_commands(spec)
@@ -448,7 +448,7 @@ PINNED_FILES = ("jstack_cli.py", "heartbeat.py")  # jstack_cli imports heartbeat
 
 
 def _pin_code(spec):
-    """Copy the jstack code the heartbeat runs into the state dir, read-only, so
+    """Copy the makeitso code the heartbeat runs into the state dir, read-only, so
     editing the repo's (or checkout's) jstack_cli.py cannot change what ticks run."""
     code = os.path.dirname(spec["cli"])
     os.makedirs(code, exist_ok=True)
@@ -641,11 +641,11 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
             if _pinned_is_current(spec):
                 print("already installed: %s (same configuration; nothing changed)" % spec["label"])
             else:
-                # Same schedule and settings, newer jstack code: re-pin it in place so the
+                # Same schedule and settings, newer makeitso code: re-pin it in place so the
                 # next tick runs the current code (the job and wrapper paths are unchanged).
                 _pin_code(spec)
                 print("already installed: %s (same configuration; pinned code updated to "
-                      "the current jstack)" % spec["label"])
+                      "the current makeitso)" % spec["label"])
             _update_graph(plan, record_heartbeat)
             return 0
         print("already installed with a different configuration: updating %s" % spec["label"])
@@ -856,7 +856,7 @@ def _expired_note(ctx, until, state=None):
 
 
 def graph_line(graph):
-    """One line for `jstack status`, or None."""
+    """One line for `makeitso status`, or None."""
     rec = graph.get("heartbeat")
     if not isinstance(rec, dict):
         return None

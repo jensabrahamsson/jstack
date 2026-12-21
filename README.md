@@ -1,8 +1,8 @@
-# J-stack
+# Makeitso
 
 **Coordinate coding agents in the tools you already use.**
 
-J-stack 2.0.0 keeps requirements, task dependencies and verification
+Makeitso 2.1.0 keeps requirements, task dependencies and verification
 evidence in a Git project. Use a single task for a small fix. For parallel
 work, give each builder a separate worktree, review its exact revision
 and test the combined candidate once. Open Cockpit to see who is running,
@@ -15,7 +15,7 @@ The core uses the Python standard library. The demo writes a self-contained
 HTML file with fictional data and no network calls.
 
 ```sh
-python3 delivery-graph/jstack version
+python3 delivery-graph/makeitso version
 python3 delivery-graph/examples/cockpit_demo.py > cockpit-demo.html
 ```
 
@@ -30,20 +30,19 @@ to exercise the real gates, or run `./run_tests.sh` for the regression suite.
 |---|---|
 | Inspect a plan, calculate dependencies, verify a candidate or export Cockpit | Python and Git. No agent binary or hosted service is required. |
 | Use your current agent as coordinator | Give it the skill instructions and access to the CLI. Keep the existing plan and repository when switching tools. |
-| Compile host-specific commands | `jstack agent profiles` lists the combinations for Claude Code, Codex, Muse and agy, but labels every pair unproven because it has not live-probed them yet; treat each compiled boundary as a request, not proof. Permissions differ by host. |
-| Connect a read-only client | Use `jstack mcp` over stdio. Writes go through the CLI. |
+| Compile host-specific commands | `makeitso agent profiles` lists the combinations for Claude Code, Codex, Muse and agy, but labels every pair unproven because it has not live-probed them yet; treat each compiled boundary as a request, not proof. Permissions differ by host. |
+| Connect a read-only client | Use `makeitso mcp` over stdio. Writes go through the CLI. |
 | Add another harness | Invoke the CLI and consume JSON. An adapter is needed for native launch flags, permissions, hooks and telemetry. |
 
-The MIT license covers J-stack. Model use, agent subscriptions and CI
+The MIT license covers Makeitso. Model use, agent subscriptions and CI
 compute may have separate costs. The core does not require a replacement
 harness. A portable plan does not guarantee equivalent sandboxing.
 
 ## Coordinate a project
 
-Set `J` to the absolute path of this checkout's `delivery-graph/jstack`.
-The project is called J-stack and its command is `jstack`. A bare
-`jstack` may select the Java diagnostic tool. In a project with an
-existing plan, use the following read-only commands.
+Set `J` to the absolute path of this checkout's `delivery-graph/makeitso`.
+The project is called Makeitso and its command is `makeitso`. In a
+project with an existing plan, use the following read-only commands.
 
 ```sh
 "$J" --plan ops/PLAN.md quality preflight --json
@@ -127,7 +126,7 @@ You course-correct now and then. That's the job.
   acting on them.
 - **REQUIREMENTS.md, PLAN.md and LOG.md**: what, how and what happened.
   These are roles: if your project already has a plan or ticket file,
-  J-stack maps the role to it instead of adding a second plan. The
+  Makeitso maps the role to it instead of adding a second plan. The
   operator owns *what* and *why* (numbered requirements with verifiable
   acceptance criteria). The agent
   owns *how*: a living plan where every task traces to a requirement and
@@ -174,13 +173,13 @@ You course-correct now and then. That's the job.
   loud reports of what did *not* happen. A deploy waiting on approval
   opens with "NOT deployed" as its first line.
 
-**Durable heartbeats.** `jstack heartbeat install` writes a launchd job
+**Durable heartbeats.** `makeitso heartbeat install` writes a launchd job
 (macOS) or systemd user timer (Linux) that runs a headless agent (`claude`,
 `codex` or `agy`) on an interval. A tick only observes and records:
 it appends to the log (never the plan) and cannot commit, test, build, merge or
 deploy. It never overlaps a previous tick or a live coordinator session,
 and it uninstalls itself after `--until`. It runs a pinned copy of the
-J-stack code; re-run `install` after updating J-stack and an unchanged
+Makeitso code; re-run `install` after updating Makeitso and an unchanged
 configuration re-pins the copy in place. The security boundary is verified
 for `claude` (permission rules plus Bash sandbox), best effort for `agy` and `codex`, which are refused unless you pass
 `--allow-unenforced-sandbox` (neither has a documented, enforced sandbox;
@@ -254,15 +253,14 @@ a [log](delegated-autonomy/templates/LOG.md), a
   automatically is deliberately not implemented: the coordinator writes
   the briefs and runs the commands.
 
-The CLI is the repo's `delivery-graph/jstack` entry point. Commands:
+The CLI is the repo's `delivery-graph/makeitso` entry point. Commands:
 `init`, `validate`, `ready`, `dispatch` (`--dry-run`), `check`, `status`, `start`
 (`--create`, `--adopt`), `transition`, `render`,
 `set-tip`, `record-review`, `record-verification`, `run-verification`,
 `record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
 `quality`, `agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
-`session` (`start`, `stop`, `status`). Run `python3 delivery-graph/jstack --help`
-for flags. On some machines `jstack` on `PATH` is the Java tool, so invoke
-it by path or put `delivery-graph` first on `PATH`.
+`session` (`start`, `stop`, `status`). Run `python3 delivery-graph/makeitso --help`
+for flags. Invoke it by path or put `delivery-graph` on `PATH`.
 
 ### The core ideas in `openai-usage`
 
@@ -302,19 +300,19 @@ Claude Code discovers skills at `~/.claude/skills/<name>/SKILL.md`, so
 clone the repo once and link each skill into place:
 
 ```bash
-git clone https://github.com/jensabrahamsson/jstack.git ~/jstack
+git clone https://github.com/jensabrahamsson/jstack.git ~/makeitso
 mkdir -p ~/.claude/skills
-ln -s ~/jstack/delegated-autonomy ~/.claude/skills/delegated-autonomy
-ln -s ~/jstack/delivery-graph ~/.claude/skills/delivery-graph
-ln -s ~/jstack/openai-usage ~/.claude/skills/openai-usage
+ln -s ~/makeitso/delegated-autonomy ~/.claude/skills/delegated-autonomy
+ln -s ~/makeitso/delivery-graph ~/.claude/skills/delivery-graph
+ln -s ~/makeitso/openai-usage ~/.claude/skills/openai-usage
 ```
 
-`git -C ~/jstack pull` updates every linked skill. To use a skill in one
+`git -C ~/makeitso pull` updates every linked skill. To use a skill in one
 project only, copy it into that repository instead:
 
 ```bash
 mkdir -p your-repo/.claude/skills
-cp -R ~/jstack/delegated-autonomy ~/jstack/delivery-graph ~/jstack/openai-usage your-repo/.claude/skills/
+cp -R ~/makeitso/delegated-autonomy ~/makeitso/delivery-graph ~/makeitso/openai-usage your-repo/.claude/skills/
 ```
 
 Set up a project in one step (plan with an empty graph and the mandate
@@ -323,7 +321,7 @@ overwritten, and `--dry-run` shows what would be written):
 
 ```bash
 cd your-repo
-~/jstack/delivery-graph/jstack --plan ops/PLAN.md init \
+~/makeitso/delivery-graph/makeitso --plan ops/PLAN.md init \
   --until 2026-12-23T23:59:00+01:00 --delivery-boundary "merged to local main"
 # optional: also install the durable heartbeat until --until
 # (add --heartbeat 30m --caffeinate to the command above)
@@ -341,12 +339,12 @@ Then tell your agent:
 
 The skills are plain Markdown, so Codex and Gemini (`agy`) can read them
 from wherever their instructions are loaded. `delivery-graph` needs Python
-3.10 or later (run its CLI via `~/.claude/skills/delivery-graph/jstack` or
-add `~/jstack/delivery-graph` to `PATH`), and `openai-usage` needs Python
+3.10 or later (run its CLI via `~/.claude/skills/delivery-graph/makeitso` or
+add `~/makeitso/delivery-graph` to `PATH`), and `openai-usage` needs Python
 3.9 or later; both use only the Python standard library. Run all tests from
 the repo root with `sh run_tests.sh` (no dependencies).
 
-**Versioning.** J-stack follows [semver](https://semver.org); this is 2.0.0.
+**Versioning.** Makeitso follows [semver](https://semver.org); this is 2.1.0.
 See [CHANGELOG.md](CHANGELOG.md).
 
 ---
@@ -367,7 +365,7 @@ agents, gates, quota and mandate. It is served on loopback (`127.0.0.1`)
 only, never takes the plan lock and never writes the plan.
 
 ```bash
-J=~/jstack/delivery-graph/jstack   # the real executable, not a bare `jstack`
+J=~/makeitso/delivery-graph/makeitso   # the real executable
 cd your-repo
 $J --plan ops/PLAN.md cockpit --open       # this project: reuse or start, open the browser, print the URL, exit
 $J --plan ops/PLAN.md cockpit --open --poll-seconds 300   # slower refresh for occasional monitoring (default 120 s)
@@ -400,12 +398,12 @@ plugin surface to be known), installed locally first. The three paths
 below coexist without contradicting each other:
 
 - **The core** is vendor-neutral and standard-library only: the CLI
-  (`delivery-graph/jstack`), the plan graph it validates, the run
+  (`delivery-graph/makeitso`), the plan graph it validates, the run
   registry (`runs.py`), the machine-wide projects registry
   (`projects.py`), the message queue (`messages.py`), the machine
   lock (`machinelock.py`), the cockpit server and its `--html`
   snapshot (`cockpit.py`), and the read-only MCP server over stdio
-  (`mcp_server.py`, also `jstack mcp`). The core runs with no host
+  (`mcp_server.py`, also `makeitso mcp`). The core runs with no host
   installed at all: given a plan and a git repository it answers
   `validate`, `status`, `run list`, `msg list`, `cockpit --html`,
   `cockpit --open` (single-action browser open with verified reuse
@@ -415,7 +413,7 @@ below coexist without contradicting each other:
   temporary HOME and a PATH that contains no host binary). Its only
   machine-wide state is the vendor-neutral `~/.local/share/jstack/`
   directory (projects registry, machine lock, heartbeat records) and
-  `<git-common-dir>/jstack/` for runs and messages. J-stack itself never
+  `<git-common-dir>/jstack/` for runs and messages. Makeitso itself never
   reads or writes a host's own configuration directory. One indirect case:
   the cockpit's quota probes run `muse usage --json` and `agy usage --json`
   when those binaries exist, and the vendor tool may keep its own state
@@ -434,7 +432,7 @@ below coexist without contradicting each other:
   documented help text.
 - **The skill path above keeps working unchanged.** Linking or
   copying the three skill directories from a clone of this repo (the
-  Install section) is still a complete way to use J-stack today, with
+  Install section) is still a complete way to use Makeitso today, with
   or without any plugin: the skills are the same texts a plugin will
   carry, and the CLI the skills call is the core above. A plugin is
   packaging and discovery around the core, not a replacement for the
@@ -444,13 +442,13 @@ Every host starts and versions the core the same way, whatever the
 host:
 
 ```bash
-python3 delivery-graph/jstack --version        # jstack 2.0.0
-python3 delivery-graph/jstack version          # core version, then every surface
-python3 delivery-graph/jstack version --json   # machine-readable capabilities
+python3 delivery-graph/makeitso --version        # makeitso 2.1.0
+python3 delivery-graph/makeitso version          # core version, then every surface
+python3 delivery-graph/makeitso version --json   # machine-readable capabilities
 python3 delivery-graph/jstack_cli.py --plan PLAN.md mcp   # read-only MCP over stdio
 ```
 
-`jstack version --json` is the machine-readable capabilities surface:
+`makeitso version --json` is the machine-readable capabilities surface:
 the core version plus every surface below with its owner module and
 its own version, and whether it is core or a vendor adapter.
 
@@ -458,15 +456,15 @@ its own version, and whether it is core or a vendor adapter.
 
 | Surface | Owner module | Version | Core or adapter |
 |---|---|---|---|
-| cli | jstack_cli.py | 2.0.0 | core |
+| cli | jstack_cli.py | 2.1.0 | core |
 | graph | jstack_cli.py | 1 | core |
 | run registry | runs.py | 1 | core |
 | projects registry | projects.py | 1 | core |
 | message queue | messages.py | 1 | core |
 | machine lock | machinelock.py | 1 | core |
-| cockpit | cockpit.py | 2.0.0 | core |
+| cockpit | cockpit.py | 2.1.0 | core |
 | quality policy | quality.py | 1 | core |
-| mcp server | mcp_server.py | 2.0.0 | core |
+| mcp server | mcp_server.py | 2.1.0 | core |
 | mcp protocol | mcp_server.py | 2024-11-05 | core |
 | agent profiles | agents.py | unversioned | adapter |
 | heartbeat | heartbeat.py | unversioned | adapter |
@@ -495,14 +493,14 @@ changing a core row.
 Projects can opt in with a version-controlled `.jstack/quality.json`
 policy (schema: `delivery-graph/reference/quality-policy.schema.md`;
 complete fictional example: `delivery-graph/examples/md-table/`).
-J-stack then shows a preflight summary and open questions before the
+Makeitso then shows a preflight summary and open questions before the
 first dispatch, runs mandatory deterministic checks through
 `run-verification --check-id` (exactly the policy's argv), requires
 completed structured results from independent reviewer runs (`quality
 record-review` — a declared skill is never a pass), and enforces bound
 evidence (revision, policy hash, skill version, criteria, reviewer run)
 at review, integration, candidate and landing transitions. That local
-evidence is attestation-level. `jstack quality gate --ci --base B
+evidence is attestation-level. `makeitso quality gate --ci --base B
 --evidence-dir D` is the CI form and the trust boundary: it trusts only
 the base policy and plan, the real diff, commands it reruns and review
 evidence from a store the PR cannot write, and changes to
@@ -515,8 +513,8 @@ note for the trust boundary and required settings.
 
 - [**mattpocock/skills**](https://github.com/mattpocock/skills): use
   `grill-me` / `grill-with-docs` to settle the requirements with the agent
-  interactively, then hand the result to J-stack as `REQUIREMENTS.md` and
-  let it run. Pocock for *what*, J-stack for *doing it while you sleep*.
+  interactively, then hand the result to Makeitso as `REQUIREMENTS.md` and
+  let it run. Pocock for *what*, Makeitso for *doing it while you sleep*.
   `delivery-graph` adapts the task graph, frontier, vertical slices and
   integration branch from his
   [`to-tickets`](https://github.com/mattpocock/skills/blob/main/skills/engineering/to-tickets/SKILL.md)
@@ -529,7 +527,7 @@ note for the trust boundary and required settings.
 
 ## Origin
 
-J-stack started with a personal goal: I wanted to keep running my hobby
+Makeitso started with a personal goal: I wanted to keep running my hobby
 projects and still be able to rest on evenings and weekends. Agents do the
 work while I decide; the rules here keep that safe to leave unattended.
 
@@ -539,10 +537,21 @@ over whole weekends, deploys gated by tests and dry runs, and an operator
 who mostly makes decisions. Every rule in it exists because something
 broke without it.
 
-The name is a nod to [pstack](https://github.com/cursor/plugins/tree/main/pstack),
+The original name, J-stack, was a nod to [pstack](https://github.com/cursor/plugins/tree/main/pstack),
 the Cursor and Claude Code plugin by [poteto](https://github.com/poteto)
-(entry point `/poteto-mode`). poteto's work was an inspiration. J-stack is an
+(entry point `/poteto-mode`). poteto's work was an inspiration. Makeitso is an
 independent project and shares no code with pstack.
+
+## Renamed from J-stack
+
+The project was called J-stack until 2.0.0. It is now Makeitso, because
+the old name and its `jstack` command collide with the JDK's `jstack` tool.
+The `jstack` command still works as an alias until 3.0. Machine identifiers
+keep their `jstack` names so plans, policies, locks and heartbeats from 2.0.0
+keep working: `JSTACK_*` environment variables, the `jstack-graph` plan block,
+`.jstack/quality.json` and `~/.jstack/allow-once`, `~/.local/share/jstack/`,
+`*.jstack.lock` files, `com.jstack.heartbeat.*` labels and the `jstack_*` MCP
+tool names.
 
 ## License
 

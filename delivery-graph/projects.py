@@ -1,4 +1,4 @@
-"""Machine-wide projects registry for jstack (T3).
+"""Machine-wide projects registry for makeitso (T3).
 
 One registry file, ``~/.local/share/jstack/projects.json``, lists every
 jstack project on this machine so a single machine-wide cockpit server
