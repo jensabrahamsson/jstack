@@ -300,7 +300,7 @@ Claude Code discovers skills at `~/.claude/skills/<name>/SKILL.md`, so
 clone the repo once and link each skill into place:
 
 ```bash
-git clone https://github.com/jensabrahamsson/jstack.git ~/makeitso
+git clone https://github.com/jensabrahamsson/makeitso.git ~/makeitso
 mkdir -p ~/.claude/skills
 ln -s ~/makeitso/delegated-autonomy ~/.claude/skills/delegated-autonomy
 ln -s ~/makeitso/delivery-graph ~/.claude/skills/delivery-graph

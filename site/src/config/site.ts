@@ -10,7 +10,7 @@ export const PREVIEW = true;
 
 export const SITE_NAME = 'Makeitso';
 export const SITE_URL = 'https://makeitso.se';
-export const GITHUB_URL = 'https://github.com/jensabrahamsson/jstack';
+export const GITHUB_URL = 'https://github.com/jensabrahamsson/makeitso';
 export const TITLE = 'Makeitso – delegate multi-day work to coding agents';
 export const DESCRIPTION =
   'Makeitso is a set of agent skills and a Python CLI for delegating multi-day work to coding agents, with a read-only Cockpit dashboard.';
