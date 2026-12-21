@@ -33,7 +33,7 @@ sys.path.insert(0, SKILL)
 
 import jstack_cli as jc  # noqa: E402
 
-CLI = os.path.join(SKILL, "jstack")
+CLI = os.path.join(SKILL, "makeitso")
 MCP_SERVER = os.path.join(SKILL, "mcp_server.py")
 HOST_DIRS = (".claude", ".codex", ".gemini")
 

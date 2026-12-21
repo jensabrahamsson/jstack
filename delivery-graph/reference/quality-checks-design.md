@@ -47,7 +47,7 @@ registry (`runs.py`). Four distinct states must not be conflated:
 
 1. **Declared skill** — a name in a run record (`skills_declared`). A
    claim made before the agent starts; never proof anything loaded.
-2. **Loaded skill** — the agent actually loaded it. makeitso cannot prove
+2. **Loaded skill** — the agent actually loaded it. Makeitso cannot prove
    this generically; at best a run report asserts it. Still not a result.
 3. **Attempted review** — a reviewer run was started (a run record for the
    review role, a brief generated). Exit code 0 of the reviewer process
@@ -149,7 +149,7 @@ resume never re-asks otherwise.
   diff listing is `git -c core.quotePath=false diff --name-only -z
   --no-renames`, so both sides of a rename and non-ASCII paths match.
 - Independent reviews run through existing agent profiles (coordinator
-  invokes; makeitso compiles and refuses). Results are recorded with
+  invokes; Makeitso compiles and refuses). Results are recorded with
   `makeitso quality record-review TASK --result-file F`: a structured JSON
   result (verdict, findings with criterion + severity, reviewed SHA,
   skill+version, run id, reviewer/runner). The run id must name a
@@ -191,7 +191,7 @@ by the `$CI` environment variable alone) trusts only:
   `required` off or dropping a source is itself a blocker;
 - the **real diff** `BASE..HEAD`. Checks are selected from the changed
   paths, independent of plan tasks; an empty or missing task list never
-  means "nothing applies", and changes made outside makeitso are covered.
+  means "nothing applies", and changes made outside Makeitso are covered.
   Plan task ids cannot narrow a check. Authorization is the policy
   ceiling (plan `authorized_scope` is ignored);
 - **commands CI reruns itself**: every applicable mandatory command check
@@ -236,7 +236,7 @@ not only the `protected_paths` entries.
 **CI authorization comes from the plan committed at BASE.** CI maps the
 task ids of the plan as committed at `--base` through the policy's
 `authorization.tasks`; the change's own plan, including its
-`authorized_scope`, is ignored. makeitso's usual agent-owned plan,
+`authorized_scope`, is ignored. Makeitso's usual agent-owned plan,
 `ops/PLAN.md`, is git-ignored, so it is usually absent at BASE and CI
 then uses the policy's `default_scope` only. That fails closed, by
 design.
@@ -288,7 +288,7 @@ the plan as committed at `--base` (or the policy's default scope when
 there is none); tasks a change adds to its own plan never widen it.
 
 In CI mode a missing plan file is an empty graph, so repositories
-without makeitso can use the gate (the policy still comes from `--base`).
+without Makeitso can use the gate (the policy still comes from `--base`).
 
 The gate also validates the plan graph and blocks on errors. Non-CI
 `gate` keeps the plan-based flow for local use (candidate defaults to
@@ -303,9 +303,9 @@ Required repository setup (otherwise the gate is advisory):
 
 1. The gate job is a **required status check** on the protected branch;
    no bypass, no force-push.
-2. `.jstack/quality.json`, the workflow files and the makeitso copy the job
+2. `.jstack/quality.json`, the workflow files and the Makeitso copy the job
    runs are protected by **CODEOWNERS / owner review**.
-3. The job runs the **makeitso and policy from the protected base**, not
+3. The job runs the **Makeitso and policy from the protected base**, not
    from the PR checkout, with the PR checked out only as the tree under
    test at HEAD (use `--base` for the policy).
 4. The **evidence dir** is produced by a trusted job (for example a CI

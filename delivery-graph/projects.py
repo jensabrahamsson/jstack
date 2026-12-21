@@ -1,7 +1,7 @@
-"""Machine-wide projects registry for makeitso (T3).
+"""Machine-wide projects registry for Makeitso (T3).
 
 One registry file, ``~/.local/share/jstack/projects.json``, lists every
-jstack project on this machine so a single machine-wide cockpit server
+Makeitso project on this machine so a single machine-wide cockpit server
 can serve all of them on one port (R5). The registry is a discovery
 aid only: each project's own plan and CLI gates still decide its
 status, and the per-repo run registry stays where ``runs.py`` puts it.

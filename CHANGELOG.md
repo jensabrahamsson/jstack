@@ -7,6 +7,8 @@
 - The command is now `delivery-graph/makeitso` (`makeitso --version` prints `makeitso 2.1.0`). `delivery-graph/jstack` stays as an alias with identical output; when stderr is a terminal it prints a one-line note to stderr. The alias will be removed in 3.0.
 - The safety hook prefixes its messages with `makeitso guard:`; its rules are unchanged. The MCP server reports itself as `makeitso`, and `version --json` names the project `makeitso`.
 - Machine identifiers keep their `jstack` names, so plans, policies, locks and heartbeats from 2.0.0 keep working: `JSTACK_*` environment variables, the `jstack-graph` plan block, `.jstack/quality.json`, `.jstack/quality.proposed.json` and `~/.jstack/allow-once`, `~/.local/share/jstack/`, `*.jstack.lock` files, `com.jstack.heartbeat.*` labels, the `jstack_*` MCP tool names and the Python module names.
+- Machine-readable values that did change: the MCP `serverInfo.name` is `makeitso` (was `jstack`), `version --json` reports `"name": "makeitso"` (was `"jstack"`), and printed or proposed commands (dispatch, `quality next`) start with `makeitso`.
+- Upgrading: an existing `~/jstack` clone and its skill symlinks keep working after `git pull`. Put `delivery-graph/makeitso` on `PATH` (or a symlink to it) next to any existing `jstack` one, because printed commands now say `makeitso`.
 
 ## 2.0.0 - 2026-12-20
 

@@ -113,7 +113,7 @@ or via the `makeitso` entry script next to it (`--plan` defaults to
 Tests: `python3 -m unittest discover -s <skill>/tests` (or `./run_tests.sh`
 from the repo root).
 
-In the examples below, `makeitso` means the entry script `delivery-graph/makeitso` in the makeitso clone (or `~/.claude/skills/delivery-graph/makeitso` when linked).
+In the examples below, `makeitso` means the entry script `delivery-graph/makeitso` in the Makeitso clone (or `~/.claude/skills/delivery-graph/makeitso` when linked).
 
 | Command | What it enforces |
 |---|---|
@@ -354,14 +354,14 @@ calls, input lines are bounded (1 MiB), and malformed JSON,
 oversized lines, unknown methods and invalid arguments each get a
 structured JSON-RPC error (`-32700`/`-32600`/`-32601`/`-32602`)
 without crashing. Results never include environment values. To
-register it in an MCP client (an operator step; makeitso installs
+register it in an MCP client (an operator step; Makeitso installs
 nothing), point the client at the server command, for example with
 absolute paths: `{"mcpServers": {"makeitso": {"command": "python3",
 "args": ["<abs>/delivery-graph/jstack_cli.py", "--plan",
 "<abs>/PLAN.md", "mcp", "--role", "read"]}}}`.
 
 **Machine-wide heavy-work lock.** `makeitso lock` serialises heavy
-tests, GPU work and similar heavy jobs across every makeitso project
+tests, GPU work and similar heavy jobs across every Makeitso project
 on the machine — one heavy job at a time on the whole machine, not
 per repo. The holder record lives at
 `~/.local/share/jstack/heavy-lock.json` (override the directory
@@ -438,8 +438,8 @@ characters) from the registry, marks observed context as not observed,
 and never shows brief, report, log or `last-run.out` contents.
 
 **"Show Cockpit" in one action.** When the operator says "Show Cockpit"
-(or "Show all projects"), run exactly one command with the real makeitso
-executable: `delivery-graph/makeitso` in the makeitso clone (for example
+(or "Show all projects"), run exactly one command with the real Makeitso
+executable: `delivery-graph/makeitso` in the Makeitso clone (for example
 `~/makeitso/delivery-graph/makeitso`), or `~/.claude/skills/delivery-graph/makeitso`
 when the skill is linked.
 
@@ -582,7 +582,7 @@ with `-` is refused for every vendor (no vendor `--help` proves a
 subcommand word. A caller `--settings` is refused for every profile
 and every vendor, in file form and inline form alike, an empty
 value included (as are
-`--log`/`--state-dir` for non-claude vendors): makeitso generates the
+`--log`/`--state-dir` for non-claude vendors): Makeitso generates the
 Claude sandbox settings itself and embeds them inline as validated
 JSON, never as a path to a file that can change after compilation.
 The only settings path a compiled argv may carry is the

@@ -1,6 +1,6 @@
 # Fictional Markdown table formatter: quality-checks example
 
-A self-contained, invented example for makeitso's project quality checks.
+A self-contained, invented example for Makeitso's project quality checks.
 `src/mdtable.py` formats Markdown tables and reuses the existing parser in
 `src/table_parser.py`. The acceptance criteria are in `REQUIREMENTS.md`:
 AC1 preserve fenced code blocks, AC2 identical output when formatting

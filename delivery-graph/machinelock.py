@@ -1,11 +1,11 @@
-"""Machine-wide heavy-work lock for makeitso (T4).
+"""Machine-wide heavy-work lock for Makeitso (T4).
 
 One heavy job at a time on the whole machine, not per repository
 (R5): heavy tests, GPU work and similar machine-wide work acquire
 this lock before they start and release it when they are done, so
-two makeitso projects on one machine never run them at the same time.
+two Makeitso projects on one machine never run them at the same time.
 
-The lock lives in the machine's shared makeitso surface,
+The lock lives in the machine's shared Makeitso surface,
 ``~/.local/share/jstack/`` (the same directory as the projects
 registry), next to a small guard file used only to serialise lock
 operations themselves:

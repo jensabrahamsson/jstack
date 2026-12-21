@@ -3239,7 +3239,7 @@ def init_project(args):
         with open(os.path.join(tdir, "REQUIREMENTS.md"), encoding="utf-8") as fh:
             reqs_template = fh.read()
     except OSError as exc:
-        print("error: delegated-autonomy templates not found next to this makeitso (%s); "
+        print("error: delegated-autonomy templates not found next to this Makeitso (%s); "
               "install both skills side by side" % exc)
         return 1
     graph = _init_graph(args)
@@ -3343,7 +3343,7 @@ def dispatch_plan(args, graph, repo):
         print("error: no git repository for %s" % args.plan)
         return 1
     if not os.path.isabs(args.binary or ""):
-        print("error: --binary %r must be an absolute path; makeitso never resolves "
+        print("error: --binary %r must be an absolute path; Makeitso never resolves "
               "agent binaries from PATH" % (args.binary,))
         return 1
     base = args.base
@@ -3856,7 +3856,7 @@ def main(argv=None, *, scheduled=None):
     argv_p.add_argument("--test-command", action="append", default=[], help="named test command for review/build (repeatable)")
     argv_p.add_argument("--state-dir", default=None, help="claude only: heartbeat state dir for the sandbox deny list; must be outside the worktree, never defaults to it")
     argv_p.add_argument("--log", default=None, help="claude observe only: heartbeat log path (the one file it may edit)")
-    argv_p.add_argument("--settings", default=None, help="refused for every profile and vendor: makeitso generates the Claude sandbox settings itself and embeds them inline")
+    argv_p.add_argument("--settings", default=None, help="refused for every profile and vendor: Makeitso generates the Claude sandbox settings itself and embeds them inline")
     argv_p.add_argument("--json", action="store_true", dest="as_json")
     agent_sub.add_parser("profiles", help="list every profile+vendor pair as compiled argv or a refusal reason")
     # Read-only MCP server (mcp_server.py, T19): parser registration only
@@ -4655,7 +4655,7 @@ def _run(args):
     try:
         text, graph = load_plan(args.plan)
     except PlanError as exc:
-        # CI gate on a repository without makeitso: no plan file means no tasks.
+        # CI gate on a repository without Makeitso: no plan file means no tasks.
         if args.command == "quality" and getattr(args, "quality_command", None) == "gate" \
                 and _gate_ci_mode(args) and not os.path.exists(args.plan):
             text, graph = "", {"version": 1, "questions": [], "tasks": []}

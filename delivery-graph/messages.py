@@ -574,7 +574,7 @@ def _send(args, graph, repo, directory):
             print("error: %s" % error)
         return 1
     # Early refusal before the directory is created; write_message rechecks
-    # under the lock, and queued messages are never deleted by makeitso.
+    # under the lock, and queued messages are never deleted by Makeitso.
     if msg["reply_to"] is not None \
             and not os.path.isfile(_message_path(directory, msg["reply_to"])):
         print("error: reply_to %s does not name a queued message" % msg["reply_to"])

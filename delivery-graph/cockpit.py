@@ -3098,7 +3098,7 @@ function panelEvidence(p){
   }).join("");
   const tl = (p.timeline||[]).map(e=>'<li><time>'+esc(String(e.at||"").slice(0,16))+'</time><span class="dot dot-'+(e.kind==="ok"?"ok":e.kind==="red"?"red":e.kind==="amber"?"amber":"cyan")+'">'+(SHAPE[e.kind]||"◐")+'</span><span class="ev-muted">'+esc(e.text)+"</span></li>").join("");
   return '<section class="panel span12"><header><h2>Evidence and flight recorder</h2><span class="src">graph evidence · heartbeat ticks · registry</span></header>' +
-    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the makeitso run itself. Briefs, reports and LOG.md are not shown as content.</p>' +
+    '<p class="faint mt0">Attested verifications are shown as claims; CLI-run verifications are shown with exit code and output hash from the Makeitso run itself. Briefs, reports and LOG.md are not shown as content.</p>' +
     (ev?'<div class="tablewrap"><table class="minw420"><thead><tr><th>Task</th><th>Evidence</th></tr></thead><tbody>'+ev+"</tbody></table></div>":'<div class="notice">□ No evidence recorded yet.</div>') +
     '<h3 class="mt14">Flight recorder — timeline</h3><ol class="tline">'+(tl||'<li><span class="ev-muted">□ No events in the snapshot.</span></li>')+"</ol></section>";
 }

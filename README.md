@@ -553,6 +553,11 @@ keep working: `JSTACK_*` environment variables, the `jstack-graph` plan block,
 `*.jstack.lock` files, `com.jstack.heartbeat.*` labels and the `jstack_*` MCP
 tool names.
 
+Upgrading: an existing `~/jstack` clone and its skill symlinks keep working
+after `git pull`. Printed and proposed commands (dispatch, schedule) now say
+`makeitso`, so put `delivery-graph/makeitso` on `PATH` (or a symlink to it)
+next to any existing `jstack` one.
+
 ## License
 
 [MIT](LICENSE) © 2026 Jens Abrahamsson. Every skill carries

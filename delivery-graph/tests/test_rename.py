@@ -50,6 +50,24 @@ class NoOldNameInProse(unittest.TestCase):
                         or rel.startswith(os.path.join("site", "src")):
                     yield p
 
+    def test_no_j_stack_in_split_markup(self):
+        import re
+        if not os.path.isdir(os.path.join(ROOT, "site", "src")):
+            self.skipTest("vendored copy: repo root not present")
+        bad = []
+        for sub in ("src", "scripts"):
+            for dirpath, _, names in os.walk(os.path.join(ROOT, "site", sub)):
+                for n in names:
+                    if not n.endswith((".astro", ".html", ".ts", ".css", ".py")):
+                        continue
+                    p = os.path.join(dirpath, n)
+                    with open(p, encoding="utf-8") as fh:
+                        for i, line in enumerate(fh, 1):
+                            text = re.sub(r"<[^>]*>", "", line)
+                            if "J-stack" in text and not any(a in line for a in self.ALLOWED):
+                                bad.append("%s:%d" % (os.path.relpath(p, ROOT), i))
+        self.assertEqual(bad, [])
+
     def test_no_j_stack(self):
         bad = []
         for p in self.files():

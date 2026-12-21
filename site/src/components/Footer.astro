@@ -6,14 +6,14 @@ import Mark from './Mark.astro';
   footer { border-top: 1px solid var(--line); padding: 2.5rem 0 3rem; color: var(--faint); font-size: var(--t-sm); }
   .row { display: flex; flex-wrap: wrap; gap: 1rem 2rem; align-items: center; justify-content: space-between; }
   .brand { display: inline-flex; align-items: center; gap: .5rem; color: var(--ink); font-size: 1.125rem; font-weight: 650; letter-spacing: -.045em; }
-  .brand :global(svg), .brand .dash { color: var(--mint); }
+  .brand :global(svg) { color: var(--mint); }
   ul { display: flex; flex-wrap: wrap; gap: .4rem 1.4rem; list-style: none; margin: 0; padding: 0; font: 400 var(--t-xs)/1.6 var(--mono); letter-spacing: .03em; }
   a { color: var(--muted); }
   p { margin: 0; }
 </style>
 <footer>
   <div class="wrap row">
-    <span class="brand"><Mark size={20} /><span>J<span class="dash">-</span>stack</span></span>
+    <span class="brand"><Mark size={20} /><span>Makeitso</span></span>
     <ul>
       <li><a href={GITHUB_URL}>GitHub</a></li>
       <li><a href={`${GITHUB_URL}/blob/main/LICENSE`}>MIT license</a></li>

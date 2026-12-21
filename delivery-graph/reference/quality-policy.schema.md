@@ -1,7 +1,7 @@
 # Project quality policy schema (v1)
 
 Opt-in file: `.jstack/quality.json` at the repository root. No file means
-the project never opted in and makeitso behaves exactly as before. A
+the project never opted in and Makeitso behaves exactly as before. A
 complete example lives at `delivery-graph/examples/md-table/.jstack/quality.json`.
 
 ## Resolution and precedence
@@ -270,7 +270,7 @@ protected ones. Locally, review evidence is attestation-level (a builder
 can register its own reviewer run). See
 `quality-checks-design.md` for the trust boundary and the required
 repository settings (required status check, CODEOWNERS on
-`.jstack/quality.json` and workflows, makeitso and policy run from the
+`.jstack/quality.json` and workflows, Makeitso and policy run from the
 protected base, trusted evidence job, no secrets to untrusted jobs).
 
 Known limit of the rerun's bytecode protection: it recognises `python`
@@ -394,7 +394,7 @@ job uses base task IDs and the protected policy. Changing or removing a base
 rule requires separate policy review. Pair `--rerun-only` with `--no-rerun`
 to separate command execution from the evidence job.
 
-**Trust limit.** The publisher authenticates human decisions. makeitso
+**Trust limit.** The publisher authenticates human decisions. Makeitso
 validates the handoff and artifact hashes. A user who controls the store,
 environment or publisher can substitute a report. A saved report alone
 cannot establish current human authority. Never grant the change author

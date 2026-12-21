@@ -1,4 +1,4 @@
-"""Durable heartbeats for makeitso: `makeitso heartbeat ...` and `makeitso session ...`.
+"""Durable heartbeats for Makeitso: `makeitso heartbeat ...` and `makeitso session ...`.
 
 Vendor adapter surface, not vendor-neutral core (T20): launching a
 headless vendor agent and generating its sandbox settings are
@@ -349,7 +349,7 @@ def render_systemd(spec):
 
 def render_wrapper(spec):
     """POSIX sh. The expiry check runs before anything else and does not need the
-    repo or the makeitso checkout: if either is gone after --until, it uninstalls
+    repo or the Makeitso checkout: if either is gone after --until, it uninstalls
     itself, so launchd cannot keep firing forever."""
     prefix = "caffeinate -i " if spec["caffeinate"] and spec["scheduler"] == "launchd" else ""
     _, uninstall_cmds = scheduler_commands(spec)
@@ -448,7 +448,7 @@ PINNED_FILES = ("jstack_cli.py", "heartbeat.py")  # jstack_cli imports heartbeat
 
 
 def _pin_code(spec):
-    """Copy the makeitso code the heartbeat runs into the state dir, read-only, so
+    """Copy the Makeitso code the heartbeat runs into the state dir, read-only, so
     editing the repo's (or checkout's) jstack_cli.py cannot change what ticks run."""
     code = os.path.dirname(spec["cli"])
     os.makedirs(code, exist_ok=True)
@@ -641,11 +641,11 @@ def install(ctx, plan, repo, every, until, agent, caffeinate, dry_run, log=None,
             if _pinned_is_current(spec):
                 print("already installed: %s (same configuration; nothing changed)" % spec["label"])
             else:
-                # Same schedule and settings, newer makeitso code: re-pin it in place so the
+                # Same schedule and settings, newer Makeitso code: re-pin it in place so the
                 # next tick runs the current code (the job and wrapper paths are unchanged).
                 _pin_code(spec)
                 print("already installed: %s (same configuration; pinned code updated to "
-                      "the current makeitso)" % spec["label"])
+                      "the current Makeitso)" % spec["label"])
             _update_graph(plan, record_heartbeat)
             return 0
         print("already installed with a different configuration: updating %s" % spec["label"])

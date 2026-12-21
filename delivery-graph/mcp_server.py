@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only MCP server over stdio for the makeitso delivery graph (T19).
+"""Read-only MCP server over stdio for the Makeitso delivery graph (T19).
 
 A thin, hand-written JSON-RPC 2.0 adapter (newline-delimited, standard
 library only, no network transport). It owns no state logic of its
@@ -373,7 +373,7 @@ def handle_request(request, plan_path, repo, role, runs_dir=None,
             "protocolVersion": protocol,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": "Read-only makeitso server (role %s). "
+            "instructions": "Read-only Makeitso server (role %s). "
                             "No write tools exist at any role." % role,
         })
     if method == "ping":
@@ -587,7 +587,7 @@ def serve(plan_path="PLAN.md", repo=None, role=None, runs_dir=None,
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="jstack-mcp",
-        description="read-only makeitso MCP server over stdio (no write tools)")
+        description="read-only Makeitso MCP server over stdio (no write tools)")
     parser.add_argument("--plan", default="PLAN.md",
                         help="plan file holding the jstack-graph block")
     parser.add_argument("--repo", default=None,

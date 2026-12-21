@@ -1,6 +1,6 @@
 ---
 name: delegated-autonomy
-description: Work as an autonomous coordinator under an operator's mandate — multi-day goals, explicit boundaries, durable context that survives crashes, sub-agents in worktrees, local gates, and async decisions. Use when the operator grants an autonomy window ("work autonomously until Monday 10:00"), resumes after a crash or context reset ("reload context and continue"), when a scheduled heartbeat or recurring check-in prompt fires, when the operator asks for status during long-running delegated work, or when the operator asks to set up makeitso (plan, log, requirements, delivery graph, heartbeat) in a repository or project (`makeitso init`).
+description: Work as an autonomous coordinator under an operator's mandate — multi-day goals, explicit boundaries, durable context that survives crashes, sub-agents in worktrees, local gates, and async decisions. Use when the operator grants an autonomy window ("work autonomously until Monday 10:00"), resumes after a crash or context reset ("reload context and continue"), when a scheduled heartbeat or recurring check-in prompt fires, when the operator asks for status during long-running delegated work, or when the operator asks to set up Makeitso (plan, log, requirements, delivery graph, heartbeat) in a repository or project (`makeitso init`).
 license: MIT
 ---
 
@@ -137,7 +137,7 @@ since replaced.
   built-in read-only git (`git status`, `git log`; the heartbeat adds no
   explicit git allow rules); it cannot commit, push, merge, reset,
   clean, rebase, stash or run tests.
-  makeitso runs from a read-only copy in the state dir (`code/`), pinned at
+  Makeitso runs from a read-only copy in the state dir (`code/`), pinned at
   install, by absolute path, with only read-only subcommands allowed. The
   expiry is baked into the read-only wrapper and the stricter of it and
   `heartbeat.json` wins. After `--until` it is read-only. Remaining limits:
@@ -187,7 +187,7 @@ since replaced.
   it runs; they never satisfy a gate.
 - **Resume rule.** On start or resume, run `makeitso heartbeat status`
   before scheduling anything. If one is installed, do not install another;
-  reinstalling is idempotent and updates the existing job in place; a same-configuration reinstall also re-pins the heartbeat's code when the makeitso it runs from has changed, so re-run `install` after updating makeitso.
+  reinstalling is idempotent and updates the existing job in place; a same-configuration reinstall also re-pins the heartbeat's code when the Makeitso it runs from has changed, so re-run `install` after updating makeitso.
 - **Coordinator session lock.** While you work interactively, run
   `makeitso session start` (repeat it to refresh; `makeitso session stop` when
   done) so the heartbeat skips its tick instead of colliding with you. The
@@ -209,7 +209,7 @@ Template: `templates/HEARTBEAT.md`.
 
 ## Optional safety hooks
 
-A safety net, not a requirement: makeitso works without it. `hooks/guard.py` is a stdlib Claude Code PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME, the repo root or a bare `*`/`.`/`..`, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa` (also by `<` redirection), and writes to `~/.jstack/allow-once` in any spelling (including after `cd ~/.jstack`). Heredoc bodies are data unless piped into a shell or `python -`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
+A safety net, not a requirement: Makeitso works without it. `hooks/guard.py` is a stdlib Claude Code PreToolUse hook for Bash that blocks only `git push` (not `--dry-run`), `git reset --hard`, `git clean -f`, any `git stash`, whole-tree `git checkout -- .` / `git restore .`, `rm -rf` of HOME, the repo root or a bare `*`/`.`/`..`, `codex --dangerously-bypass*`, `agy` without `--mode plan`, and reading `~/.config/**/*.env` or `id_rsa` (also by `<` redirection), and writes to `~/.jstack/allow-once` in any spelling (including after `cd ~/.jstack`). Heredoc bodies are data unless piped into a shell or `python -`. Everything else passes silently; on any internal error it allows and warns. Opt in by adding to `~/.claude/settings.json` (you do this, not the agent):
 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /path/to/makeitso/delegated-autonomy/hooks/guard.py"}]}]}}
@@ -231,7 +231,7 @@ confirmation before the first delegation. If the project already has a
 plan, map the roles to its files instead (below) and add only the graph
 with `init --add-graph`. Details and flags: "REQUIREMENTS.md, PLAN.md and
 LOG.md" below. In this skill `makeitso` means
-`<makeitso>/delivery-graph/makeitso`, where `<makeitso>` is your makeitso clone (for
+`<makeitso>/delivery-graph/makeitso`, where `<makeitso>` is your Makeitso clone (for
 example `~/makeitso`).
 
 Chat history is not memory. Keep it on disk:
@@ -456,7 +456,7 @@ You coordinate. Builders and reviewers do focused work.
   `makeitso dispatch --dry-run` prints the start, agent and lock commands
   for every ready task without running them.
 - **"Show Cockpit" is one action.** Run the real executable
-  `delivery-graph/makeitso cockpit --open` (from the makeitso clone, or
+  `delivery-graph/makeitso cockpit --open` (from the Makeitso clone, or
   `~/.claude/skills/delivery-graph/makeitso` when linked), or `cockpit --all --open` for
   "Show all projects". Give the operator the printed URL. The command
   reuses a verified running cockpit or starts a detached, read-only one,

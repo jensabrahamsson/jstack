@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 
 /**
  * Preview mode: while true, every page carries <meta name="robots" content="noindex">.
- * Stays true for 2.0.0: the site remains a noindex preview. Flipping this to false
+ * Stays true until the site launch: the site remains a noindex preview. Flipping this to false
  * is the later site launch step (planned for about 2.2.0).
  */
 export const PREVIEW = true;

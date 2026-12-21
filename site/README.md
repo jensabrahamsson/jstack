@@ -18,7 +18,7 @@ Node >= 22.23.4 (see `engines`). The build needs no Python.
 
 `src/config/site.ts`:
 
-- `PREVIEW`: while `true`, pages carry `<meta name="robots" content="noindex">`. Stays `true` for 2.0.0 (noindex preview); setting it to `false` (`PREVIEW=false`) is the later site launch step.
+- `PREVIEW`: while `true`, pages carry `<meta name="robots" content="noindex">`. Stays `true` until the site launch (noindex preview); setting it to `false` (`PREVIEW=false`) is the later site launch step.
 - `VERSION`: read at build time from `CORE_VERSION` in `../delivery-graph/jstack_cli.py`, with a hardcoded fallback if the file is unreachable.
 - `SITE_URL`: also set `site` in `astro.config.mjs` when the final URL is known.
 - OG image: `public/media/og.png` (1200x630), rendered from `scripts/og.html`.
