@@ -1257,6 +1257,7 @@ def collect_schedule(graph, repo):
         graph, resolved.get("policy"), resolved, "", repo,
         lambda dep, task: cli.blocker_satisfied(graph, dep, task, key),
         repair_errors=cli.repair_errors, max_review_rounds=cli._limit(graph, "max_review_rounds"),
+        transition_guard=cli.transition_errors, design_guard=cli.verification_design_gate,
         start_errors=lambda g, t: cli.start_guard_errors(g, t, key))
     fields = ("kind", "check", "failure_class", "waiting_on", "question", "evidence")
     return {"start_wave": plan["start_wave"], "operator": plan["operator"],

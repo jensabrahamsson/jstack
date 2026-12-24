@@ -62,6 +62,19 @@ class Next(tq.TempRepo):
         return (with_sources(cli_run("unit", SHA_A, self.pol), self.repo, self.pol, SHA_A),
                 with_sources(review_rec("rev", SHA_A, self.pol), self.repo, self.pol))
 
+    def test_stale_multipass_evidence_schedules_a_run_not_repair(self):
+        self.pol['checks'] = [dict(self.pol['checks'][0], required_passes=2)]
+        self.write_policy_file(self.pol)
+        head = self.commit_all("multi-pass policy")
+        record = with_sources(cli_run("unit", SHA_A, self.pol, run_id="run-1"),
+                              self.repo, self.pol, head)
+        t = task("T1", status="in_progress", tip_sha=head, verifications=[record])
+        _, data = self.run_next(graph(t))
+        actions = self.acts(data, "T1")
+        self.assertIn("run_check", actions)
+        self.assertEqual("stale", actions["run_check"]["state"])
+        self.assertNotIn("repair", actions)
+
     def test_missing_command_and_review(self):
         code, data = self.run_next(graph(task("T1", status="in_progress", tip_sha=SHA_A)))
         self.assertEqual(code, 1)
@@ -127,6 +140,67 @@ class Next(tq.TempRepo):
         code, data = self.run_next(graph(task("T1", status="done")))
         self.assertEqual(code, 0)
         self.assertFalse(data["remaining"])
+
+    def _review_task(self):
+        # No policy-specific checks. The ordinary task review is still mandatory.
+        os.remove(os.path.join(self.repo, ".jstack", "quality.json"))
+        rev = self.commit_all("no policy")
+        return task("T1", status="review", tip_sha=rev, branch="main",
+                    verifications=[cli_run("unit", rev, self.pol)])
+
+    def test_missing_and_stale_task_reviews_never_offer_integration(self):
+        import cockpit
+        t = self._review_task()
+        for prior in (None, "pass", "fail"):
+            t["review"] = ({"sha": SHA_A, "verdict": prior, "reviewer": "r"} if prior else None)
+            _, data = self.run_next(graph(t))
+            acts = self.acts(data, "T1")
+            self.assertEqual(list(acts), ["run_review"])
+            self.assertEqual(acts["run_review"]["revision"], t["tip_sha"])
+            self.assertNotIn("argv", acts["run_review"])
+            view = cockpit.collect_schedule(graph(t), self.repo)
+            self.assertEqual(view["actions"]["T1"][0]["kind"], "run_review")
+
+    def test_moved_branch_requires_recording_current_tip(self):
+        t = self._review_task()
+        tq.git(self.repo, "checkout", "-qb", "work")
+        tq.git(self.repo, "commit", "-qm", "move", "--allow-empty")
+        current = tq.git(self.repo, "rev-parse", "HEAD")
+        t.update(branch="work", review={"sha": current, "verdict": "pass", "reviewer": "r"})
+        _, data = self.run_next(graph(t))
+        actions = self.acts(data, "T1")
+        self.assertEqual(["wait"], list(actions))
+        self.assertIn(current, actions["wait"]["reason"])
+        self.assertIn("record", actions["wait"]["reason"])
+
+    def test_failed_current_review_uses_repair_budget(self):
+        t = self._review_task()
+        t["review"] = {"sha": t["tip_sha"], "verdict": "fail", "reviewer": "r"}
+        _, data = self.run_next(graph(t))
+        self.assertIn("repair", self.acts(data, "T1"))
+        t["repair"] = {"max_attempts": 1, "attempts": [
+            {"failure_signature": "scope", "diagnosis": "missing behavior", "result": "fail"}]}
+        _, data = self.run_next(graph(t))
+        self.assertIn("escalate", self.acts(data, "T1"))
+
+    def test_only_offer_integrated_when_the_transition_guard_agrees(self):
+        t = self._review_task()
+        t["review"] = {"sha": t["tip_sha"], "verdict": "pass", "reviewer": "r"}
+        _, data = self.run_next(graph(t))
+        self.assertEqual(self.acts(data, "T1")["transition"]["argv"][-1], "integrated")
+        incomplete = dict(t, verifications=[])
+        _, data = self.run_next(graph(incomplete))
+        self.assertNotIn("transition", self.acts(data, "T1"))
+        tq.git(self.repo, "checkout", "-qb", "work")
+        tq.git(self.repo, "commit", "-qm", "move", "--allow-empty")
+        t["branch"] = "work"
+        _, data = self.run_next(graph(t))
+        self.assertNotIn("transition", self.acts(data, "T1"))
+        rev = tq.git(self.repo, "rev-parse", "HEAD")
+        t.update(tip_sha=rev, review=dict(t["review"], sha=rev),
+                 verifications=[cli_run("unit", rev, self.pol)])
+        _, data = self.run_next(graph(t))
+        self.assertNotIn("transition", self.acts(data, "T1"))
 
     def test_candidate_verification_for_integrated(self):
         _, data = self.run_next(graph(task("T1", status="integrated", tip_sha=SHA_A),

@@ -937,6 +937,67 @@ def print_warnings(warnings):
         print("warning: %s" % warn)
 
 
+def verification_design_errors(graph):
+    """Validate the optional verification-design dependency contract."""
+    if "verification_design" not in graph:
+        return []
+    spec = graph["verification_design"]
+    if not isinstance(spec, dict) or set(spec) != {"task", "consumers"}:
+        return ["verification_design must contain task and consumers"]
+    task, consumers = spec["task"], spec["consumers"]
+    if (not isinstance(task, str) or not task.strip() or
+            not isinstance(consumers, list) or not consumers or
+            any(not isinstance(c, str) or not c.strip() for c in consumers) or
+            len(set(consumers)) != len(consumers)):
+        return ["verification_design needs a task and unique non-empty consumers"]
+    tasks = graph.get("tasks", [])
+    if not isinstance(tasks, list):
+        return ["verification_design requires a task list"]
+    ids = [t.get("id") for t in tasks if isinstance(t, dict)]
+    if any(not isinstance(i, str) or not i for i in ids) or len(ids) != len(set(ids)):
+        return ["verification_design requires unique task ids"]
+    questions = graph.get("questions") or []
+    if not isinstance(questions, list) or any(
+            isinstance(q, dict) and q.get("id") is not None and not isinstance(q.get("id"), str)
+            for q in questions):
+        return ["verification_design requires valid question ids"]
+    if set(ids) & set(questions_by_id(graph)):
+        return ["verification_design task ids must not collide with questions"]
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        deps = t.get("blocked_by", [])
+        if not isinstance(deps, list) or any(not isinstance(d, str) for d in deps):
+            return ["%s: blocked_by must be a list of strings" % t.get("id")]
+    by_id = tasks_by_id(graph)
+    if task not in by_id or task in consumers or any(c not in by_id for c in consumers):
+        return ["verification_design references missing or overlapping tasks"]
+    def reaches(start):
+        seen, pending = set(), [start]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            deps = by_id[current].get("blocked_by") or []
+            if task in deps:
+                return True
+            pending.extend(d for d in deps if d in by_id and d not in seen)
+        return False
+    return ["verification_design task must block consumer %s" % c
+            for c in consumers if not reaches(c)]
+
+
+def verification_design_gate(graph, task):
+    errors = verification_design_errors(graph)
+    if errors:
+        return errors
+    spec = graph.get("verification_design")
+    if spec and task.get("id") in spec["consumers"] and tasks_by_id(graph)[spec["task"]].get("status") not in SATISFYING:
+        return ["%s: verification design task %s is not satisfied" % (task.get("id"), spec["task"])]
+    return []
+
+
 def validate(graph):
     """Return a list of error strings; empty means the graph is valid."""
     errors = []
@@ -949,6 +1010,9 @@ def validate(graph):
                 if name in DEFAULT_LIMITS and (not isinstance(value, int)
                                                or isinstance(value, bool) or value < 1):
                     errors.append("limits.%s must be a positive integer" % name)
+    design_errors = verification_design_errors(graph)
+    if design_errors:
+        return errors + design_errors
     errors.extend(mandate_errors(graph))
     if _quality is not None:
         errors.extend(_quality.validate_graph_quality(graph))
@@ -1064,12 +1128,16 @@ def answer_policy_hash(repo):
 
 def ready_tasks(graph, policy_hash=_UNSET, repo=None):
     ready = []
+    if verification_design_errors(graph):
+        return ready
     resolved = _quality.resolve_policy(repo) if repo and _quality else {}
     if resolved.get("state") == "invalid" or (
             resolved.get("state") == "absent" and _quality.policy_required(graph, resolved)):
         return []
     policy = resolved.get("policy")
     for task in graph["tasks"]:
+        if verification_design_gate(graph, task):
+            continue
         if task.get("status") in ("blocked", "ready"):
             if all(blocker_satisfied(graph, d, task, policy_hash)
                    for d in task.get("blocked_by") or []):
@@ -1650,6 +1718,7 @@ def _run_verification_record(args, task, worktree, head, env, secrets):
         "criteria": [p.strip() for p in args.criteria.split(",") if p.strip()],
         "attested": False,
         "kind": "cli-run",
+        "run_id": str(uuid.uuid4()),
         "exit_code": exit_code,
         "started_at": started.isoformat(),
         "ended_at": ended.isoformat(),
@@ -2164,6 +2233,9 @@ def start_guard_errors(graph, task, policy_hash=_UNSET):
     """Guards shared by every transition into `in_progress`."""
     errors = []
     tid = task["id"]
+    errors.extend(verification_design_gate(graph, task))
+    if errors:
+        return errors
     unmet = [d for d in task.get("blocked_by") or []
              if not blocker_satisfied(graph, d, task, policy_hash)]
     if unmet:
@@ -2301,6 +2373,9 @@ def transition_errors(graph, task, new_status, repo):
                          ", ".join(sorted(ALLOWED.get(old, set()))) or "none"))
         return errors
     if new_status == "ready":
+        design_errors = verification_design_gate(graph, task)
+        if design_errors:
+            return errors + design_errors
         policy_hash = answer_policy_hash(repo)
         unmet = [d for d in task.get("blocked_by") or []
                  if not blocker_satisfied(graph, d, task, policy_hash)]
@@ -3551,10 +3626,19 @@ def main(argv=None, *, scheduled=None):
     parser.add_argument("--version", action="version", version="makeitso %s" % CORE_VERSION,
                         help="print the core version and exit")
     sub = parser.add_subparsers(dest="command", required=True)
+    coverage = sub.add_parser("verify-coverage", help="verify trusted external coverage evidence")
+    coverage.add_argument("--plan", dest="coverage_plan", required=True)
+    coverage.add_argument("--artifact", required=True)
+    coverage.add_argument("--evidence", required=True)
+    coverage.add_argument("--out", required=True)
     version_p = sub.add_parser("version", help="print the core version and every surface with its owner module and version (the host plugin start/version surface)")
     version_p.add_argument("--json", action="store_true", dest="as_json",
                            help="emit machine-readable capabilities as JSON")
     sub.add_parser("validate", help="validate ids, deps, cycles, scopes")
+    inv = sub.add_parser("inventory", help="compare tracked inputs and outputs at a task's recorded commits")
+    inv.add_argument("task")
+    inv.add_argument("--expected-inputs", metavar="FILE",
+                     help="check the complete base tree against an independently pinned JSON inventory")
     init_p = sub.add_parser("init", help="set up a project in one step: PLAN.md with an empty graph and mandate block, LOG.md and "
                             "REQUIREMENTS.md from the templates, optionally the heartbeat; never overwrites a file")
     init_p.add_argument("--log", default=None, help="log file (default: LOG.md next to the plan)")
@@ -3949,6 +4033,9 @@ def main(argv=None, *, scheduled=None):
     args.scheduled = scheduled
     if args.command == "run-verification" and run_verification_cmd is not None:
         args.cmd = run_verification_cmd
+    if args.command == "verify-coverage":
+        import coverage_verify
+        return coverage_verify.run(args)
     if args.command == "version":
         # The documented host start/version surface (T20): loads no
         # plan, takes no lock, starts no host, writes nothing.
@@ -4311,6 +4398,7 @@ def _schedule(args, graph, repo):
         lambda dep, task: blocker_satisfied(graph, dep, task, phash),
         repair_errors=repair_errors, max_review_rounds=_limit(graph, "max_review_rounds"),
         task_id=getattr(args, "task", None), checkout=checkout,
+        transition_guard=transition_errors, design_guard=verification_design_gate,
         start_errors=lambda g, t: start_guard_errors(g, t, phash))
     result["policy_hash"] = phash
     return result
@@ -4707,6 +4795,18 @@ def _run(args):
     if task is None:
         print("error: unknown task %s" % args.task)
         return 1
+    if args.command == "inventory":
+        from task_inventory import compare
+        errors = validate(graph)
+        if errors:
+            return report_errors(errors, None)
+        try:
+            result = compare(repo, task, args.expected_inputs)
+        except (ValueError, OSError, subprocess.SubprocessError, RecursionError) as exc:
+            print("error: %s" % exc, file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
+        return 1 if result.get("input_mismatches") else 0
     if args.command == "check":
         errors = validate(graph)
         head = branch_head(repo, task.get("branch"))

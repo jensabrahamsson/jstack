@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 import enforcer
 
@@ -56,7 +57,7 @@ _POLICY_FIELDS = ("version", "required", "sources", "authorization", "protected_
 _SOURCES_FIELDS = ("requirements", "plan", "decisions")
 _AUTH_FIELDS = ("default_scope", "tasks", "planning_paths", "test_paths")
 _CHECK_FIELDS = ("id", "kind", "mandatory", "stage", "criteria", "applies_to",
-                 "command", "skill", "runner", "runners", "timeout_seconds", "result")
+                 "command", "skill", "runner", "runners", "timeout_seconds", "result", "required_passes")
 _APPLIES_FIELDS = ("tasks", "globs")
 _SKILL_RE = re.compile(r"^[^@\s]+@[^@\s]+$")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -354,6 +355,12 @@ def validate_check(check, prefix="check"):
         for field in ("runner", "runners"):
             if field in check and not _str_list(check[field] if field == "runners" else [check[field]]):
                 errors.append("%s.%s must name runner(s)" % (prefix, field))
+    if "required_passes" in check:
+        count = check["required_passes"]
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 10:
+            errors.append("%s.required_passes must be an integer from 1 to 10" % prefix)
+        if kind != "command" or check.get("stage") != "task":
+            errors.append("%s.required_passes is only valid for task-stage command checks" % prefix)
     timeout = check.get("timeout_seconds")
     if timeout is not None and (not isinstance(timeout, (int, float))
                                 or isinstance(timeout, bool) or timeout <= 0):
@@ -670,6 +677,38 @@ def _command_evidence(task, check, revision, current_hash, sources_now=None):
                if isinstance(v, dict) and v.get("check_id") == check.get("id")]
     if not records:
         return "missing", "no cli-run evidence recorded for check %s" % check.get("id")
+    count = check.get("required_passes", 1)
+    if count > 1:
+        # Delayed until evaluation: the CLI imports quality during startup.
+        from jstack_cli import is_valid_cli_run_verification
+        ids = set()
+        for record in reversed(records):
+            rid = record.get("run_id")
+            criteria = record.get("criteria")
+            ok = _str_list(criteria) and _criteria_covered(check.get("criteria"), criteria)[0]
+            if isinstance(rid, str) and rid in ids:
+                return "fail", "repeated run ID for %s" % check.get("id")
+            stale = (record.get("revision") != revision or record.get("argv") != check.get("command")
+                     or (current_hash and record.get("policy_sha256") != current_hash)
+                     or (sources_now is not None and record.get("sources") != sources_now)
+                     or not ok)
+            if stale:
+                if not ids:
+                    return "stale", "latest evidence for %s is stale" % check.get("id")
+                break
+            if (not is_valid_cli_run_verification(record)
+                    or not isinstance(rid, str) or not rid
+                    or record.get("kind") != "cli-run" or record.get("result") != "pass"
+                    or record.get("timed_out") is not False
+                    or enforcer.map_exit(check.get("result"), record.get("exit_code")) != "pass"
+                    or enforcer.enforcer_problem(check, record)):
+                if not ids:
+                    return "fail", "latest verification for %s failed or is incomplete" % check.get("id")
+                break
+            ids.add(rid)
+            if len(ids) == count:
+                return "pass", ""
+        return "missing", "%d of %d consecutive passes for %s" % (len(ids), count, check.get("id"))
     usable = [v for v in records if not revision or v.get("revision") == revision]
     if revision and not usable:
         return "stale", ("evidence for %s is at old revision(s) %s, not %s"
@@ -1200,7 +1239,7 @@ def evaluate_checks(graph, policy, resolved, task, revision=None, stage=None, re
                                                  current_hash, check_sources)
             # The newest usable shared verdict supersedes earlier runs for
             # this task/check. A failure cannot be hidden by a task pass.
-            views = views[-1:]
+            views = [] if check.get("required_passes", 1) > 1 else views[-1:]
             # Shared views go first: a usable pass satisfies at once, so a
             # task record that passes without covering the criteria cannot
             # stop the loop before a shared pass is seen.
@@ -1789,19 +1828,25 @@ def evaluate_ci_gate(graph, base_res, head_res, repo, base, head, evidence_dir=N
             receipts.setdefault(cid, []).append(row)
         for cid, check in expected.items():
             rows = receipts.get(cid, [])
-            if len(rows) != 1:
-                block("command", "expected exactly one rerun for %s, got %d" % (cid, len(rows)), check=cid)
+            count = check.get("required_passes", 1)
+            ids = [row.get("run_id") for row in rows]
+            if len(rows) != count or (count > 1 and
+                    (any(not isinstance(rid, str) or not rid for rid in ids) or len(set(ids)) != count)):
+                block("command", "expected %d independent reruns for %s, got %d" % (count, cid, len(rows)), check=cid)
                 continue
-            rr = rows[0]
-            if (rr.get("result") != "pass" or rr.get("timed_out") is not False
-                    or enforcer.map_exit(check.get("result"), rr.get("exit_code")) != "pass"):
-                block("command", "rerun %s failed (exit %s, timed_out %s)"
-                      % (cid, rr.get("exit_code"), rr.get("timed_out")), check=cid)
-                continue
-            problem = enforcer.enforcer_problem(check, dict(rr, revision=head))
-            if problem:
+            problems = []
+            for rr in rows:
+                if (rr.get("result") != "pass" or rr.get("timed_out") is not False
+                        or enforcer.map_exit(check.get("result"), rr.get("exit_code")) != "pass"):
+                    problems.append("rerun %s failed (exit %s, timed_out %s)" %
+                                    (cid, rr.get("exit_code"), rr.get("timed_out")))
+                else:
+                    problem = enforcer.enforcer_problem(check, dict(rr, revision=head))
+                    if problem:
+                        problems.append(problem)
+            for problem in problems:
                 block("command", problem, check=cid)
-            else:
+            if not problems:
                 satisfied.append(cid)
     reviews = [c for c in selected if c.get("kind") == "review"]
     if rerun_mode == "only":
@@ -1894,6 +1939,8 @@ def weakening_blockers(base_policy, head_policy):
         for field in ("kind", "stage", "command", "skill", "runner", "runners", "applies_to", "result"):
             if head.get(field) != check.get(field):
                 weak(cid, "mandatory check %s changed its %s" % (cid, field))
+        if head.get("required_passes", 1) < check.get("required_passes", 1):
+            weak(cid, "mandatory check %s requires fewer passes" % cid)
         if not set(check.get("criteria") or []).issubset(set(head.get("criteria") or [])):
             weak(cid, "mandatory check %s covers fewer criteria" % cid)
     if base_policy.get("required") and not head_policy.get("required"):
@@ -2146,6 +2193,19 @@ def _make_cache_dir(repo):
 
 
 def rerun_commands(repo, checks, timeout_default=600):
+    """Run checks independently. Nested shell interpreter argv is not analysed."""
+    results = []
+    for check in checks:
+        for _ in range(check.get("required_passes", 1)):
+            rows = _rerun_commands_once(repo, [check], timeout_default)
+            if check.get("required_passes", 1) > 1:
+                for row in rows:
+                    row["run_id"] = str(uuid.uuid4())
+            results.extend(rows)
+    return results
+
+
+def _rerun_commands_once(repo, checks, timeout_default=600):
     """Run mandatory command checks now in ``repo`` (cleaned environment).
 
     Returns [{check, result, exit_code, timed_out}]. Never a shell string.

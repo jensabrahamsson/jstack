@@ -944,3 +944,22 @@ integration branch are adapted from Matt Pocock's `to-tickets` and
 `implement-spec` skills (https://github.com/mattpocock/skills, MIT
 License, Copyright (c) 2026 Matt Pocock). The ideas are reworked here;
 no text is copied.
+
+## What was already in the repository?
+
+Run `makeitso inventory TASK` to compare the recorded base and tip. The JSON lists the entire base tree and the entries that changed, including modes and paths with matching Git object IDs in the base tree. Keep the report private when repository paths are sensitive. It stays bound to the recorded commits even if a branch moves.
+
+For a controlled generation trial, independently pin an input map before dispatch. Use the same format as the report's `inputs` object, keyed by repository-relative path with `mode`, `type` and `oid` from Git. Run `makeitso inventory TASK --expected-inputs FILE` and check for a successful exit and an empty `input_mismatches` list. Extra, missing or different tracked inputs fail the comparison. Never derive the expected map from the result under review.
+
+A new path can contain old code. Check the starting tree for templates, generators and copied sources. The inventory cannot establish authorship, what the worker read externally, untracked data, intermediate revisions or whether reuse was appropriate. Keep the worker's input restrictions, logs and separate verification evidence with the report. This read-only command cannot approve a task or release.
+
+
+### Scheduling a task after repair
+
+When checks pass but the task review is missing or belongs to an earlier revision, `quality next` reports `run_review` with the current `revision`. Request a fresh review of that exact commit. No approval command is generated. A failed review for the current tip uses the repair budget. A passing review still requires verification and evidence of integration before the scheduler suggests the move. Cockpit reads the same schedule.
+
+### Opt-in verification design dependency
+
+A graph may declare `"verification_design": {"task": "TV", "consumers": ["T1", "T2"]}`. List every test and implementation task as a consumer; the named design task must be a distinct existing task and a transitive `blocked_by` ancestor of each consumer. Ordinary task dependencies remain in force. Validation rejects malformed or miswired declarations, and readiness, start and scheduling also require the named design task to have status `integrated`, `verified` or `done`, including when an intermediate task was previously completed. Graphs without this field retain their existing behavior. This declaration does not discover omitted consumers or validate a plan file automatically.
+
+For a locally loaded plan, `verification_design.validate_design(plan, required_ids, inputs_sha256)` checks version 1, exact row fields and coverage, allowed layers, common placeholders, and the caller-provided lowercase SHA-256 digest. The caller must load strict JSON, compute the digest from frozen inputs, and supply the authoritative IDs. Each row describes a valid case and a corresponding invalid case that changes one factor, with an observable result and test. The validator cannot establish that descriptions are truthful, that exactly one factor changes, or that arbitrary prose contains no hidden fault information; review and caller controls remain necessary.

@@ -101,7 +101,7 @@ def _repair_or_escalate(tid, reason, budget, check):
 
 
 def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_errors=None,
-              max_review_rounds=None, opted=True, checkout=None):
+              max_review_rounds=None, opted=True, checkout=None, transition_guard=None, design_guard=None):
     """Ordered actions one task needs next; [] when nothing is required."""
     tid, status = task["id"], task.get("status")
     if status in TERMINAL and status != "integrated":
@@ -116,6 +116,9 @@ def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_error
     if resolved and resolved.get("state") == "absent" and quality.policy_required(graph, resolved):
         return [_action("escalate", tid, "required policy is missing", to="operator")]
     if status in ("blocked", "ready"):
+        design_errors = design_guard(graph, task) if design_guard else []
+        if design_errors:
+            return [_action("wait", tid, " | ".join(design_errors))]
         open_questions, open_tasks = [], []
         questions = {q["id"]: q for q in graph.get("questions") or []
                      if isinstance(q, dict) and q.get("id")}
@@ -138,6 +141,14 @@ def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_error
                 acts.append(_action("start", tid, "ready to start", plan,
                                     ["transition", tid, "in_progress"]))
         return acts
+    # Do not plan a review against a recorded tip when the live branch moved.
+    branch = task.get("branch")
+    if status == "review" and repo and isinstance(branch, str) and branch:
+        ref = branch if branch.startswith("refs/heads/") else "refs/heads/" + branch
+        head = quality._git_text(repo, ["rev-parse", "--verify", ref + "^{commit}"])
+        head = head.strip() if head else None
+        if head and head != task.get("tip_sha"):
+            return [_action("wait", tid, "record current task tip %s before review" % head)]
     stage = "candidate" if status in ("integrated", "verified") else "task"
     blockers = []
     if opted:
@@ -173,14 +184,30 @@ def plan_task(graph, policy, resolved, task, plan, repo, satisfied, repair_error
     if acts:
         return acts
     nxt = NEXT_STATUS.get(status)
+    if status == "review":
+        tip = task.get("tip_sha")
+        review = task.get("review") or {}
+        if not tip:
+            return [_action("wait", tid, "record the current task tip before review")]
+        if review.get("sha") != tip or review.get("verdict") not in ("pass", "fail"):
+            state = "stale" if review.get("sha") else "missing"
+            return [_action("run_review", tid, "%s task review. Request review of %s" % (state, tip),
+                            stage="task", state=state, revision=tip)]
+        if review["verdict"] == "fail":
+            return [_repair_or_escalate(tid, "task review failed at %s" % tip, budget, None)]
+        if not transition_guard:
+            return [_action("wait", tid, "integration guard unavailable")]
     if nxt:
+        errors = transition_guard(graph, task, nxt, repo) if transition_guard else []
+        if errors:
+            return [_action("escalate", tid, " | ".join(errors), to="operator", failure_class="transition")]
         return [_action("transition", tid, "all mandatory checks satisfied", plan,
-                        ["transition", tid, nxt])]
+                        ["transition", tid, nxt], repo=repo)]
     return []
 
 
 def build(graph, policy, resolved, plan, repo, satisfied, repair_errors=None,
-          max_review_rounds=None, task_id=None, checkout=None, start_errors=None):
+          max_review_rounds=None, task_id=None, checkout=None, start_errors=None, transition_guard=None, design_guard=None):
     """Read-only schedule: {"tasks": [...], "actionable": [...], "remaining": bool}."""
     raw_tasks = graph.get("tasks") if isinstance(graph, dict) else None
     tasks = raw_tasks if isinstance(raw_tasks, list) else []
@@ -194,7 +221,7 @@ def build(graph, policy, resolved, plan, repo, satisfied, repair_errors=None,
                 or (task_id and task.get("id") != task_id):
             continue
         acts = plan_task(graph, policy, resolved, task, plan, repo, satisfied,
-                         repair_errors, max_review_rounds, opted, checkout)
+                         repair_errors, max_review_rounds, opted, checkout, transition_guard, design_guard)
         entries.append({"task": task["id"], "status": task.get("status"), "actions": acts})
     # Simulate the real start guards in stable task order without mutating
     # the caller's graph. Reserve shared artifacts as well as write scopes.

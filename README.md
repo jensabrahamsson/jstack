@@ -564,3 +564,11 @@ next to any existing `jstack` one.
 `license: MIT` in its frontmatter. Ideas adapted from
 [mattpocock/skills](https://github.com/mattpocock/skills) are credited
 above and in the skill that uses them; that repository is also MIT.
+
+### External coverage verification
+
+`delivery-graph/makeitso verify-coverage --plan PLAN.json --artifact bundle.zip --evidence EVIDENCE_DIR --out NEW_REPORT.json` provides an opt-in gate suitable for a mandatory verification command. The output must not already exist. Exit zero means every listed check passed and there are no open questions; failures return nonzero and the JSON report identifies requirements, missing or failed checks, open questions, and SHA-256 digests of the plan, artifact and evidence.
+
+The plan is JSON, for example `{"version":1,"requirements":[{"id":"R1","tests":["test 1"],"suite":"s1"}],"open":["Q11"]}`. Supply each suite's independent runner output as `EVIDENCE_DIR/s1/results.json`, for example `{"sha256":"<bundle SHA-256>","checks":[{"name":"test 1","pass":true,"detail":"..."}],"result":"PASS"}`. Every named test must appear exactly once per suite; unknown checks or evidence are rejected. An open question blocks success. Use a fresh evidence directory and a new report path for each run.
+
+The plan and evidence must be supplied by a trusted runner outside the checkout. Digests bind the report to the bytes consumed; they do not prove who produced or approved them. The caller is responsible for runner independence and freshness beyond the artifact hash comparison.

@@ -110,6 +110,13 @@ applies to every task), optional `timeout_seconds`.
   hashes. A record whose `argv` differs from the policy command does not
   count. Attested records never satisfy a mandatory command check; CI
   always reruns commands itself (`quality gate --ci`).
+- Task-stage command checks may set `required_passes` to an integer from 1
+  through 10 (default 1). Values greater than 1 require that many consecutive
+  complete CLI runs with distinct run IDs, each bound to the current revision,
+  policy, sources, command and criteria. A failure, timeout or stale run breaks
+  the sequence. Run `makeitso run-verification --check-id ID` once per pass;
+  the gate reports a blocker until all passes exist. CI reruns the command the
+  required number of times. Shared candidate runs cannot replace task runs.
 - Command checks may carry an optional `result` block for external
   enforcer tools (see `examples/enforcer-policy-snippet.json`):
   `exit_codes` maps exit codes (as strings) to `pass`|`fail`|`missing`|
