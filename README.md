@@ -1,12 +1,18 @@
 # Makeitso
 
-**Coordinate coding agents in the tools you already use.**
+**You own the requirements. Agents do the rest.**
 
-Makeitso 2.1.0 keeps requirements, task dependencies and verification
-evidence in a Git project. Use a single task for a small fix. For parallel
-work, give each builder a separate worktree, review its exact revision
-and test the combined candidate once. Open Cockpit to see who is running,
-what can start together and which decisions need attention.
+Makeitso turns your requirements into tasks for coding agents. Every task
+names the requirement it serves, and is checked by independent review and
+tests on an exact commit. It is for developers who already use Claude Code,
+Codex or Gemini agy and want to hand off larger work without losing track
+of why each change was made. You still decide the reserved things, such as
+merging to main.
+
+How it works: you write the requirements. Your coordinating agent follows
+the Makeitso skills to split them into tasks, run builders in separate
+worktrees and have a different agent review each result. A read-only
+Cockpit shows who is running and what needs your attention.
 
 ## Try it without an agent
 

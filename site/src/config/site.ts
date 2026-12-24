@@ -11,9 +11,9 @@ export const PREVIEW = true;
 export const SITE_NAME = 'Makeitso';
 export const SITE_URL = 'https://makeitso.se';
 export const GITHUB_URL = 'https://github.com/jensabrahamsson/makeitso';
-export const TITLE = 'Makeitso – delegate multi-day work to coding agents';
+export const TITLE = 'Makeitso – you own the requirements, agents do the rest';
 export const DESCRIPTION =
-  'Makeitso is a set of agent skills and a Python CLI for delegating multi-day work to coding agents, with a read-only Cockpit dashboard.';
+  'Makeitso turns your requirements into tasks for coding agents. Every task traces to a requirement and is proven by review and tests on an exact commit. Agent skills, a Python CLI and a read-only Cockpit.';
 export const OG_IMAGE = '/media/og.png'; // 1200x630, rendered from scripts/og.html
 
 // Fallback used only if the repo source is not reachable at build time.
