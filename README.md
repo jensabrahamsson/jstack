@@ -5,14 +5,17 @@
 Makeitso turns your requirements into tasks for coding agents. Every task
 names the requirement it serves, and is checked by independent review and
 tests on an exact commit. It is for developers who already use Claude Code,
-Codex or Gemini agy and want to hand off larger work without losing track
-of why each change was made. You still make the decisions you
-reserve, such as spending money, changing production or adding scope.
+Codex or Gemini (`agy`) and want to hand off larger work without losing
+track of why each change was made. You still make the decisions you reserve,
+such as spending money, changing production or adding scope.
 
 How it works: you write the requirements. Your coordinating agent follows
 the Makeitso skills to split them into tasks, run builders in separate
 worktrees and have a different agent review each result. A read-only
 Cockpit shows who is running and what needs your attention.
+
+To set it up, go to [Install](#install). To look around first, try the demo
+below.
 
 ## Try it without an agent
 
@@ -264,7 +267,7 @@ The CLI is the repo's `delivery-graph/makeitso` entry point. Commands:
 (`--create`, `--adopt`), `transition`, `render`,
 `set-tip`, `record-review`, `record-verification`, `run-verification`,
 `record-attempt`, `version`, `run`, `cockpit`, `project`, `lock`, `msg`,
-`quality`, `agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
+`quality`, `verify-coverage`, `inventory`, `agent`, `mcp`, `heartbeat` (`install`, `status`, `uninstall`, `run`) and
 `session` (`start`, `stop`, `status`). Run `python3 delivery-graph/makeitso --help`
 for flags. Invoke it by path or put `delivery-graph` on `PATH`.
 
@@ -328,7 +331,8 @@ overwritten, and `--dry-run` shows what would be written):
 ```bash
 cd your-repo
 ~/makeitso/delivery-graph/makeitso --plan ops/PLAN.md init \
-  --until 2026-12-23T23:59:00+01:00 --delivery-boundary "merged to local main"
+  --until YYYY-MM-DDTHH:MM:SS+01:00 --delivery-boundary "merged to local main"
+# replace --until with your own end time, including the timezone
 # optional: also install the durable heartbeat until --until
 # (add --heartbeat 30m --caffeinate to the command above)
 echo ops/ >> .gitignore   # plans and logs stay out of the code history
@@ -398,7 +402,7 @@ $J cockpit --stop                          # stop the detached servers recorded 
 ## Plugin packaging: core, host plugins, and the skill path
 
 Packaging is moving toward a plugin, in this order: a vendor-neutral
-core first (this task), then one thin plugin per host (Claude Code,
+core first, then one thin plugin per host (Claude Code,
 Muse and Codex; agy as a host is still unknown and waits for its
 plugin surface to be known), installed locally first. The three paths
 below coexist without contradicting each other:
@@ -419,14 +423,14 @@ below coexist without contradicting each other:
   temporary HOME and a PATH that contains no host binary). Its only
   machine-wide state is the vendor-neutral `~/.local/share/jstack/`
   directory (projects registry, machine lock, heartbeat records) and
-  `<git-common-dir>/jstack/` for runs and messages. Makeitso itself never
-  reads or writes a host's own configuration directory. One indirect case:
-  the cockpit's quota probes run `muse usage --json` and `agy usage --json`
-  when those binaries exist, and the vendor tool may keep its own state
-  (agy created `~/.gemini` on its first run). Vendor names appear in
-  core modules only as data (a run record's `vendor` label), never as
-  a path or a behavioural assumption.
-- **A host plugin** (later tasks) is a thin per-host package that
+  `<git-common-dir>/jstack/` for runs and messages. The core
+  never writes to a host's own configuration directory. Two Cockpit
+  features touch host data: for registered agy runs it reads agy's
+  conversation storage (default `~/.gemini`) through the agy adapter, and
+  its quota probes run `muse usage --json` and `agy usage --json` when
+  those binaries exist. The vendor tool may then keep its own state (agy
+  created `~/.gemini` on its first run).
+- **A host plugin** (planned) is a thin per-host package that
   points at this same core by absolute path and adds only what the
   host needs to discover it: the skill texts, host hooks or commands,
   and a read-only MCP registration. The skills stay plain text inside
@@ -494,7 +498,7 @@ changing a core row.
 
 ---
 
-### Project quality checks (optional)
+## Project quality checks (optional)
 
 Projects can opt in with a version-controlled `.jstack/quality.json`
 policy (schema: `delivery-graph/reference/quality-policy.schema.md`;
@@ -514,6 +518,14 @@ evidence from a store the PR cannot write, and changes to
 without a policy behave exactly as before. Repository settings must
 require the gate and protect the policy and workflows; see the design
 note for the trust boundary and required settings.
+
+## External coverage verification (optional)
+
+`delivery-graph/makeitso verify-coverage --plan PLAN.json --artifact bundle.zip --evidence EVIDENCE_DIR --out NEW_REPORT.json` provides an opt-in gate suitable for a mandatory verification command. The artifact must be a ZIP file. The output must not already exist. Exit zero means every listed check passed and there are no open questions; failures return nonzero and the JSON report identifies requirements, missing or failed checks, open questions, and SHA-256 digests of the plan, artifact and evidence.
+
+The plan is JSON, for example `{"version":1,"requirements":[{"id":"R1","tests":["test 1"],"suite":"s1"}],"open":["Q11"]}`. Supply each suite's independent runner output as `EVIDENCE_DIR/s1/results.json`, for example `{"sha256":"<bundle SHA-256>","checks":[{"name":"test 1","pass":true,"detail":"..."}],"result":"PASS"}`. Every named test must appear exactly once per suite; unknown checks or evidence are rejected. An open question blocks success. Use a fresh evidence directory and a new report path for each run.
+
+The plan and evidence must be supplied by a trusted runner outside the checkout. Digests bind the report to the bytes consumed; they do not prove who produced or approved them. The caller is responsible for runner independence and freshness beyond the artifact hash comparison.
 
 ## Works well with
 
@@ -570,11 +582,3 @@ next to any existing `jstack` one.
 `license: MIT` in its frontmatter. Ideas adapted from
 [mattpocock/skills](https://github.com/mattpocock/skills) are credited
 above and in the skill that uses them; that repository is also MIT.
-
-### External coverage verification
-
-`delivery-graph/makeitso verify-coverage --plan PLAN.json --artifact bundle.zip --evidence EVIDENCE_DIR --out NEW_REPORT.json` provides an opt-in gate suitable for a mandatory verification command. The output must not already exist. Exit zero means every listed check passed and there are no open questions; failures return nonzero and the JSON report identifies requirements, missing or failed checks, open questions, and SHA-256 digests of the plan, artifact and evidence.
-
-The plan is JSON, for example `{"version":1,"requirements":[{"id":"R1","tests":["test 1"],"suite":"s1"}],"open":["Q11"]}`. Supply each suite's independent runner output as `EVIDENCE_DIR/s1/results.json`, for example `{"sha256":"<bundle SHA-256>","checks":[{"name":"test 1","pass":true,"detail":"..."}],"result":"PASS"}`. Every named test must appear exactly once per suite; unknown checks or evidence are rejected. An open question blocks success. Use a fresh evidence directory and a new report path for each run.
-
-The plan and evidence must be supplied by a trusted runner outside the checkout. Digests bind the report to the bytes consumed; they do not prove who produced or approved them. The caller is responsible for runner independence and freshness beyond the artifact hash comparison.
