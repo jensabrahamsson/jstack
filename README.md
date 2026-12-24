@@ -6,8 +6,8 @@ Makeitso turns your requirements into tasks for coding agents. Every task
 names the requirement it serves, and is checked by independent review and
 tests on an exact commit. It is for developers who already use Claude Code,
 Codex or Gemini agy and want to hand off larger work without losing track
-of why each change was made. You still decide the reserved things, such as
-merging to main.
+of why each change was made. You still make the decisions you
+reserve, such as spending money, changing production or adding scope.
 
 How it works: you write the requirements. Your coordinating agent follows
 the Makeitso skills to split them into tasks, run builders in separate
